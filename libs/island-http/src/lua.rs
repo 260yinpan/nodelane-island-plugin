@@ -1,4 +1,4 @@
-//! HTTP 与进程模块共用的 Lua 5.1 和 island.h 绑定。
+//! HTTP、进程和常驻监视器共用的 Lua 5.1 与 island.h 绑定。
 
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
@@ -219,13 +219,14 @@ impl Lua {
         Ok(())
     }
 
-    fn push_host(self) -> Argument<()> {
+    // 除了为同步方法压入两个上值，异步模块只需复制本代 post 和句柄。
+    pub fn push_host(self) -> Argument<Option<(Post, u64)>> {
         self.get(GLOBALS, c"island");
         let table = self.top();
         if self.kind(table) == 0 {
             // SAFETY: Duplicate the absent island value into the second upvalue slot.
             unsafe { lua_pushnil(self) };
-            return Ok(());
+            return Ok(None);
         }
         if self.kind(table) != TABLE {
             return Err(c"expected the global island table");
@@ -236,8 +237,8 @@ impl Lua {
         }
         // SAFETY: The trusted host supplies a live, aligned island.h header for this VM.
         let api = unsafe { lua_touserdata(self, -1) }.cast::<IslandApi>();
-        if api.is_null() {
-            return Err(c"null IslandApi");
+        if api.is_null() || !api.is_aligned() {
+            return Err(c"invalid IslandApi pointer");
         }
         // SAFETY: Inspect only the two stable header fields before reading any ABI 2 field.
         if unsafe { (*api).abi_version < 2 || ((*api).size as usize) < size_of::<IslandApi>() } {
@@ -256,16 +257,19 @@ impl Lua {
         {
             return Err(c"invalid IslandPlugin handle");
         }
-        Ok(())
+        // SAFETY: 已校验 ABI 2 表长度，工作线程不保存表指针。
+        Ok(unsafe { (*api).post }.map(|post| (post, handle as u64)))
     }
 }
+
+pub(crate) type Post = extern "C" fn(u64, *const c_char, *const c_char, usize) -> c_int;
 
 // Mirrors sdk/include/island.h. Read the fixed header before accessing the ABI 2 tail.
 #[repr(C)]
 struct IslandApi {
     abi_version: u32,
     size: u32,
-    post: Option<extern "C" fn(u64, *const c_char, *const c_char, usize) -> c_int>,
+    post: Option<Post>,
     log: Option<extern "C" fn(u64, c_int, *const c_char)>,
     busy_begin: Option<extern "C" fn(u64)>,
     busy_end: Option<extern "C" fn(u64)>,

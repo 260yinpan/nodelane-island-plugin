@@ -29,7 +29,15 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
     };
     let root = paths.packages_dir();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
-    let ids = ["battery", "devices", "media", "privacy", "timer"];
+    let ids = [
+        "battery",
+        "devices",
+        "media",
+        "network",
+        "privacy",
+        "resources",
+        "timer",
+    ];
     for file in fs::read_dir(source.join("packages"))? {
         let file = file?;
         let bytes = package::read_file(&file.path())?;
@@ -87,11 +95,23 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
     // 扫描结束时 VM 可能仍在执行顶层代码。通过预览回执确认每一代都能处理事件。
     let plugins = loop {
         let view = next_scan();
+        let mut ready = true;
         for id in ids {
             let plugin = view.plugin(id).unwrap();
             assert_eq!(plugin.health, PluginHealth::Running, "{id}");
+            ready &= plugin.capabilities.preview;
+            // 离线或缺少硬件计数器时也应有常驻单元，不能只验证预览。
+            if matches!(id, "network" | "resources") {
+                ready &= !plugin.activities.is_empty();
+                for a in &plugin.activities {
+                    assert_eq!(
+                        plugin.spec.policy.channels[&a.channel],
+                        ChannelPolicy::DEFAULT_ACTIVITY
+                    );
+                }
+            }
         }
-        if view.plugins.iter().all(|p| p.capabilities.preview) {
+        if ready {
             break view.plugins;
         }
     };

@@ -17,7 +17,9 @@ $modules = [ordered]@{
     battery = @('power')
     devices = @('devices')
     media = @('media')
+    network = @('network')
     privacy = @()
+    resources = @('resources')
     timer = @()
 }
 

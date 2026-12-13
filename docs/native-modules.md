@@ -1,6 +1,6 @@
 # island-plugins 原生模块 API
 
-六个模块在 [libs/](../libs/) 中独立维护，使用 Lua C API 与 `island.h`，动态链接宿主提供的 `lua51.dll`。模块不依赖宿主 crate 或 `mlua`。
+原生模块在 [libs/](../libs/) 中独立维护，使用 Lua C API 与 `island.h`，动态链接宿主提供的 `lua51.dll`。模块不依赖宿主 crate 或 `mlua`。
 
 ## 调试带模块的插件
 
@@ -53,6 +53,12 @@ local watch = assert(devices.watch())
 island.on("unload", function() watch:cancel() end)
 ```
 
+## 资源和网速采样
+
+- [**`island.resources`**](../sdk/lua/island/resources.d.lua) 的 `open(options?)` 创建独立采样器。`cpu`、`gpu`、`memory` 和 `disk` 默认全开。约每秒调用一次 `:sample()`；`uptime` 为含休眠的开机秒数，`boot_time` 为由此推算的 Unix 时间。占用率为 0–1，频率为 MHz，功率为 W，容量为字节，读写为字节/秒。预热、关闭的项目和不可用计数器省略对应字段。`:close()` 释放查询，可重复调用。
+- [**`island.network`**](../sdk/lua/island/network.d.lua) 的 `sample()` 只查本机路由，返回主接口的 `id`、`name`、源地址 `ip`、单调秒数 `at`、累计字节 `sent` / `received` 和可选的下行链路速率 `link`（bit/s）。无可用路由返回 `nil`。按 `id` 和 `ip` 判断是否切网，计数可能重置。
+  - `lookup(event)` 异步查询 Cloudflare，启动成功返回 `true`，启动失败返回 `nil, err`。4 秒内读取至多 4 KiB 的 HTTPS 响应。`island.on(event, fn)` 收到 `外网 IP\n国家或地区`，查询失败收到空串。新请求替换旧请求，`lookup(nil)` 取消并回收线程；调用方应先撤销旧事件订阅，以忽略已入队的回执。
+
 ## 实现与验收
 
 | 模块 | 分组 | 来源 | 备注 |
@@ -63,6 +69,8 @@ island.on("unload", function() watch:cancel() end)
 | `island.media` | 系统状态 | GSMTC、Core Audio、Windows.Web.Http | 曲目、封面、进度、播控、系统主音量、输出电平、在线歌词 |
 | `island.power` | 系统状态 | `Windows.System.Power` / `GetSystemPowerStatus` | 电量、充电 |
 | `island.devices` | 系统状态 | `DeviceWatcher`（蓝牙/音频端点） | 连接/断开 |
+| `island.resources` | 系统状态 | PDH、系统时间、内存和电源 API | GPU 按引擎汇总进程，封装功耗仅累计 RAPL Package，多个硬件功率计取最高单表读数 |
+| `island.network` | 系统状态 | IP Helper、Windows.Web.Http | 主出口接口快照与按需外网查询 |
 
 在模块内处理异常；每个模块的无头集成测试应覆盖错误、超时或崩溃恢复路径。原生线程通过 `IslandApi::post` 投递事件，模块在卸载前停止并等待自建线程退出。
 

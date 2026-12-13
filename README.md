@@ -76,7 +76,7 @@ if ($LASTEXITCODE) { throw '校验失败' }
 
 ## 开发仓库里的插件
 
-- [插件与依赖表](docs/plugins.md)：五个插件的源码、原生模块和预打包文件对应关系。
+- [插件与依赖表](docs/plugins.md)：插件源码、原生模块和预打包文件的对应关系。
 - [原生模块](docs/native-modules.md)：按需编译、装配 DLL 和订阅系统事件。
 - [SDK 示例](docs/examples.md)：从 Lua 交互、偏好页到 FFI、Lua C 模块及原生线程。
 

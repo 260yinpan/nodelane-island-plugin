@@ -32,6 +32,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-network"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "island-power"
 version = "0.1.0"
 dependencies = [
@@ -40,6 +47,13 @@ dependencies = [
 
 [[package]]
 name = "island-process"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
+name = "island-resources"
 version = "0.1.0"
 dependencies = [
  "windows",
