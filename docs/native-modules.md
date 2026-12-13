@@ -1,0 +1,69 @@
+# island-plugins 原生模块 API
+
+六个模块在 [libs/](../libs/) 中独立维护，使用 Lua C API 与 `island.h`，动态链接宿主提供的 `lua51.dll`。模块不依赖宿主 crate 或 `mlua`。
+
+## 调试带模块的插件
+
+在仓库根目录按[准备工具](../README.md#准备工具)设置 `$island`。以下示例只编译 [media 所需的两个模块](plugins.md#模块随包交付)，将可热重载的副本放在 `target\dev\media`：
+
+```powershell
+cargo build --release --locked -p island-media -p island-utf8
+if ($LASTEXITCODE) { throw '编译失败' }
+$entry = '.\target\dev\media'
+New-Item -ItemType Directory -Force "$entry\island" | Out-Null
+Copy-Item .\plugins\media.lua "$entry\init.lua"
+Copy-Item .\target\release\island_media.dll "$entry\island\media.dll"
+Copy-Item .\target\release\island_utf8.dll "$entry\island\utf8.dll"
+& $island --dev-plugins .\target\dev
+```
+
+播放支持 Windows 媒体会话的音频，检查播放状态和控制动作。若已安装同 ID 的插件，先改副本的 `@id`。修改源码或重新编译后，再复制对应文件即可触发重载。`target/` 为临时目录，持久改动应写回源文件。
+
+`require "island.http"` 对应包内 `island/http.dll`，`package.cpath` 只查该插件本代影子目录。按[单包流程](../README.md#打包和导入)打包 `$entry`，只放运行所需文件，不附带 `lua51.dll`。
+
+## 文本、网络和进程
+
+将打包所需的 `island_utf8.dll`、`island_http.dll`、`island_process.dll` 分别放为插件根目录下的 `island/utf8.dll`、`island/http.dll`、`island/process.dll`。
+
+- `island.utf8` 提供 Lua 5.3 的 `charpattern`、`char`、`codes`、`codepoint`、`len` 和 `offset`。位置从第一个字节起按 1 计数，负数从末尾倒数。区间按字符的起始字节选取。`len` 遇到非法编码时返回 `nil, 首个出错字节的位置`。
+- `island.http.request { url=..., method=..., headers=..., body=..., timeout_ms=... }` 同步访问 HTTP 或 HTTPS。默认方法为 `GET`，整次请求（含响应体读取）的默认超时为 10000 ms。`get(url, opts?)` 和 `post(url, body?, opts?)` 接受相同的请求头和超时选项。请求体和响应体均为字节串。收到响应即返回 `{ status, body, headers }`，包括 4xx、5xx。响应头以小写名称索引，同名取最后一个值。网络失败返回 `nil, err`，参数类型错误触发 Lua 错误。
+- `island.process.run(cmd, opts?)` 启动进程时不创建控制台。传入 `{ prog, arg1, ... }` 时每项作为一个原样参数。传入字符串时按 Windows 命令行解析。需要 shell 内置命令时显式运行 `cmd.exe`。可设置 `cwd`、覆盖继承环境的 `env`、字节串 `stdin` 与 `timeout_ms`（默认 10000）。结果为 `{ ok, code, stdout, stderr }`，后两项保留原始字节，`ok` 表示退出码为零。超时终止本次调用的进程树并返回 `nil, "timeout"`，其他启动或 I/O 错误返回 `nil, err`。
+- `island.process.spawn(cmd, opts?)` 接受相同的命令、工作目录、环境和标准输入。创建子进程后即返回 `{ pid = ... }`，启动失败返回 `nil, err`。`http` 和 `process.run` 在插件线程上成对调用 ABI 2 的 `busy_begin` / `busy_end`，覆盖等待期间的成功与失败路径。
+
+## 系统状态与订阅
+
+这三个模块的包内路径为 `island/{media,power,devices}.dll`。三个库的 `watch(event?)` 都接受可选的事件名，默认与模块名相同。成功时返回可 `:cancel()` 的 `IslandSubscription`，失败时返回 `nil, err`。插件用 `island.on(event, fn)` 接收事件。
+
+- **`island.media`** 的 `current()` 返回当前媒体会话的 `IslandMediaState`，无会话时返回 `nil`，读取失败时返回 `nil, err`。`position` 和 `duration` 以非负秒数表示，时长未知时为 0。若有封面，将编码字节串传给 `ui.image { bytes = state.cover }`。`watch()` 在媒体状态变化时投递 `"island.media"`，回调中可再次调用 `current()`。
+  - 播控传入生成按钮的快照：`play(state)`、`pause(state)`、`toggle(state)`、`next(state)`、`previous(state)`、`seek(state, seconds)`。各自对应独立的 `can_*` 能力；`can_toggle` 仅表示原生切换。`seek` 的位置以秒计。
+  - `session_id` 只在当前模块内标识系统会话，不持久化。同一应用的不同会话也要更换动作 Key。原生模块核对快照所属的实际会话、`app_id`、`title`、`artist`、`album` 和 `status`。成功返回 `true`；会话或状态已变、无会话或命令失败返回 `false, err`。界面按播放器事件更新，见[正在播放](plugins.md)。
+- **`island.power`** 的 `status()` 返回 `IslandPowerStatus`，读取失败时返回 `nil, err`。状态含电池是否存在、供电、充电与节电状态。有电池且系统报告电量时才提供 `percent`（0–100），可估算剩余放电时间时提供 `remaining_seconds`（正整数秒）。`watch()` 在电源状态变化时投递 `"island.power"`，回调中用 `status()` 读取新状态。
+- **`island.devices`** 的 `list()` 返回 `IslandDevice[]`，读取失败时返回 `nil, err`。初始枚举不投递事件。`watch()` 只在枚举完成后的连接或断开事件入队时投递 `"island.devices"`。回调中调用 `poll()` 一次取走当前队列中的 `IslandDeviceEvent[]`，队列为空时返回空数组。每项含设备字段及 `action`（`"connected"` 或 `"disconnected"`）。
+
+```lua
+local devices = require "island.devices"
+island.on("island.devices", function()
+  for _, device in ipairs(devices.poll()) do
+    island.log.info(device.action, device.name)
+  end
+end)
+local watch = assert(devices.watch())
+island.on("unload", function() watch:cancel() end)
+```
+
+## 实现与验收
+
+| 模块 | 分组 | 来源 | 备注 |
+|---|---|---|---|
+| `island.http` | 通用 | WinHTTP | 同步请求，默认超时 10 s，阻塞期间调用 `busy_begin/end` 暂停看门狗 |
+| `island.process` | 通用 | `CreateProcessW` | 无控制台窗口，代替 `os.execute` |
+| `island.utf8` | 通用 | Rust `str` / `char` | LuaJIT 无内置 `utf8` |
+| `island.media` | 系统状态 | `GlobalSystemMediaTransportControlsSessionManager` | 正在播放、封面、进度、控制 |
+| `island.power` | 系统状态 | `Windows.System.Power` / `GetSystemPowerStatus` | 电量、充电 |
+| `island.devices` | 系统状态 | `DeviceWatcher`（蓝牙/音频端点） | 连接/断开 |
+
+在模块内处理异常；每个模块的无头集成测试应覆盖错误、超时或崩溃恢复路径。原生线程通过 `IslandApi::post` 投递事件，模块在卸载前停止并等待自建线程退出。
+
+## LuaLS 签名
+
+类型声明见 [sdk/lua/island/](../sdk/lua/island/) 中的模块入口。`IslandSubscription` 由宿主的 `island.d.lua` 定义。

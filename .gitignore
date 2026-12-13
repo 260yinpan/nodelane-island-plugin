@@ -1,0 +1,6 @@
+target/
+*.pdb
+*.dll
+*.seed
+*.ed25519
+*.key

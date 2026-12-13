@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "island-plugins-qa"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+island-core = { path = "../../../island/crates/island-core" }
+island-script = { path = "../../../island/crates/island-script" }
+mlua = { version = "0.12.3", default-features = false, features = ["luajit"] }
+toml = "0.8"
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }

@@ -1,0 +1,441 @@
+use std::{collections::BTreeMap, sync::Arc};
+use windows::core::GUID;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Source {
+    Paired,
+    Render,
+    Capture,
+}
+
+impl Source {
+    pub const ALL: [Self; 3] = [Self::Paired, Self::Render, Self::Capture];
+}
+
+// More specific identities take precedence across a physical device's endpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Kind {
+    Bluetooth,
+    Microphone,
+    Speaker,
+    Camera,
+    Phone,
+    Headphones,
+}
+
+impl Kind {
+    pub fn classify(source: Source, name: &str, category: &str) -> Self {
+        let label = format!("{category} {name}").to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|word| label.contains(word));
+        if has(&[
+            "headphone",
+            "headset",
+            "earphone",
+            "earbud",
+            "airpods",
+            "buds",
+            "耳机",
+            "耳麦",
+            "耳機",
+            "耳麥",
+        ]) {
+            Self::Headphones
+        } else if has(&["smartphone", "iphone", "手机", "手機"])
+            || label
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| word == "phone")
+        {
+            Self::Phone
+        } else if has(&["camera", "webcam", "摄像", "攝像", "相机", "相機"]) {
+            Self::Camera
+        } else if source == Source::Render || has(&["speaker", "音箱", "扬声器", "揚聲器"])
+        {
+            Self::Speaker
+        } else if source == Source::Capture || has(&["microphone", "麦克风", "麥克風"]) {
+            Self::Microphone
+        } else {
+            Self::Bluetooth
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Headphones => "headphones",
+            Self::Speaker => "speaker",
+            Self::Microphone => "microphone",
+            Self::Phone => "phone",
+            Self::Camera => "camera",
+            Self::Bluetooth => "bluetooth",
+        }
+    }
+}
+
+pub(crate) fn physical_id(container: Option<GUID>, endpoint_id: &str) -> String {
+    // The base container identifies the computer, not a peripheral plugged into an audio jack.
+    const BASE_CONTAINER: GUID = GUID::from_u128(0x00000000_0000_0000_ffff_ffffffffffff);
+    match container.filter(|guid| *guid != GUID::zeroed() && *guid != BASE_CONTAINER) {
+        Some(guid) => format!("{guid:?}"),
+        None => endpoint_id.to_owned(),
+    }
+}
+
+pub(crate) struct Endpoint {
+    pub physical_id: String,
+    pub name: String,
+    pub kind: Kind,
+    pub connected: bool,
+    pub battery: Option<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Device {
+    pub id: String,
+    pub name: String,
+    pub kind: Kind,
+    pub connected: bool,
+    pub bluetooth: bool,
+    pub battery: Option<u8>,
+}
+
+// Classic and LE endpoints can both publish charge for the same container.
+struct Observation {
+    endpoint: Endpoint,
+    battery_revision: u64,
+}
+
+fn aggregate<'a>(
+    id: &str,
+    endpoints: impl Iterator<Item = (Source, &'a Observation)>,
+) -> Option<Device> {
+    let mut device = Device {
+        id: id.to_owned(),
+        name: String::new(),
+        kind: Kind::Bluetooth,
+        connected: false,
+        bluetooth: false,
+        battery: None,
+    };
+    let mut found = false;
+    let mut battery_priority = (false, 0);
+    for (source, observation) in endpoints {
+        let endpoint = &observation.endpoint;
+        found = true;
+        // Paired friendly names precede render/capture interface descriptions in the map.
+        if device.name.is_empty() && !endpoint.name.trim().is_empty() {
+            device.name.clone_from(&endpoint.name);
+        }
+        device.kind = device.kind.max(endpoint.kind);
+        device.connected |= endpoint.connected;
+        device.bluetooth |= source == Source::Paired;
+        // A disconnected AEP can retain an old charge even when enumerated last.
+        let priority = (endpoint.connected, observation.battery_revision);
+        if endpoint.battery.is_some() && priority > battery_priority {
+            battery_priority = priority;
+            device.battery = endpoint.battery;
+        }
+    }
+    if device.name.is_empty() {
+        device.name = device.kind.as_str().to_owned();
+    }
+    found.then_some(device)
+}
+
+#[derive(Default)]
+pub(crate) struct Inventory {
+    endpoints: BTreeMap<(Source, String), Observation>,
+    battery_revision: u64,
+    enumerated: [bool; Source::ALL.len()],
+    // Sorted by physical ID. Present only after every source has supplied its baseline.
+    snapshot: Option<Arc<Vec<Device>>>,
+}
+
+impl Inventory {
+    pub fn complete(&mut self, source: Source) {
+        self.enumerated[source as usize] = true;
+        if self.snapshot.is_none() && self.enumerated == [true; Source::ALL.len()] {
+            self.snapshot = Some(Arc::new(self.online()));
+        }
+    }
+
+    pub fn stopped(&mut self, source: Source) {
+        self.enumerated[source as usize] = false;
+        self.snapshot = None;
+    }
+
+    pub fn snapshot(&self) -> Option<Arc<Vec<Device>>> {
+        self.snapshot.clone()
+    }
+
+    pub fn online(&self) -> Vec<Device> {
+        let mut groups = BTreeMap::<&str, Vec<_>>::new();
+        for ((source, _), endpoint) in &self.endpoints {
+            groups
+                .entry(&endpoint.endpoint.physical_id)
+                .or_default()
+                .push((*source, endpoint));
+        }
+        groups
+            .into_iter()
+            .filter_map(|(id, group)| {
+                aggregate(id, group.into_iter()).filter(|device| device.connected)
+            })
+            .collect()
+    }
+
+    /// A changed ContainerId can affect both the old and new physical device.
+    /// Event action is completely determined by the resulting connected bit.
+    pub fn change(
+        &mut self,
+        key: (Source, String),
+        endpoint: Option<Endpoint>,
+        mut emit: impl FnMut(Device),
+    ) {
+        let new_id = endpoint.as_ref().map(|e| e.physical_id.clone());
+        let previous = if let Some(endpoint) = endpoint {
+            let previous = self.endpoints.get(&key);
+            let mut battery_revision = previous.map_or(0, |e| e.battery_revision);
+            if endpoint.battery.is_some()
+                && previous.and_then(|e| e.endpoint.battery) != endpoint.battery
+            {
+                self.battery_revision += 1;
+                battery_revision = self.battery_revision;
+            }
+            self.endpoints.insert(
+                key,
+                Observation {
+                    endpoint,
+                    battery_revision,
+                },
+            )
+        } else {
+            self.endpoints.remove(&key)
+        };
+        let Some(snapshot) = &mut self.snapshot else {
+            return;
+        };
+        let old_id = previous.map(|e| e.endpoint.physical_id);
+        let new_id = new_id.filter(|id| Some(id) != old_id.as_ref());
+        for id in old_id.into_iter().chain(new_id) {
+            let after = aggregate(
+                &id,
+                self.endpoints.iter().filter_map(|((source, _), observed)| {
+                    (observed.endpoint.physical_id == id).then_some((*source, observed))
+                }),
+            );
+            let position = snapshot.binary_search_by(|d| d.id.cmp(&id));
+            match (position, after) {
+                (Ok(i), Some(after)) if snapshot[i] == after => {}
+                (Ok(i), Some(after)) if after.connected => {
+                    Arc::make_mut(snapshot)[i] = after;
+                }
+                (Err(i), Some(after)) if after.connected => {
+                    Arc::make_mut(snapshot).insert(i, after.clone());
+                    emit(after);
+                }
+                (Ok(i), after) => {
+                    let mut removed = Arc::make_mut(snapshot).remove(i);
+                    removed.connected = false;
+                    emit(after.unwrap_or(removed));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(name: &str, connected: bool, battery: Option<u8>) -> Endpoint {
+        Endpoint {
+            physical_id: "headset-container".into(),
+            name: name.into(),
+            kind: Kind::classify(Source::Paired, name, ""),
+            connected,
+            battery,
+        }
+    }
+
+    #[test]
+    fn paired_render_and_capture_share_one_stable_id_and_friendly_name() {
+        let guid = GUID::from_u128(0x12345678_abcd_4321_8888_001122334455);
+        let mut inventory = Inventory::default();
+        for (source, id, name) in [
+            (Source::Capture, "hfp", "Headset Microphone"),
+            (Source::Render, "a2dp", "Stereo"),
+            (Source::Paired, "aep", "AirPods"),
+        ] {
+            let mut e = endpoint(
+                name,
+                source != Source::Paired,
+                (source == Source::Paired).then_some(0),
+            );
+            e.physical_id = physical_id(Some(guid), id);
+            inventory.change((source, id.into()), Some(e), |_| panic!("baseline event"));
+        }
+        assert_eq!(
+            inventory.online(),
+            [Device {
+                id: format!("{guid:?}"),
+                name: "AirPods".into(),
+                kind: Kind::Headphones,
+                connected: true,
+                bluetooth: true,
+                battery: Some(0),
+            }]
+        );
+        assert_eq!(physical_id(Some(GUID::zeroed()), "a"), "a");
+        assert_eq!(physical_id(None, "b"), "b");
+        assert_eq!(
+            physical_id(Some(GUID::from_u128(u64::MAX.into())), "jack"),
+            "jack"
+        );
+    }
+
+    #[test]
+    fn enumeration_is_silent_and_only_physical_connection_changes_notify() {
+        let mut inventory = Inventory::default();
+        let mut events = Vec::new();
+        let aep = (Source::Paired, "aep".to_owned());
+        let audio = (Source::Render, "out".to_owned());
+        let mic = (Source::Capture, "mic".to_owned());
+        let headset = |connected, battery| Some(endpoint("Buds", connected, battery));
+        inventory.change(aep.clone(), headset(false, None), |d| events.push(d));
+        inventory.complete(Source::Paired);
+        inventory.change(aep.clone(), headset(true, Some(42)), |d| events.push(d));
+        inventory.change(audio.clone(), headset(true, None), |d| events.push(d));
+        inventory.complete(Source::Render);
+        inventory.change(mic.clone(), headset(true, None), |d| events.push(d));
+        inventory.complete(Source::Capture);
+        assert!(inventory.snapshot().is_some() && events.is_empty());
+        inventory.change(mic, None, |d| events.push(d));
+        inventory.change(aep.clone(), headset(false, None), |d| events.push(d));
+        assert!(events.is_empty());
+        inventory.change(audio.clone(), None, |d| events.push(d)); // last online endpoint
+        assert!(inventory.snapshot().unwrap().is_empty());
+        inventory.change(audio.clone(), headset(true, None), |d| events.push(d));
+        inventory.change(aep.clone(), headset(true, None), |d| events.push(d));
+        for charge in [80, 80, 79, 78] {
+            inventory.change(aep.clone(), headset(true, Some(charge)), |d| events.push(d));
+            assert_eq!(inventory.snapshot().unwrap()[0].battery, Some(charge));
+        }
+        inventory.change(aep, None, |d| events.push(d));
+        inventory.change(audio, None, |d| events.push(d)); // remove last record
+        assert_eq!(
+            events
+                .iter()
+                .map(|d| (d.connected, d.battery))
+                .collect::<Vec<_>>(),
+            [(false, None), (true, None), (false, None)]
+        );
+        assert!(
+            events
+                .iter()
+                .all(|d| d.id == "headset-container" && !d.name.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_late_container_id_moves_the_endpoint_out_of_its_fallback_group() {
+        let mut inventory = Inventory::default();
+        let key = (Source::Render, "interface-id".to_owned());
+        let mut before = endpoint("", true, None);
+        before.physical_id.clone_from(&key.1);
+        inventory.change(key.clone(), Some(before), |_| unreachable!());
+        for source in Source::ALL {
+            inventory.complete(source);
+        }
+        let mut events = Vec::new();
+        inventory.change(key, Some(endpoint("USB Headset", true, None)), |d| {
+            events.push(d)
+        });
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].name, "bluetooth");
+        assert!(!events[0].connected);
+        assert!(events[1].connected);
+        assert_eq!(inventory.snapshot().unwrap().as_slice(), &events[1..]);
+    }
+
+    #[test]
+    fn newest_charge_wins_across_classic_and_le_without_replaying_stale_readings() {
+        let mut inventory = Inventory::default();
+        let classic = (Source::Paired, "classic".to_owned());
+        let le = (Source::Paired, "le".to_owned());
+        inventory.change(
+            classic.clone(),
+            Some(endpoint("Buds", true, Some(90))),
+            |_| unreachable!(),
+        );
+        inventory.change(
+            le.clone(),
+            Some(endpoint("Buds", true, None)),
+            |_| unreachable!(),
+        );
+        for source in Source::ALL {
+            inventory.complete(source);
+        }
+        for (key, value, expected) in [
+            (le.clone(), 89, 89),
+            (classic.clone(), 90, 89),
+            (classic, 88, 88),
+            (le, 89, 88),
+        ] {
+            inventory.change(key, Some(endpoint("Buds", true, Some(value))), |_| {
+                panic!("charge update queued a connection event")
+            });
+            assert_eq!(inventory.snapshot().unwrap()[0].battery, Some(expected));
+        }
+    }
+
+    #[test]
+    fn connected_classic_charge_precedes_a_later_disconnected_le_reading() {
+        let mut inventory = Inventory::default();
+        let classic = (Source::Paired, "classic".to_owned());
+        let silent = |_| panic!("unexpected connection event");
+        inventory.change(
+            classic.clone(),
+            Some(endpoint("Buds", true, Some(80))),
+            silent,
+        );
+        inventory.change(
+            (Source::Paired, "le".into()),
+            Some(endpoint("Buds", false, Some(30))),
+            silent,
+        );
+        assert_eq!(inventory.online()[0].battery, Some(80));
+        for source in Source::ALL {
+            inventory.complete(source);
+        }
+        let baseline = inventory.snapshot().unwrap();
+        assert!(Arc::ptr_eq(&baseline, &inventory.snapshot().unwrap()));
+        inventory.change(classic, Some(endpoint("Buds", true, None)), silent);
+        assert_eq!(inventory.snapshot().unwrap()[0].battery, Some(30));
+        assert_eq!(baseline[0].battery, Some(80));
+    }
+
+    #[test]
+    fn kind_uses_categories_names_and_interface_classes() {
+        for (source, name, category, expected) in [
+            (Source::Render, "USB DAC", "", "speaker"),
+            (Source::Capture, "USB ADC", "", "microphone"),
+            (Source::Paired, "Pixel", "Phone.SmartPhone", "phone"),
+            (Source::Paired, "Office", "Video.Webcam", "camera"),
+            (Source::Paired, "Input", "Audio.Microphone", "microphone"),
+            (Source::Paired, "Portable", "Audio.Speaker", "speaker"),
+            (Source::Paired, "Keyboard", "", "bluetooth"),
+            (Source::Capture, "耳麦", "", "headphones"),
+            (Source::Paired, "耳机", "", "headphones"),
+            (Source::Paired, "Studio", "Audio.Headphone", "headphones"),
+            (Source::Render, "Galaxy Buds", "", "headphones"),
+            (Source::Capture, "EARBUDS Microphone", "", "headphones"),
+            (Source::Render, "Hands-Free Headset", "", "headphones"),
+        ] {
+            assert_eq!(
+                Kind::classify(source, name, category).as_str(),
+                expected,
+                "{source:?} {name} {category}"
+            );
+        }
+    }
+}

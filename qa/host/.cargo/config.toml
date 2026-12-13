@@ -1,0 +1,5 @@
+[env]
+LUA_INC = { value = "../../../island/third_party/luajit/src", relative = true, force = true }
+LUA_LIB = { value = "", force = true }
+LUA_LIB_NAME = { value = "lua51", force = true }
+LUA_LINK = { value = "dylib", force = true }
