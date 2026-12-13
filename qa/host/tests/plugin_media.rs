@@ -54,7 +54,7 @@ fn discover_reads_the_media_header_settings_and_channel() {
         spec.description.as_deref(),
         Some("系统媒体会话曲目状态与播控")
     );
-    assert_eq!(spec.version, "0.1.1");
+    assert_eq!(spec.version, "0.1.2");
     assert_eq!(spec.author.as_deref(), Some("Island"));
     assert_eq!(spec.api, 1);
     assert_eq!(
@@ -210,17 +210,23 @@ function media.current()
         position = position, duration = scenario == "live" and 0 or (scenario == "last" and 125.5 or 125),
         can_play = scenario ~= "toggle-paused", can_pause = scenario ~= "no_toggle" and scenario ~= "toggle-only",
         can_toggle = scenario ~= "no_toggle" and scenario ~= "paused",
-        can_previous = scenario ~= "no_previous", can_next = scenario ~= "no_next", can_seek = false,
+        can_previous = scenario ~= "no_previous", can_next = scenario ~= "no_next",
+        can_seek = scenario == "seekable" or scenario == "seek-denied" or scenario == "track:新歌",
     }
 end
 for _, name in ipairs({"previous", "toggle", "next", "play", "pause", "seek"}) do
-    media[name] = function(target)
+    media[name] = function(target, seconds)
         local current = media.current()
         if current.session_id ~= target.session_id or current.title ~= target.title or current.status ~= target.status then
             return false, "media target changed"
         end
         record("control " .. name)
-        if scenario == "declined" then return false, "command declined" end
+        if scenario == "declined" or scenario == "seek-denied" then return false, "command declined" end
+        if name == "seek" then
+            assert(current.can_seek)
+            position = seconds
+            record("seek " .. seconds)
+        end
         return true
     end
 end
@@ -434,7 +440,7 @@ fn has_text(layout: &Layout, content: &str) -> bool {
 
 fn progress(layout: &Layout) -> Option<f32> {
     layout.primitives.iter().find_map(|p| match p.paint {
-        Paint::Progress(value) => Some(value.value),
+        Paint::Progress(value) | Paint::Slider(value) => Some(value.value),
         _ => None,
     })
 }
@@ -704,6 +710,56 @@ fn declined_control_reports_failure_until_the_next_player_update() {
     assert!(p.trace().contains("warn command declined"));
     p.session("plain");
     assert!(has_text(&expanded(&p.snapshot()), "林声"));
+}
+
+#[test]
+fn seeking_respects_the_current_track_and_recovers_after_a_refusal() {
+    let p = Playback::start();
+    let seek = |layout: &Layout, value| {
+        let bar = layout
+            .primitives
+            .iter()
+            .find(|b| matches!(b.paint, Paint::Slider(_)))
+            .unwrap();
+        assert!(p.host.route(StageEvent::SliderCommit {
+            owner: Owner::Activity(playback_id()),
+            node: bar.id.clone(),
+            path: bar.path.clone(),
+            value,
+        }));
+        p.sync();
+    };
+    p.session("plain");
+    assert!(matches!(
+        primitive(&expanded(&p.snapshot()), "bar").paint,
+        Paint::Progress(_)
+    ));
+    p.present(Some(Presentation::Expanded));
+    p.drain_transition();
+    p.session("seek-denied");
+    let old = expanded(&p.snapshot());
+    seek(&old, 0.5);
+    let failed = expanded(&p.snapshot());
+    assert_timeline(&failed, 64, 125);
+    assert!(has_text(&failed, "播控失败，请在播放器中重试"));
+    p.session("track:新歌");
+    let current = expanded(&p.snapshot());
+    seek(&old, 0.5);
+    assert!(p.host.try_recv().is_none());
+    seek(&current, 0.75);
+    let result = expanded(&p.snapshot());
+    near(progress(&result).unwrap(), 0.75);
+    assert!(has_text(&result, "1:33"));
+    assert!(p.trace().contains("seek 93.75"));
+    assert_eq!(p.trace().matches("control seek").count(), 2);
+    p.second();
+    assert!(has_text(&expanded(&p.snapshot()), "1:34"));
+    seek(&current, 1.);
+    assert_timeline(&expanded(&p.snapshot()), 125, 125);
+    p.assert_quiet();
+    seek(&current, 0.);
+    assert_timeline(&expanded(&p.snapshot()), 0, 125);
+    p.assert_timers(1);
 }
 
 #[test]

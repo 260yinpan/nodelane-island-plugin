@@ -3,7 +3,7 @@
 @id          media
 @name        正在播放
 @description 系统媒体会话曲目状态与播控
-@version     0.1.1
+@version     0.1.2
 @author      Island
 @api         1
 @icon        Music
@@ -37,7 +37,7 @@ local activity_id = "playback"
 local color = p.color
 local act, presentation, tick, last_read_error
 local track_id = 0
-local toggle_details
+local toggle_details, seek
 
 local function fmt_time(seconds)
     return string.format("%d:%02d", math.floor(seconds / 60), math.floor(seconds % 60))
@@ -123,8 +123,13 @@ local function view(s)
     }
     local timeline = show_timeline(s)
     if timeline then
+        -- 换曲撤销旧滑块的手势；直播、只读会话和旧宿主保留原有行为。
+        local value = s.position / s.duration
+        local bar = s.can_seek and ui.slider
+            and ui.slider(value, seek, { key = track_id .. ":seek", color = cfg.accent })
+            or ui.progress(value, { key = "bar", color = cfg.accent })
         bottom = ui.vstack { spacing = p.gap.controls, align = "start",
-            ui.progress(s.position / s.duration, { key = "bar", color = cfg.accent }),
+            bar,
             ui.hstack { spacing = p.gap.controls,
                 ui.text(fmt_time(s.position), { key = "pos", style = "caption", color = color.tertiary, transition = "numeric" }),
                 ui.spacer(0),
@@ -185,6 +190,21 @@ local function publish(s, accent_changed)
     end
 end
 
+seek = function(value)
+    local state = act.state
+    if not state.can_seek or not show_timeline(state) then return end
+    local seconds = value * state.duration
+    local ok, err = media.seek(state, seconds)
+    if err then island.log.warn(err) end
+    -- 播放器确认后才从新位置重新计秒；被拒绝时回传原值让滑块复位。
+    if ok then
+        stop_tick()
+        state.position = seconds
+    end
+    state.control_failed = not ok
+    publish(state)
+end
+
 local function refresh(details, accent_changed)
     local s, err = media.current()
     if not s or s.status == "closed" then
@@ -227,7 +247,7 @@ island.preview(function(request)
         local track = {
             title = "海岸线", artist = "岛屿乐队", album = "沿途",
             position = 96, duration = 243, images = {}, playing = true, details = true,
-            can_previous = true, can_toggle = true, can_next = true,
+            can_previous = true, can_toggle = true, can_next = true, can_seek = true,
         }
         track.seed = track_seed(track)
         return { view = view(track), accent = cfg.accent }
