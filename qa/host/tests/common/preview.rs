@@ -1,5 +1,5 @@
 use island_core::{
-    activity::{ChannelPolicy, ExpandedTier, InterruptionLevel},
+    activity::{ChannelPolicy, ExpandedSize, InterruptionLevel},
     layout::{self, Monospace, Paint},
     prefs::PreviewRequest,
 };
@@ -48,9 +48,9 @@ pub fn check(host: &PluginHost, id: &str, channel: &str, expected: &str) {
             assert!(views.minimal.is_some(), "{id}/{channel}");
         }
         let tier = if prominent {
-            ExpandedTier::Xl
+            ExpandedSize::Xl
         } else {
-            views.expanded.size.into()
+            views.expanded.size
         };
         let expanded = layout::expanded(&views, tier, 1920., &Monospace);
         assert!(

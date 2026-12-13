@@ -409,12 +409,12 @@ fn check_minimal(layout: &Layout, name: &str, color: Color, both: bool) {
                 CanvasOp::Rect {
                     rect: Rect::new(14., 14., 8., 8.),
                     corner: 4.,
-                    color: Color::ISLAND_BG
+                    color: Color::ISLAND_BG.into()
                 },
                 CanvasOp::Rect {
                     rect: Rect::new(15., 15., 6., 6.),
                     corner: 3.,
-                    color: MIC
+                    color: MIC.into()
                 },
             ]
         );
@@ -497,7 +497,7 @@ fn check(command: HostCommand, capture: Capture<'_>, compact_app: &str, expanded
     assert_eq!(closed.primitives.len(), icons.len() + 1);
     assert_eq!(texts(&closed, Slot::CompactTrailing), [compact_app]);
 
-    let expanded = layout::expanded(&views, size.into(), 1280., &Monospace);
+    let expanded = layout::expanded(&views, size, 1280., &Monospace);
     let both = matches!(capture, Capture::Both(..));
     check_minimal(
         &layout::minimal(&views, None, &Monospace),

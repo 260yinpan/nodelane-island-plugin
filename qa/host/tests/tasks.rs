@@ -28,7 +28,7 @@ fn task(host: &PluginHost, id: &str, status: &str, progress: Option<f32>) -> Lay
         panic!("missing Compact status");
     };
     assert_eq!(text.content.as_ref(), status);
-    let layout = layout::expanded(&s.views, s.views.expanded.size.into(), 1920., &Monospace);
+    let layout = layout::expanded(&s.views, s.views.expanded.size, 1920., &Monospace);
     let bar = layout.primitives.iter().find_map(|p| match p.paint {
         Paint::Progress(bar) => Some(bar.value),
         _ => None,
@@ -45,6 +45,7 @@ fn click(host: &PluginHost, id: &str, layout: &Layout, key: &str) {
         owner: Owner::Activity(ActivityId::new("tasks", id)),
         node,
         path: button.path.clone(),
+        toggle: None,
     }));
 }
 

@@ -1,6 +1,6 @@
 //! 在独立 LuaJIT 线程上运行电池插件。
-#[path = "common/modules.rs"]
-mod modules;
+#[path = "common/cdylib.rs"]
+mod cdylib;
 #[path = "common/preview.rs"]
 mod preview;
 #[allow(dead_code)]
@@ -10,7 +10,7 @@ mod support;
 use island_core::{
     activity::{
         ActivityId, ActivityViews, AlertEndReason, AlertSnapshot, ChannelPolicy, DEFAULT_ALERT_TTL,
-        ExpandedSize, ExpandedTier, HostCommand, InterruptionLevel, Residency,
+        ExpandedSize, HostCommand, InterruptionLevel, Residency,
     },
     arbiter::Owner,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
@@ -61,9 +61,7 @@ fn discovers_the_header_and_runs_with_the_shipped_power_dll() {
     ];
     assert_eq!(battery.policy.channels, channels.into());
 
-    let (_, dll) = modules::artifacts()
-        .find(|(name, _)| *name == "power")
-        .unwrap();
+    let dll = cdylib::build(&["power"], false).join("island_power.dll");
     let lib = f.dir.join("plugins");
     fs::create_dir_all(lib.join("island")).unwrap();
     fs::copy(dll, lib.join("island/power.dll")).unwrap();
@@ -238,6 +236,7 @@ impl Battery {
             owner: Owner::Alert(alert.id.clone()),
             node: button.id.clone(),
             path: button.path.clone(),
+            toggle: None,
         }));
         self.sync(&[Dismiss(&alert.channel)]);
     }
@@ -295,7 +294,7 @@ fn alert(commands: Vec<HostCommand>, pct: u8) -> AlertSnapshot {
         Slot::CompactTrailing,
         &format!("{pct}%"),
     );
-    let expanded = layout::expanded(&a.views, a.views.expanded.size.into(), 1920., &Monospace);
+    let expanded = layout::expanded(&a.views, a.views.expanded.size, 1920., &Monospace);
     assert!(expanded.has_elements());
     if a.channel.as_ref() == "low" {
         text_at(&expanded, Slot::Center, &format!("剩余 {pct}%"));
@@ -321,7 +320,7 @@ fn check_level(commands: &[HostCommand], pct: u8) -> Layout {
             .any(|p| p.path.slot == Slot::CompactLeading && matches!(p.paint, Paint::Symbol(_)))
     );
     text_at(&source, Slot::CompactTrailing, &format!("{pct}%"));
-    let expanded = layout::expanded(&s.views, ExpandedTier::M, 1920., &Monospace);
+    let expanded = layout::expanded(&s.views, ExpandedSize::M, 1920., &Monospace);
     assert!(compact(&s.views, Some(&expanded)).primitives.is_empty());
     assert!(layout::minimal(&s.views, None, &Monospace).has_elements());
     assert!(
@@ -356,9 +355,9 @@ fn check_critical_layout(a: &AlertSnapshot) -> Layout {
     );
     // 用户在横幅与强提醒间切换时，复用同一份快照，徽标与关闭按钮按实际 Slot 排版。
     for (tier, width, side, radius, glyph, row) in [
-        (ExpandedTier::L, 1920., 56., 16., 24., 340.),
-        (ExpandedTier::L, 320., 56., 16., 24., 248.),
-        (ExpandedTier::Xl, 1920., 64., 20., 28., 432.),
+        (ExpandedSize::L, 1920., 56., 16., 24., 340.),
+        (ExpandedSize::L, 320., 56., 16., 24., 248.),
+        (ExpandedSize::Xl, 1920., 64., 20., 28., 432.),
     ] {
         let layout = layout::expanded(&a.views, tier, width, &Monospace);
         let badge = layout
@@ -374,10 +373,10 @@ fn check_critical_layout(a: &AlertSnapshot) -> Layout {
             matches!(&badge.paint, Paint::Symbol(s) if s.badge.is_some() && s.size == Some(glyph))
         );
         let button = dismiss_button(&layout);
-        assert_eq!(button.paint, Paint::Button(None));
+        assert!(matches!(&button.paint, Paint::Button(b) if b.enabled() && b.accent.is_none()));
         assert_eq!((button.rect.width, button.rect.height), (row, 38.));
     }
-    let expanded = layout::expanded(&a.views, ExpandedTier::Xl, 1920., &Monospace);
+    let expanded = layout::expanded(&a.views, ExpandedSize::Xl, 1920., &Monospace);
     assert!(
         expanded
             .primitives
@@ -440,7 +439,7 @@ fn plugged_samples_show_the_supply_state_in_level_and_charging() {
             Slot::CompactLeading,
             "已连接电源",
         );
-        let expanded = layout::expanded(&charging.views, ExpandedTier::S, 1920., &Monospace);
+        let expanded = layout::expanded(&charging.views, ExpandedSize::S, 1920., &Monospace);
         text_at(&expanded, Slot::Center, alert_sub);
         b.sample("dc 80", &[Dismiss("charging")]);
     }
@@ -464,14 +463,14 @@ fn level_only_publishes_when_the_displayed_estimate_or_other_state_changes() {
 fn acknowledging_a_cold_start_critical_latches_low_until_it_rearms() {
     let (b, startup) = Battery::start("dc 10", &[Alert("critical")]);
     let critical = alert(startup, 10);
-    let expanded = layout::expanded(&critical.views, ExpandedTier::Xl, 1920., &Monospace);
+    let expanded = layout::expanded(&critical.views, ExpandedSize::Xl, 1920., &Monospace);
     b.click_dismiss(&critical, &expanded);
     b.sample("dc 11", &[]);
     b.sample("dc 22", &[]);
     b.sample("dc 20", &[]);
     b.sample("dc 23", &[]);
     let low = alert(b.sample("dc 20", &[Alert("low")]), 20);
-    let expanded = layout::expanded(&low.views, ExpandedTier::S, 1920., &Monospace);
+    let expanded = layout::expanded(&low.views, ExpandedSize::S, 1920., &Monospace);
     b.click_dismiss(&low, &expanded);
     b.sample("dc 19", &[]);
     b.unload();
@@ -497,7 +496,7 @@ fn low_rearms_at_23_and_critical_can_be_acknowledged_by_its_layout_key() {
         b.sample("dc 10 300", &[Dismiss("low"), Alert("critical")]),
         10,
     );
-    let expanded = layout::expanded(&first.views, ExpandedTier::Xl, 1920., &Monospace);
+    let expanded = layout::expanded(&first.views, ExpandedSize::Xl, 1920., &Monospace);
     text_at(&expanded, Slot::Bottom, "预计剩余 5 分钟");
     let updated = alert(b.sample("dc 8", &[Alert("critical")]), 8);
     assert_eq!(first.id, updated.id);

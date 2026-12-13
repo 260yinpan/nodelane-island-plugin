@@ -283,7 +283,7 @@ fn check_current(lua: &Lua) -> mlua::Result<bool> {
                 local seconds = s[key]
                 assert(type(seconds) == "number" and seconds >= 0 and seconds < math.huge, key)
             end
-            for _, key in ipairs({"can_play", "can_pause", "can_toggle", "can_next", "can_previous", "can_seek"}) do
+            for _, key in ipairs({"is_video", "can_play", "can_pause", "can_toggle", "can_next", "can_previous", "can_seek"}) do
                 assert(type(s[key]) == "boolean", key)
             end
             return true
@@ -312,6 +312,7 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
             assert(s.app_id == "test.player" and s.title == "曲名")
             assert(s.artist == "artist" and s.album == "album")
             assert(s.status == (playing and "playing" or "paused") and s.playing == playing)
+            assert(s.is_video == false)
             assert(s.position == 1.25 and s.duration == 90)
             assert(s.cover == (playing and string.char(255, 0, 129) or nil))
             for _, name in ipairs({"play", "pause", "toggle", "next", "previous", "seek"}) do
@@ -362,6 +363,8 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
         end
         local other, same = open("toggle", "accepted")
         assert(s.session_id ~= same.session_id)
+        local accepted, err = other.lyrics(s, "old.lyrics")
+        assert(accepted == nil and err == "media target changed")
         -- 会话已切换但旧模块还没有收到事件；新模块也不能接受旧快照。
         for _, m in ipairs({media, other}) do
             local ok, err = m.toggle(s)
@@ -471,7 +474,7 @@ fn standalone_module_reads_current_and_reports_the_missing_host() -> Result {
     lua.load(r#"
         assert(island == nil)
         local media = require "island.media"
-        for _, key in ipairs({"current", "watch", "play", "pause", "toggle", "next", "previous", "seek"}) do
+        for _, key in ipairs({"current", "watch", "play", "pause", "toggle", "next", "previous", "seek", "output", "set_volume", "lyrics"}) do
             assert(type(media[key]) == "function", key)
         end
         local function missing(...)
@@ -487,7 +490,7 @@ fn standalone_module_reads_current_and_reports_the_missing_host() -> Result {
 }
 
 #[test]
-fn invalid_watch_and_seek_arguments_raise_lua_errors() -> Result {
+fn invalid_media_arguments_are_rejected_before_dispatch() -> Result {
     let files = test_files()?;
     let vm = HostedVm::new(&files)?;
     vm.lua.load(r#"
@@ -505,9 +508,52 @@ fn invalid_watch_and_seek_arguments_raise_lua_errors() -> Result {
         rejects(media.seek, s)
         for _, seconds in ipairs({false, {}, "1", -1, 0/0, math.huge, -math.huge}) do
             rejects(media.seek, s, seconds)
+            rejects(media.set_volume, "old", seconds)
         end
+        rejects(media.set_volume, "old", 1.01)
+        rejects(media.set_volume, "", 0)
+        rejects(media.output, "true")
+        rejects(media.lyrics, s)
+        rejects(media.lyrics, s, "bad\0name")
+        rejects(media.lyrics, {}, "lyrics")
+        local result, err = media.lyrics(s, "lyrics")
+        assert(result == nil and err == "expected positive duration")
+        assert(media.lyrics(nil))
     "#).exec()?;
     assert_eq!(vm.take_busy_pairs(), 0);
+    Ok(())
+}
+
+#[test]
+fn output_reports_levels_and_rejects_a_stale_endpoint_without_adjusting_volume() -> Result {
+    let files = test_files()?;
+    let vm = HostedVm::new(&files)?;
+    vm.lua
+        .load(
+            r#"
+        local output, err = media.output()
+        if output then
+            assert(type(output.id) == "string" and #output.id > 0)
+            assert(output.volume >= 0 and output.volume <= 1)
+            assert(output.peak >= 0 and output.peak <= 1)
+            assert(output.bands == nil)
+        else
+            assert(type(err) == "string" and #err > 0)
+        end
+        local sample = media.output(true)
+        if sample and sample.bands then
+            assert(#sample.bands == 7)
+            for _, v in ipairs(sample.bands) do assert(v >= 0 and v <= 1) end
+        end
+        local stopped = media.output(false)
+        assert(not stopped or stopped.bands == nil)
+        local updated, why = media.set_volume("fixture.invalid", 0.5)
+        assert(updated == nil and type(why) == "string" and #why > 0)
+        if output then assert(why:find("audio output changed", 1, true)) end
+    "#,
+        )
+        .exec()?;
+    assert_eq!(vm.take_busy_pairs(), 4);
     Ok(())
 }
 
@@ -543,7 +589,6 @@ fn watch_survives_gc_until_cancel_then_current_resumes_synchronous_reads() -> Re
         .load(
             r#"
         cancelled = assert(weak[1])
-        cancelled:cancel()
         cancelled:cancel()
         cancelled:cancel()
     "#,
@@ -621,6 +666,40 @@ fn cancelling_one_subscription_keeps_the_other_names_and_cached_state_live() -> 
     vm.check_watched_current("first")?;
     vm.lua.load("b:cancel()").exec()?;
     assert!(vm.current_busy_pairs()? > 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "手动验证在线取词、原生线程回投整首 LRC 和在途卸载"]
+fn live_lyrics_reach_lua_and_unload_interrupts_the_next_request() -> Result {
+    // 夹具要用 LuaJIT 的 loadlib 直接取导出函数，绕过宿主 require 的 Unicode 路径适配。
+    let files = Files::with_plugins("Island lyrics");
+    let dll = files.dir.join("plugins/fixture.dll");
+    fs::copy(media_dll(true), &dll)?;
+    files.plugin("lyrics", r#"
+        local open = assert(package.loadlib(island.native("fixture.dll"), "luaopen_island_media_fixture"))
+        local media, s = open("pause", "accepted")
+        s.title, s.artist, s.album, s.duration = "晴天", "周杰伦", "叶惠美", 270
+        island.on("fixture.lyrics", function(lrc)
+            local _, count = lrc:gsub("%[%d+:%d+", "")
+            assert(count > 10, "missing timed lines")
+            assert(media.lyrics(nil))
+            assert(media.lyrics(s, "fixture.next"))
+            island.activity { id = "received" }
+        end)
+        assert(media.lyrics(s, "fixture.lyrics"))
+    "#);
+    // SAFETY: 临时目录只包含当前测试入口和本仓库构建的夹具。
+    let mut host = unsafe { PluginHost::open(&files.dir) }?;
+    let ready = host.recv_timeout(Duration::from_secs(16));
+    assert!(
+        matches!(&ready, Some(HostCommand::Upsert(s)) if s.id.id.as_ref() == "received"),
+        "{ready:?}"
+    );
+    let start = Instant::now();
+    assert_eq!(host.unload("lyrics"), UnloadResult::Exited);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    transient(|| fs::remove_file(&dll))?;
     Ok(())
 }
 

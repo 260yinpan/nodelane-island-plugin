@@ -1,7 +1,9 @@
 //! The island.media Lua C module for Windows Global System Media Transport Controls.
 
+mod audio;
 mod callbacks;
 mod lua;
+mod lyrics;
 mod media;
 mod runtime;
 mod watch;
@@ -25,6 +27,8 @@ const CLOSED: &str = "media module is closed";
 struct Module {
     host: Option<Host>,
     worker: Option<Worker>,
+    lyrics: Option<lyrics::Lookup>,
+    output: Option<audio::Output>,
     callbacks: Option<Callbacks>,
     source: Option<Source>,
     session_id: u64,
@@ -37,6 +41,8 @@ impl Module {
         Ok(Self {
             host,
             worker: None,
+            lyrics: None,
+            output: None,
             callbacks: None,
             source: None,
             session_id: 0,
@@ -110,6 +116,9 @@ const FUNCTIONS: &[(&CStr, lua::Function)] = &[
     (c"next", next),
     (c"previous", previous),
     (c"seek", seek),
+    (c"output", lua::output),
+    (c"set_volume", lua::set_volume),
+    (c"lyrics", lua::lyrics),
 ];
 
 #[unsafe(no_mangle)]
@@ -144,7 +153,7 @@ extern "C-unwind" fn current(lua: Lua) -> c_int {
 }
 
 fn push_state(lua: Lua, state: &State, id: u64) {
-    lua.table(16);
+    lua.table(17);
     lua.bytes(id.to_string().as_bytes());
     lua.set(c"session_id");
     for (key, value) in [
@@ -167,6 +176,7 @@ fn push_state(lua: Lua, state: &State, id: u64) {
     lua.set(c"duration");
     for (name, value) in [
         (c"playing", state.status == "playing"),
+        (c"is_video", state.is_video),
         (c"can_play", state.can_play),
         (c"can_pause", state.can_pause),
         (c"can_toggle", state.can_toggle),
@@ -180,7 +190,7 @@ fn push_state(lua: Lua, state: &State, id: u64) {
 }
 
 extern "C-unwind" fn watch(lua: Lua) -> c_int {
-    let name = match lua.event() {
+    let name = match lua.event(1) {
         Ok(name) => name,
         Err(e) => return lua.error(e),
     };

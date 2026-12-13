@@ -6,7 +6,7 @@ use std::{
     slice,
 };
 
-use crate::Module;
+use crate::{CLOSED, Module, audio, lyrics::Lookup};
 
 #[cfg(test)]
 pub(crate) mod fixture;
@@ -15,6 +15,7 @@ const GLOBALS: c_int = -10002;
 const OWNER: c_int = GLOBALS - 1;
 const NONE: c_int = -1;
 const NIL: c_int = 0;
+const BOOLEAN: c_int = 1;
 const LIGHTUSERDATA: c_int = 2;
 const NUMBER: c_int = 3;
 const STRING: c_int = 4;
@@ -35,6 +36,7 @@ unsafe extern "C-unwind" {
     fn lua_settop(l: Lua, i: c_int);
     fn lua_rawget(l: Lua, i: c_int);
     fn lua_rawset(l: Lua, i: c_int);
+    fn lua_rawseti(l: Lua, i: c_int, n: c_int);
     fn lua_setfield(l: Lua, i: c_int, key: *const c_char);
     fn lua_pushvalue(l: Lua, i: c_int);
     fn lua_pushnil(l: Lua);
@@ -49,6 +51,7 @@ unsafe extern "C-unwind" {
     fn lua_setfenv(l: Lua, i: c_int) -> c_int;
     fn lua_touserdata(l: Lua, i: c_int) -> *mut c_void;
     fn lua_tonumber(l: Lua, i: c_int) -> f64;
+    fn lua_toboolean(l: Lua, i: c_int) -> c_int;
     fn lua_tolstring(l: Lua, i: c_int, len: *mut usize) -> *const u8;
     fn lua_pcall(l: Lua, args: c_int, results: c_int, handler: c_int) -> c_int;
     fn luaL_newmetatable(l: Lua, name: *const c_char) -> c_int;
@@ -86,6 +89,15 @@ pub(crate) struct Host {
 impl Host {
     pub fn post(self, name: &CStr) -> bool {
         (self.post)(self.handle, name.as_ptr(), ptr::null(), 0) == 0
+    }
+
+    pub fn post_lyrics(self, name: &CStr, lyrics: &str) {
+        (self.post)(
+            self.handle,
+            name.as_ptr(),
+            lyrics.as_ptr().cast(),
+            lyrics.len(),
+        );
     }
 
     pub fn busy(self) -> BusyGuard {
@@ -236,14 +248,14 @@ impl Lua {
         }
     }
 
-    pub fn event(self) -> Result<CString, &'static CStr> {
-        match self.kind(1) {
-            NONE | NIL => Ok(c"island.media".to_owned()),
-            STRING => CString::new(self.string(1))
+    pub fn event(self, i: c_int) -> Result<CString, &'static CStr> {
+        match self.kind(i) {
+            NONE | NIL if i == 1 => Ok(c"island.media".to_owned()),
+            STRING => CString::new(self.string(i))
                 .ok()
                 .filter(|s| !s.is_empty() && s.to_str().is_ok())
-                .ok_or(c"watch event must be a nonempty UTF-8 string without NUL"),
-            _ => Err(c"watch event must be a string"),
+                .ok_or(c"event must be a nonempty UTF-8 string without NUL"),
+            _ => Err(c"event must be a string"),
         }
     }
 
@@ -269,15 +281,17 @@ impl Lua {
         })
     }
 
+    fn finite(self, i: c_int) -> Option<f64> {
+        // SAFETY: 已验证为数字，不接受数字字符串。
+        (self.kind(i) == NUMBER)
+            .then(|| unsafe { lua_tonumber(self, i) })
+            .filter(|v| v.is_finite())
+    }
+
     pub fn seconds(self) -> Result<f64, &'static CStr> {
-        if self.kind(2) == NUMBER {
-            // SAFETY: 第二个参数已验证为数字，不接受数字字符串。
-            let seconds = unsafe { lua_tonumber(self, 2) };
-            if seconds.is_finite() && seconds >= 0.0 {
-                return Ok(seconds);
-            }
-        }
-        Err(c"seek seconds must be a finite nonnegative number")
+        self.finite(2)
+            .filter(|&v| v >= 0.)
+            .ok_or(c"seek seconds must be a finite nonnegative number")
     }
 
     pub fn table(self, fields: c_int) {
@@ -340,6 +354,108 @@ impl Lua {
             lua_rawset(self, -3);
             lua_settop(self, -2);
         }
+    }
+}
+
+pub(crate) extern "C-unwind" fn output(lua: Lua) -> c_int {
+    let analyze = match lua.kind(1) {
+        NONE | NIL => None,
+        // SAFETY: 只接受显式布尔值，普通的音量查询不会启动回环。
+        BOOLEAN => Some(unsafe { lua_toboolean(lua, 1) } != 0),
+        _ => return lua.error(c"expected boolean spectrum flag"),
+    };
+    read_output(lua, None, analyze)
+}
+
+pub(crate) extern "C-unwind" fn set_volume(lua: Lua) -> c_int {
+    let Some(level) = lua.finite(2).filter(|v| (0.0..=1.0).contains(v)) else {
+        return lua.error(c"volume must be a number in [0, 1]");
+    };
+    let Some(id) = (lua.kind(1) == STRING)
+        .then(|| String::from_utf8(lua.string(1)).ok())
+        .flatten()
+        .filter(|s| !s.is_empty())
+    else {
+        return lua.error(c"expected output id");
+    };
+    read_output(lua, Some((&id, level as f32)), None)
+}
+
+fn read_output(lua: Lua, change: Option<(&str, f32)>, analyze: Option<bool>) -> c_int {
+    let result = lua.with_module(|m| {
+        let _busy = m.host.map(Host::busy);
+        let sample = audio::sample(&mut m.output, change, analyze);
+        if sample.is_err() {
+            m.output = None;
+        }
+        sample
+    });
+    let sample = match result {
+        Some(Ok(sample)) => sample,
+        Some(Err(e)) => return lua.failure(&e.to_string()),
+        None => return lua.failure(CLOSED),
+    };
+    lua.table(4);
+    lua.bytes(sample.id.as_bytes());
+    lua.set(c"id");
+    lua.number(sample.volume.into());
+    lua.set(c"volume");
+    lua.number(sample.peak.into());
+    lua.set(c"peak");
+    if let Some(bands) = sample.bands {
+        // SAFETY: 新建连续数组，每次写入都弹出栈顶的一个数值。
+        unsafe {
+            lua_createtable(lua, bands.len() as c_int, 0);
+            for (i, value) in bands.into_iter().enumerate() {
+                lua.number(value.into());
+                lua_rawseti(lua, -2, (i + 1) as c_int);
+            }
+        }
+        lua.set(c"bands");
+    }
+    1
+}
+
+pub(crate) extern "C-unwind" fn lyrics(lua: Lua) -> c_int {
+    if lua.kind(1) == NIL {
+        lua.with_module(|m| {
+            if let Some(request) = m.lyrics.take() {
+                let _busy = m.host.map(Host::busy);
+                drop(request);
+            }
+        });
+        lua.boolean(true);
+        return 1;
+    }
+    let event = match lua.event(2) {
+        Ok(name) => name,
+        Err(e) => return lua.error(e),
+    };
+    let Some(target) = lua.target() else {
+        return lua.error(c"expected media state from current()");
+    };
+    lua.field(1, c"duration");
+    let Some(duration) = lua.finite(-1).filter(|&v| v > 0.) else {
+        return lua.failure("expected positive duration");
+    };
+    let result = lua.with_module(|m| {
+        let host = m.host.ok_or("missing Island native API")?;
+        if target.session_id != m.session_id || m.source.is_none() {
+            return Err("media target changed");
+        }
+        let _busy = host.busy();
+        m.lyrics.take();
+        m.lyrics =
+            Some(Lookup::start(host, event, target, duration).map_err(|_| "lyrics worker failed")?);
+        Ok(())
+    });
+    match result {
+        Some(Ok(())) => {
+            lua.boolean(true);
+            1
+        }
+        Some(Err(e)) => lua.failure(e),
+        None => lua.failure(CLOSED),
     }
 }
 

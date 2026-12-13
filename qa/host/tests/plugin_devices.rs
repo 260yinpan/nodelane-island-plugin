@@ -358,7 +358,7 @@ fn symbol(layout: &Layout, slot: Slot, name: &str) -> Option<Color> {
 fn layouts(a: &AlertSnapshot) -> (Layout, Layout) {
     let v = &a.views;
     let compact = layout::compact(v, 320., CompactKind::Single, None, &Monospace);
-    let expanded = layout::expanded(v, v.expanded.size.into(), 1920., &Monospace);
+    let expanded = layout::expanded(v, v.expanded.size, 1920., &Monospace);
     assert_eq!(expanded.size, Size::new(380., 84.));
     for l in [&compact, &expanded] {
         for p in &l.primitives {

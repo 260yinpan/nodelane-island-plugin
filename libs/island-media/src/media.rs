@@ -6,6 +6,7 @@ use std::{
 };
 
 use windows::{
+    Foundation::IReference,
     Media::Control::{
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
@@ -13,8 +14,10 @@ use windows::{
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
         IGlobalSystemMediaTransportControlsSessionManagerStatics as ManagerStatics,
     },
+    Media::MediaPlaybackType,
     Storage::Streams::{
-        DataReader, IDataReaderFactory, IRandomAccessStreamReference, InputStreamOptions,
+        DataReader, IDataReaderFactory, IInputStream, IRandomAccessStreamReference,
+        InputStreamOptions,
     },
     Win32::Foundation::{
         E_ABORT, E_CHANGED_STATE, E_OUTOFMEMORY, E_UNEXPECTED, ERROR_CANCELLED, ERROR_TIMEOUT,
@@ -43,6 +46,7 @@ pub(crate) struct Track {
     pub title: String,
     pub artist: String,
     pub album: String,
+    is_video: bool,
     pub cover: Option<Vec<u8>>,
 }
 
@@ -88,6 +92,7 @@ pub(crate) enum Source {
 pub(crate) struct State {
     pub source: Source,
     pub track: Arc<Track>,
+    pub is_video: bool,
     pub status: &'static str,
     pub can_play: bool,
     pub can_pause: bool,
@@ -122,7 +127,7 @@ pub(crate) fn manager(wait: &Wait) -> Result<Manager> {
 
 // The generated static methods retain an agile factory for the lifetime of the process.
 // Call the same ABI on a scoped factory so a DLL reload releases that reference too.
-unsafe fn factory_call<T: Interface>(
+pub(crate) unsafe fn factory_call<T: Interface>(
     _projected_method: impl FnOnce() -> Result<T>,
     invoke: impl FnOnce(*mut *mut c_void) -> HRESULT,
 ) -> Result<T> {
@@ -148,6 +153,10 @@ pub(crate) fn current(wait: &Wait, previous: Option<&Source>) -> Result<Option<S
     }
 }
 
+fn video(kind: Result<IReference<MediaPlaybackType>>) -> bool {
+    kind.and_then(|v| v.Value()).ok() == Some(MediaPlaybackType::Video)
+}
+
 fn metadata(session: &Session, wait: &Wait) -> Result<(Track, Option<MediaProperties>)> {
     let properties = nullable(wait_op!(wait, session.TryGetMediaPropertiesAsync()))?;
     let mut track = Track {
@@ -158,6 +167,7 @@ fn metadata(session: &Session, wait: &Wait) -> Result<(Track, Option<MediaProper
         track.title = p.Title()?.to_string_lossy();
         track.artist = p.Artist()?.to_string_lossy();
         track.album = p.AlbumTitle()?.to_string_lossy();
+        track.is_video = video(p.PlaybackType());
     }
     Ok((track, properties))
 }
@@ -197,6 +207,8 @@ pub(crate) fn snapshot(
 
     Ok(Some(State {
         source: Source::System(manager.clone(), session.clone()),
+        // 有些播放器只在播放状态里标记视频；它独立变化，不能写回曲目缓存。
+        is_video: track.is_video || video(playback.PlaybackType()),
         track,
         status,
         can_play: controls.IsPlayEnabled()?,
@@ -261,18 +273,23 @@ fn read_cover(reference: &IRandomAccessStreamReference, wait: &Wait) -> Result<O
         return Ok(None);
     }
     let input = required(stream.GetInputStreamAt(0))?;
+    read_stream(&input, MAX_COVER_BYTES, wait)
+}
+
+// 封面和歌词响应都可能没有可信的长度，读取时按实际字节数限流。
+pub(crate) fn read_stream(
+    input: &IInputStream,
+    limit: usize,
+    wait: &Wait,
+) -> Result<Option<Vec<u8>>> {
     let factory = required(factory::<DataReader, IDataReaderFactory>())?;
     // SAFETY: input is a live IInputStream. The successful factory call returns an owned DataReader.
     let reader = unsafe {
         factory_call(
-            || DataReader::CreateDataReader(&input),
+            || DataReader::CreateDataReader(input),
             |out| (factory.vtable().CreateDataReader)(factory.as_raw(), input.as_raw(), out),
         )
     }?;
-    read_cover_bytes(&reader, MAX_COVER_BYTES, wait)
-}
-
-fn read_cover_bytes(reader: &DataReader, limit: usize, wait: &Wait) -> Result<Option<Vec<u8>>> {
     reader.SetInputStreamOptions(InputStreamOptions::Partial)?;
     let mut bytes = Vec::new();
     loop {
@@ -393,11 +410,13 @@ pub(super) mod tests {
     pub(crate) fn state(status: &'static str, position: i64, updated: i64) -> State {
         State {
             source: Source::Fixture(1),
+            is_video: false,
             track: Arc::new(Track {
                 app_id: "test.player".into(),
                 title: "曲名".into(),
                 artist: "artist".into(),
                 album: "album".into(),
+                is_video: false,
                 cover: Some(vec![0xff, 0, 0x81]),
             }),
             status,
@@ -459,8 +478,11 @@ pub(super) mod tests {
         let stream = InMemoryRandomAccessStream::new()?;
         for size in [4, 5] {
             stream.SetSize(size)?;
-            let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
-            let bytes = read_cover_bytes(&reader, 4, &Wait::new(&callbacks, None))?;
+            let bytes = read_stream(
+                &stream.GetInputStreamAt(0)?,
+                4,
+                &Wait::new(&callbacks, None),
+            )?;
             assert_eq!(bytes, (size == 4).then(|| vec![0; 4]));
         }
         Ok(())

@@ -4,16 +4,15 @@
 
 ## 调试带模块的插件
 
-在仓库根目录按[准备工具](../README.md#准备工具)设置 `$island`。以下示例只编译 [media 所需的两个模块](plugins.md#模块随包交付)，将可热重载的副本放在 `target\dev\media`：
+在仓库根目录按[准备工具](../README.md#准备工具)设置 `$island`。以下示例只编译 [media 所需的模块](plugins.md#模块随包交付)，将可热重载的副本放在 `target\dev\media`：
 
 ```powershell
-cargo build --release --locked -p island-media -p island-utf8
+cargo build --release --locked -p island-media
 if ($LASTEXITCODE) { throw '编译失败' }
 $entry = '.\target\dev\media'
 New-Item -ItemType Directory -Force "$entry\island" | Out-Null
 Copy-Item .\plugins\media.lua "$entry\init.lua"
 Copy-Item .\target\release\island_media.dll "$entry\island\media.dll"
-Copy-Item .\target\release\island_utf8.dll "$entry\island\utf8.dll"
 & $island --dev-plugins .\target\dev
 ```
 
@@ -37,6 +36,9 @@ Copy-Item .\target\release\island_utf8.dll "$entry\island\utf8.dll"
 - **`island.media`** 的 `current()` 返回当前媒体会话的 `IslandMediaState`，无会话时返回 `nil`，读取失败时返回 `nil, err`。`position` 和 `duration` 以非负秒数表示，时长未知时为 0。若有封面，将编码字节串传给 `ui.image { bytes = state.cover }`。`watch()` 在媒体状态变化时投递 `"island.media"`，回调中可再次调用 `current()`。
   - 播控传入生成按钮的快照：`play(state)`、`pause(state)`、`toggle(state)`、`next(state)`、`previous(state)`、`seek(state, seconds)`。各自对应独立的 `can_*` 能力；`can_toggle` 仅表示原生切换。`seek` 的位置以秒计。
   - `session_id` 只在当前模块内标识系统会话，不持久化。同一应用的不同会话也要更换动作 Key。原生模块核对快照所属的实际会话、`app_id`、`title`、`artist`、`album` 和 `status`。成功返回 `true`；会话或状态已变、无会话或命令失败返回 `false, err`。界面按播放器事件更新，见[正在播放](plugins.md)。
+  - `output()` 读取 Windows 默认多媒体播放设备，返回 `{ id, volume, peak }`。主音量和实际输出峰值均为 0–1，静音时为 0；不支持电平表时峰值为 0。`set_volume(id, level)` 仅在设备仍是默认输出时设置 0–1 的系统主音量，正值解除静音，返回设备回读结果。两个函数失败均返回 `nil, err`。
+  - `output(true)` 启动或读取该设备的 WASAPI 回环，额外返回 `bands`，即从低音到高音七段相对强度（0–1）。静音或回环不可用时没有该字段。只在本地分析播放端混音，不保存音频。`output()` 不消费样本，`output(false)` 停止回环；暂停或不再显示波形时应立即停止。
+  - `lyrics(state, event)` 用当前快照异步查询整首逐行歌词。须有正时长并传入独立事件名。启动成功返回 `true`，失败返回 `nil, err`；`island.on(event, fn)` 收到 UTF-8 LRC 字符串，未命中或请求失败时为空串。新查询会取消前一项，`lyrics(nil)` 主动取消并回收线程，已入队事件由调用方取消订阅。`state.is_video` 表示播放器明确声明为视频。
 - **`island.power`** 的 `status()` 返回 `IslandPowerStatus`，读取失败时返回 `nil, err`。状态含电池是否存在、供电、充电与节电状态。有电池且系统报告电量时才提供 `percent`（0–100），可估算剩余放电时间时提供 `remaining_seconds`（正整数秒）。`watch()` 在电源状态变化时投递 `"island.power"`，回调中用 `status()` 读取新状态。
 - **`island.devices`** 的 `list()` 返回 `IslandDevice[]`，读取失败时返回 `nil, err`。初始枚举不投递事件。`watch()` 只在枚举完成后的连接或断开事件入队时投递 `"island.devices"`。回调中调用 `poll()` 一次取走当前队列中的 `IslandDeviceEvent[]`，队列为空时返回空数组。每项含设备字段及 `action`（`"connected"` 或 `"disconnected"`）。
 
@@ -58,7 +60,7 @@ island.on("unload", function() watch:cancel() end)
 | `island.http` | 通用 | WinHTTP | 同步请求，默认超时 10 s，阻塞期间调用 `busy_begin/end` 暂停看门狗 |
 | `island.process` | 通用 | `CreateProcessW` | 无控制台窗口，代替 `os.execute` |
 | `island.utf8` | 通用 | Rust `str` / `char` | LuaJIT 无内置 `utf8` |
-| `island.media` | 系统状态 | `GlobalSystemMediaTransportControlsSessionManager` | 正在播放、封面、进度、控制 |
+| `island.media` | 系统状态 | GSMTC、Core Audio、Windows.Web.Http | 曲目、封面、进度、播控、系统主音量、输出电平、在线歌词 |
 | `island.power` | 系统状态 | `Windows.System.Power` / `GetSystemPowerStatus` | 电量、充电 |
 | `island.devices` | 系统状态 | `DeviceWatcher`（蓝牙/音频端点） | 连接/断开 |
 

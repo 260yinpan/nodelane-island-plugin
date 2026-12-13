@@ -13,9 +13,7 @@ use island_core::{
     arbiter::Owner,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
     stage::StageEvent,
-    view::{
-        Color, ContentTransition, Progress, Rect, Size, SymbolId, Text, TextStyle, View, ViewKind,
-    },
+    view::{Color, ContentTransition, Rect, Ring, Size, SymbolId, Text, TextStyle, View, ViewKind},
 };
 use island_script::{PluginHost, SettingsUpdate, UnloadResult};
 use std::{
@@ -61,7 +59,7 @@ fn assert_quiet(host: &PluginHost, state: &str) {
 }
 
 fn expanded(views: &ActivityViews) -> Layout {
-    layout::expanded(views, views.expanded.size.into(), WIDTH, &Monospace)
+    layout::expanded(views, views.expanded.size, WIDTH, &Monospace)
 }
 
 #[track_caller]
@@ -120,7 +118,8 @@ fn click(host: &PluginHost, owner: Owner, layout: &Layout, key: &str) {
     assert!(host.route(StageEvent::Click {
         owner,
         node: button.id.clone(),
-        path: button.path.clone()
+        path: button.path.clone(),
+        toggle: None,
     }));
 }
 
@@ -202,20 +201,13 @@ fn update_settings(host: &mut PluginHost, settings: toml::Table) -> Timer {
     next_timer(host)
 }
 
-fn assert_columns(layout: &Layout, reset: &Primitive) {
+fn assert_columns(layout: &Layout) {
     let width = (340. - 2. * 10.) / 3.;
-    for (i, p) in [keyed(layout, "start"), reset, keyed(layout, "add")]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, key) in ["start", "reset", "add"].into_iter().enumerate() {
+        let p = keyed(layout, key);
         assert_eq!(p.path.slot, Slot::Bottom);
         let center = 20. + i as f32 * (width + 10.) + width * 0.5;
         assert!((p.rect.center().0 - center).abs() < 0.001);
-        if p.parent_button.is_none() && matches!(p.paint, Paint::Text(_)) {
-            assert_eq!(text(p).color, Some(Color::TEXT_DISABLED));
-            assert_eq!(p.rect.center().1, 106.);
-            continue;
-        }
         assert!((p.rect.width - width).abs() < 0.001, "{:?}", p.rect);
         assert!(
             (p.rect.x - (20. + i as f32 * (width + 10.))).abs() < 0.001,
@@ -226,7 +218,7 @@ fn assert_columns(layout: &Layout, reset: &Primitive) {
     }
 }
 
-fn ring(layout: &Layout) -> Progress {
+fn ring(layout: &Layout) -> Ring {
     let Paint::Ring(progress) = keyed(layout, "ring").paint else {
         panic!("expected ring")
     };
@@ -341,13 +333,17 @@ fn discovery_initial_layout_and_migration() {
         assert_eq!((line.path.slot, line.rect.x), (Slot::Center, 88.));
     }
     assert_eq!(button_label(expanded, "add"), "+1 分钟");
-    let reset = expanded
+    let reset = keyed(expanded, "reset");
+    assert!(matches!(&reset.paint, Paint::Button(b) if b.disabled));
+    let label = expanded
         .primitives
         .iter()
         .find(|p| matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == "重置"))
         .expect("disabled reset label");
-    assert!(reset.parent_button.is_none());
-    assert_columns(expanded, reset);
+    assert_eq!(label.parent_button.as_ref(), Some(&reset.id));
+    assert_eq!(text(label).color, Some(Color::TEXT_DISABLED));
+    assert_eq!(label.rect.center(), reset.rect.center());
+    assert_columns(expanded);
     assert_quiet(&host, "initial full preset");
     assert_eq!(host.unload("timer"), UnloadResult::Exited);
 }
@@ -376,7 +372,9 @@ fn presets_wrap_and_hot_settings_change_the_time_controls_and_accent() {
     let accent = Some(Color::rgb(0x64d2ff));
     assert_eq!(timer.snapshot.accent, accent);
     assert_eq!(ring(&timer.layout).color, accent);
-    assert_eq!(keyed(&timer.layout, "start").paint, Paint::Button(accent));
+    assert!(
+        matches!(&keyed(&timer.layout, "start").paint, Paint::Button(b) if b.enabled() && b.accent == accent)
+    );
     assert_eq!(button_label(&timer.layout, "add"), "+7 秒");
     timer.assert_preset("61.25", "1:01:15");
     timer.click(&host, "add");
@@ -384,7 +382,7 @@ fn presets_wrap_and_hot_settings_change_the_time_controls_and_accent() {
     assert_eq!(added.text("left"), "1:01:22");
     // left == total again, but both are now greater than the selected preset.
     assert_eq!(ring(&added.layout).value, 0.);
-    assert_columns(&added.layout, keyed(&added.layout, "reset"));
+    assert_columns(&added.layout);
     added.click(&host, "reset");
     timer = next_timer(&host);
     timer.assert_preset("61.25", "1:01:15");

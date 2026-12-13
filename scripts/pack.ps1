@@ -16,7 +16,7 @@ $stage = Join-Path $target ([guid]::NewGuid().ToString('N'))
 $modules = [ordered]@{
     battery = @('power')
     devices = @('devices')
-    media = @('media', 'utf8')
+    media = @('media')
     privacy = @()
     timer = @()
 }

@@ -36,12 +36,13 @@ fn text(view: &Option<View>) -> &str {
 }
 
 fn button(owner: Owner, views: &ActivityViews, index: usize) -> StageEvent {
-    let layout = layout::expanded(views, views.expanded.size.into(), 1280., &Monospace);
+    let layout = layout::expanded(views, views.expanded.size, 1280., &Monospace);
     let b = layout.buttons().nth(index).expect("button in Expanded");
     StageEvent::Click {
         owner,
         node: b.id.clone(),
         path: b.path.clone(),
+        toggle: None,
     }
 }
 
@@ -82,7 +83,7 @@ fn pomodoro_example_pauses_resumes_finishes_and_publishes_done() {
     );
     assert_eq!(text(&initial.views.compact_trailing), "00:01");
     assert_eq!(initial.views.expanded.size, ExpandedSize::M);
-    let expanded = layout::expanded(&initial.views, ExpandedSize::M.into(), 1280., &Monospace);
+    let expanded = layout::expanded(&initial.views, ExpandedSize::M, 1280., &Monospace);
     let minimal = layout::minimal(&initial.views, None, &Monospace);
     assert_eq!(minimal.primitives.len(), 2);
     assert!(

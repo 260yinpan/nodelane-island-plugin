@@ -93,11 +93,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Result<Self> {
         let files = temp::TempDir::in_temp("Island SDK")?;
-        let lib = files.dir.join("island");
-        fs::create_dir_all(&lib)?;
-        for (name, source) in modules::artifacts() {
-            fs::copy(source, lib.join(format!("{name}.dll")))?;
-        }
+        modules::install_stdlib(&files.dir.join("island"))?;
         // SAFETY: Only our test chunks, SDK examples, and freshly built modules run here.
         let lua = unsafe { trusted_vm() };
         let package = lua.globals().get::<Table>("package")?;

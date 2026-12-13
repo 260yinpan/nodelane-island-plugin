@@ -1,10 +1,9 @@
-#[path = "../common/cdylib.rs"]
-mod cdylib;
+#[path = "../common/modules.rs"]
+mod modules;
 use super::support::{Fixture, next};
 use island_core::{activity::HostCommand, view::ViewKind};
 use island_script::UnloadResult;
 use std::{
-    fs,
     io::{BufRead, BufReader, Write},
     net::TcpListener,
     thread,
@@ -14,17 +13,7 @@ use std::{
 #[test]
 fn bundled_modules_run_in_the_plugin_vm() {
     let f = Fixture::new();
-    let names = ["http", "process", "utf8"];
-    let target = cdylib::build(&names, false);
-    let lib = f.dir.join("plugins/island");
-    fs::create_dir_all(&lib).unwrap();
-    for name in names {
-        fs::copy(
-            target.join(format!("island_{name}.dll")),
-            lib.join(format!("{name}.dll")),
-        )
-        .unwrap();
-    }
+    modules::install_stdlib(&f.dir.join("plugins/island")).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let peer = thread::spawn(move || {
