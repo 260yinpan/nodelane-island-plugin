@@ -8,10 +8,10 @@ local function reset()
   if timer then timer:cancel(); timer = nil end
 end
 
-local function finish(text, err)
+local function finish(text, err, cursor)
   local done = pending
   reset()
-  if not pcall(done, text, err) then error("selection read callback failed", 0) end
+  if not pcall(done, text, err, cursor) then error("selection read callback failed", 0) end
 end
 
 local function cancel()
@@ -22,13 +22,13 @@ end
 
 local function drain()
   if not worker then return end
-  local token, text, err = native.poll(worker)
+  local token, text, err, cursor = native.poll(worker)
   if current ~= token then
     reset()
     current = token
     if not pcall(changed, token) then error("selection callback failed", 0) end
   elseif pending and (text or err) then
-    finish(text, err)
+    finish(text, err, cursor)
   end
 end
 
@@ -48,9 +48,13 @@ function selection.watch(callback)
   end
 end
 
-function selection.read(token, callback)
+function selection.current(token)
+  return worker ~= nil and current ~= nil and token == current and native.current(worker, token)
+end
+
+function selection.read(token, callback, cursor)
   if type(callback) ~= "function" then error("expected a selection read callback", 2) end
-  if not worker or pending or not current or token ~= current or not native.request(worker, token) then
+  if pending or not selection.current(token) or not native.request(worker, token, cursor) then
     return nil, "unavailable"
   end
   local function stop()

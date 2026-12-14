@@ -33,20 +33,32 @@ const REPLY: &str = r#"reply {"items":[{"id":"33","uid":"2","actor":"星夜","ki
 const MESSAGE: &str = r#"message {"items":[{"id":"99","actor":"来信","uid":"2","receiver":"1","title":"一起看星星吗？","unread":true,"kind":"message"}]}"#;
 const POSTS: &str = r#"posts {"items":[{"id":"101","actor":"小云","kind":"posts","post":"101","title":"VPS [云] 小机","unread":true}]}"#;
 
-fn files(settings: &str) -> Fixture {
-    static DLL: LazyLock<PathBuf> = LazyLock::new(|| cdylib::build(&["json"], false));
+fn install(native: bool) -> Fixture {
+    const LIBS: [&str; 3] = ["json", "http", "nodeseek"];
+    static DLL: LazyLock<PathBuf> = LazyLock::new(|| cdylib::build(&LIBS, false));
     let f = Fixture::new();
     let lib = f.dir.join("plugins/island");
     fs::create_dir(&lib).unwrap();
-    fs::copy(DLL.join("island_json.dll"), lib.join("json.dll")).unwrap();
-    fs::write(
-        lib.join("nodeseek.lua"),
-        include_bytes!("fixtures/nodeseek.lua"),
-    )
-    .unwrap();
+    for name in if native { &LIBS[..] } else { &["json"] } {
+        fs::copy(
+            DLL.join(format!("island_{name}.dll")),
+            lib.join(format!("{name}.dll")),
+        )
+        .unwrap();
+    }
     fs::write(
         f.dir.join("plugins/nodeseek.lua"),
         include_bytes!("../../../plugins/nodeseek.lua"),
+    )
+    .unwrap();
+    f
+}
+
+fn files(settings: &str) -> Fixture {
+    let f = install(false);
+    fs::write(
+        f.dir.join("plugins/island/nodeseek.lua"),
+        include_bytes!("fixtures/nodeseek.lua"),
     )
     .unwrap();
     fs::write(
@@ -116,11 +128,37 @@ fn click(host: &PluginHost, view: &Layout, key: &str) {
     }));
 }
 
+fn configure(host: &mut PluginHost, names: &[&str], enabled: bool) {
+    let mut settings = host.plugins()[0].settings.clone();
+    for &name in names {
+        settings.insert(name.into(), enabled.into());
+    }
+    // SAFETY: 只修改当前临时目录内可信测试插件的渠道设置。
+    unsafe { host.update_settings("nodeseek", settings, None) }.unwrap();
+}
+
+fn messages(host: &PluginHost, body: &str) -> Vec<HostCommand> {
+    step(host, PROFILE);
+    step(host, AT);
+    step(host, REPLY);
+    step(host, body)
+}
+
 fn empty_round(host: &PluginHost) -> Vec<HostCommand> {
     step(host, PROFILE);
     step(host, &format!("at {EMPTY}"));
     step(host, &format!("reply {EMPTY}"));
     step(host, &format!("message {EMPTY}"))
+}
+
+fn window_closed(host: &PluginHost) {
+    assert!(host.send(
+        "nodeseek",
+        PluginEvent::Custom {
+            name: "island.nodeseek.closed".into(),
+            payload: None
+        }
+    ));
 }
 
 #[test]
@@ -164,32 +202,22 @@ fn old_unread_has_no_alert_and_new_comments_are_combined() {
     step(&host, "face2 invalid");
     step(&host, "absent posts");
     step(&host, "timer 60000");
-    step(&host, PROFILE);
-    step(&host, AT);
-    step(&host, REPLY);
-    let cmds = step(&host, MESSAGE);
+    let cmds = messages(&host, MESSAGE);
     assert_eq!(channels(&cmds), ["at"]);
     assert!(has(&inbox(&cmds), "2 条未读"));
     click(&host, &inbox(&cmds), "at");
     let rows = inbox(&step(&host, "absent posts"));
     assert!(has(&rows, "冬夜星图"));
     click(&host, &rows, "comment:123");
-    assert!(has(&inbox(&step(&host, "opened post:500:13")), "专属网页"));
-    assert!(host.send(
-        "nodeseek",
-        PluginEvent::Custom {
-            name: "island.nodeseek.closed".into(),
-            payload: None
-        }
-    ));
-    step(&host, PROFILE);
-    step(&host, AT);
-    step(&host, REPLY);
-    let repeat = step(&host, MESSAGE);
-    assert!(channels(&repeat).is_empty());
-    let page = inbox(&repeat);
-    assert!(has(&page, "1 条未读"));
-    click(&host, &page, "read");
+    assert!(step(&host, "opened post:500:13").is_empty());
+    window_closed(&host);
+    step(&host, "absent profile");
+    step(&host, "webviews 0");
+    step(&host, "timer 60000");
+    let repeat = messages(&host, MESSAGE);
+    assert!(repeat.is_empty(), "原帖跳转和重复回执无需重绘");
+    assert!(has(&rows, "1 条未读"));
+    click(&host, &rows, "read");
     let read = inbox(&step(&host, "absent posts"));
     assert!(has(&read, "暂无未读消息"));
     click(&host, &read, "back");
@@ -220,6 +248,14 @@ fn keyword_posts_are_newer_than_baseline_and_use_literal_titles() {
             if expected { vec!["posts"] } else { vec![] }
         );
     }
+    // 订阅与登录会话独立，RSS 失败不能暂停私信。
+    step(&host, "timer 60000");
+    empty_round(&host);
+    assert!(has(&inbox(&step(&host, "posts 403")), "新帖订阅暂不可用"));
+    step(&host, "timer 60000");
+    assert_eq!(channels(&messages(&host, MESSAGE)), ["at", "message"]);
+    step(&host, "absent posts");
+    step(&host, "webviews 0");
     assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
 }
 
@@ -232,10 +268,7 @@ fn private_messages_respect_recipient_and_recover_after_failure() {
     let bad = step(&host, "profile network");
     assert!(has(&inbox(&bad), "同步失败"));
     step(&host, "timer 120000");
-    step(&host, PROFILE);
-    step(&host, AT);
-    step(&host, REPLY);
-    let cmds = step(
+    let cmds = messages(
         &host,
         r#"message {"items":[
         {"id":"1","actor":"小林","uid":"2","receiver":"3","title":"他人","unread":true,"kind":"message"},
@@ -269,7 +302,8 @@ fn private_messages_respect_recipient_and_recover_after_failure() {
         path: open.path.clone(),
         toggle: None,
     }));
-    assert!(has(&inbox(&step(&host, "opened message:3")), "专属网页"));
+    assert!(step(&host, "opened message:3").is_empty());
+    step(&host, "webviews 0");
     step(&host, "timer 60000");
     let swap = step(&host, r#"profile {"uid":"4","name":"晚霞"}"#);
     assert!(swap.iter().any(|c| matches!(c, HostCommand::End(_))));
@@ -278,13 +312,6 @@ fn private_messages_respect_recipient_and_recover_after_failure() {
     let fresh = step(&host, MESSAGE);
     assert!(channels(&fresh).is_empty());
     assert!(has(&inbox(&fresh), "晚霞") && has(&inbox(&fresh), "1 条未读"));
-    step(&host, "timer 60000");
-    assert!(
-        step(&host, "profile expired")
-            .iter()
-            .any(|c| matches!(c, HostCommand::End(_)))
-    );
-    step(&host, "idle");
     assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
 }
 
@@ -297,31 +324,16 @@ fn switching_channels_cancels_partial_batches_and_resets_only_their_baseline() {
     step(&host, PROFILE);
     step(&host, AT);
     step(&host, "pending reply");
-    let mut cfg = host.plugins()[0].settings.clone();
-    cfg.insert("message".into(), false.into());
-    // SAFETY: 只用当前隔离夹具的生效设置切换渠道。
-    unsafe { host.update_settings("nodeseek", cfg.clone(), None) }.unwrap();
+    configure(&mut host, &["message"], false);
     step(&host, &format!("!{REPLY}"));
-    step(&host, PROFILE);
-    step(&host, AT);
-    step(&host, REPLY);
-    let batch = step(&host, MESSAGE);
+    let batch = messages(&host, MESSAGE);
     assert_eq!(channels(&batch), ["at"]);
     assert!(has(&inbox(&batch), "1 条未读"));
-    cfg.insert("message".into(), true.into());
-    // SAFETY: 同代启用私信，仍只读取本地合成回执。
-    unsafe { host.update_settings("nodeseek", cfg.clone(), None) }.unwrap();
-    step(&host, PROFILE);
-    step(&host, AT);
-    step(&host, REPLY);
-    let first = step(&host, MESSAGE);
+    configure(&mut host, &["message"], true);
+    let first = messages(&host, MESSAGE);
     assert!(channels(&first).is_empty());
     assert!(has(&inbox(&first), "2 条未读"));
-    for key in ["message", "system", "at", "reply"] {
-        cfg.insert(key.into(), false.into());
-    }
-    // SAFETY: 同一夹具停用全部通知，确认不再轮询。
-    unsafe { host.update_settings("nodeseek", cfg, None) }.unwrap();
+    configure(&mut host, &["message", "system", "at", "reply"], false);
     step(&host, PROFILE);
     step(&host, "absent timer");
     step(&host, "absent at");
@@ -353,9 +365,7 @@ fn account(session: &PrefsSession, text: &str, i: usize) -> ActionId {
     }
 }
 
-#[test]
-fn previews_use_no_credentials_and_logout_ignores_late_callbacks() {
-    let f = files("");
+fn editable(f: &Fixture) -> PluginHost {
     let spec = discover(&f.dir).unwrap().plugins.remove(0);
     let defaults = spec.settings.clone();
     let mut router = PluginRouter::default();
@@ -363,12 +373,23 @@ fn previews_use_no_credentials_and_logout_ignores_late_callbacks() {
         let mut settings = defaults.clone();
         settings.extend(draft.settings.clone());
         assert_eq!(draft.secrets.len(), 1);
-        assert!(!draft.settings.to_string().contains("private"));
+        assert!(!draft.settings.to_string().contains("v2:"));
+        if let Some(value) = draft.secrets.values().next().unwrap() {
+            assert_eq!(value.len(), 39);
+            assert!(value.starts_with(b"v2:"));
+        }
         Ok(settings)
     });
     let mut host = PluginHost::with_router(router).unwrap();
     // SAFETY: 仅加载本地临时目录中的已知夹具。
     unsafe { host.load(spec, None) }.unwrap();
+    host
+}
+
+#[test]
+fn previews_use_no_credentials_and_logout_ignores_late_callbacks() {
+    let f = files("");
+    let mut host = editable(&f);
     step(&host, "idle");
     for (c, t) in [
         ("inbox", "未读"),
@@ -385,72 +406,141 @@ fn previews_use_no_credentials_and_logout_ignores_late_callbacks() {
     assert!(s.action(account(&s, "独立浏览器", 0), None));
     account(&s, "完成登录", 1);
     step(&host, "opened login");
-    assert!(host.send(
-        "nodeseek",
-        PluginEvent::Custom {
-            name: "island.nodeseek.closed".into(),
-            payload: None
-        }
-    ));
+    step(&host, "timer 60000");
+    step(&host, "absent profile");
+    step(&host, "authorization accepted");
+    // 登录结束事件丢失时定时复核，仍需明确授权。
+    step(&host, "timer 60000");
     empty_round(&host);
+    step(&host, "authorized");
     let clear = account(&s, "已登录", 1);
     step(&host, "timer 60000");
     assert!(s.action(clear, None));
-    account(&s, "正在清除", 1);
+    account(&s, "正在清除", 0);
     let late = step(&host, &format!("!{PROFILE}"));
     assert!(matches!(late.as_slice(), [HostCommand::End(_)]));
     step(&host, "logout network");
-    assert!(host.send(
-        "nodeseek",
-        PluginEvent::Custom {
-            name: "island.nodeseek.closed".into(),
-            payload: None
-        }
-    ));
+    window_closed(&host);
     step(&host, "idle");
-    assert!(s.action(account(&s, "请重试", 1), None));
-    account(&s, "正在清除", 1);
+    assert!(s.action(account(&s, "请重试", 0), None));
+    account(&s, "正在清除", 0);
     drop(s);
     assert!(channels(&step(&host, "logout {}")).is_empty());
     step(&host, "idle");
+    step(&host, "webviews 1");
     assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
 }
 
 #[test]
-fn failed_logout_survives_reload_and_never_starts_a_read() {
-    for settings in [
-        "account = {slot = 'retry'}",
-        "account = {slot = 'demo', clear = true}",
+fn access_errors_discard_partial_results_and_stop_until_user_action() {
+    for (error, status) in [
+        ("expired", "请重新登录"),
+        ("blocked", "请完成网站验证"),
+        ("unauthorized", "请确认登录"),
     ] {
-        let f = files(settings);
+        let f = files(SIGNED);
         let mut host = f.start();
+        empty_round(&host);
+        step(&host, "timer 60000");
+        step(&host, PROFILE);
+        step(&host, AT);
+        let commands = step(&host, &format!("reply {error}"));
+        assert!(channels(&commands).is_empty());
+        assert!(commands.iter().any(|c| matches!(c, HostCommand::End(_))));
+        let paused = inbox(&commands);
+        assert!(has(&paused, status) && !has(&paused, "微光") && !has(&paused, "冬夜星图"));
+        configure(&mut host, &["at"], false);
+        window_closed(&host);
         step(&host, "idle");
-        let s = host.router().open_preferences("nodeseek").unwrap().unwrap();
-        assert!(s.action(account(&s, "请重试", 1), None));
-        step(&host, "pending logout");
-        step(&host, "logout {}");
-        step(&host, "idle");
-        drop(s);
+        step(&host, "webviews 0");
+        if error == "blocked" {
+            let page = host.router().open_preferences("nodeseek").unwrap().unwrap();
+            assert!(page.action(account(&page, "网站要求验证", 0), None));
+            step(&host, "opened verify");
+            step(&host, "authorization cancelled");
+            window_closed(&host);
+            step(&host, "idle");
+            step(&host, "webviews 1");
+        }
         assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
     }
 }
 
 #[test]
-fn cleanup_and_both_storage_failures_warn_and_allow_a_retry() {
-    let f = files("account = {slot = 'fail'}");
+fn retry_after_stops_the_batch_and_outlasts_settings_and_stale_clicks() {
+    let f = files(SIGNED);
     let mut host = f.start();
     empty_round(&host);
-    let s = host.router().open_preferences("nodeseek").unwrap().unwrap();
-    assert!(s.action(account(&s, "已登录", 1), None));
-    step(&host, "pending logout");
-    step(&host, "logout network");
-    let retry = account(&s, "可能恢复原会话", 1);
-    step(&host, "idle");
-    assert!(s.action(retry, None));
-    step(&host, "logout {}");
-    step(&host, "idle");
-    drop(s);
+    step(&host, "timer 60000");
+    step(&host, "pending profile");
+    assert!(has(&inbox(&step(&host, "face1 429")), "请求受限"));
+    step(&host, &format!("!{PROFILE}"));
+    step(&host, "absent at");
+    step(&host, "timer 1200000");
+    let old = inbox(&empty_round(&host));
+    click(&host, &old, "refresh");
+    step(&host, PROFILE);
+    let commands = step(&host, "at limited 1200000");
+    assert!(has(&inbox(&commands), "请求受限"));
+    step(&host, "waiting yes");
+    step(&host, "!timer 1200000");
+    step(&host, "absent reply");
+    step(&host, "absent face1");
+    click(&host, &old, "refresh");
+    configure(&mut host, &["at"], false);
+    window_closed(&host);
+    step(&host, "absent profile");
+    step(&host, "absent face1");
+    step(&host, "timer 1200000");
+    step(&host, "waiting no");
+    step(&host, PROFILE);
+    step(&host, REPLY);
+    assert_eq!(channels(&step(&host, MESSAGE)), ["reply", "message"]);
+    step(&host, "webviews 0");
     assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
+}
+
+#[test]
+fn stored_retry_after_survives_restart_without_locking_on_clock_rollback() {
+    for slot in ["limited", "rollback", "invalid"] {
+        let f = files(&format!("account = {{slot = '{slot}'}}"));
+        let mut host = f.start();
+        if slot == "limited" {
+            step(&host, "absent profile");
+            step(&host, "timer 1201000");
+        }
+        step(&host, "waiting no");
+        empty_round(&host);
+        step(&host, "webviews 0");
+        assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
+    }
+}
+
+#[test]
+fn failed_logout_always_allows_retry_and_warns_if_markers_cannot_be_saved() {
+    for (settings, storage_failure) in [
+        ("account = {slot = 'retry'}", false),
+        ("account = {slot = 'demo', clear = true}", false),
+        ("account = {slot = 'fail'}", true),
+    ] {
+        let f = files(settings);
+        let mut host = f.start();
+        let s = host.router().open_preferences("nodeseek").unwrap().unwrap();
+        let warning = if storage_failure {
+            empty_round(&host);
+            assert!(s.action(account(&s, "已登录", 1), None));
+            step(&host, "logout network");
+            "可能恢复原会话"
+        } else {
+            "登录资料需清除"
+        };
+        step(&host, "idle");
+        assert!(s.action(account(&s, warning, 0), None));
+        step(&host, "logout {}");
+        step(&host, "idle");
+        drop(s);
+        assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
+    }
 }
 
 #[test]
@@ -481,23 +571,7 @@ fn disabling_messages_hides_a_private_preview_even_for_a_system_nickname() {
 
 #[test]
 fn native_modules_load_and_reload_without_a_login_or_connection() {
-    let f = Fixture::new();
-    let lib = f.dir.join("plugins/island");
-    fs::create_dir(&lib).unwrap();
-    let names = ["json", "http", "nodeseek"];
-    let dll = cdylib::build(&names, false);
-    for name in names {
-        fs::copy(
-            dll.join(format!("island_{name}.dll")),
-            lib.join(format!("{name}.dll")),
-        )
-        .unwrap();
-    }
-    fs::write(
-        f.dir.join("plugins/nodeseek.lua"),
-        include_bytes!("../../../plugins/nodeseek.lua"),
-    )
-    .unwrap();
+    let f = install(true);
     let mut host = f.start();
     let wait_until_ready = |host: &PluginHost| {
         // 首次加载三个 DLL 不计入宿主的 300 ms 预览预算。

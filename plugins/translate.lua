@@ -3,10 +3,10 @@
 @id          translate
 @name        划词翻译
 @description 选中文字后点击光标旁的「译」，将选区发送给所选翻译服务
-@version     0.1.0
+@version     0.1.2
 @author      Island
 @api         1
-@min_host    0.2.0
+@min_host    0.3.0
 @icon        Globe
 ==/IslandPlugin==
 
@@ -14,7 +14,7 @@
 [provider]
 type = "select"
 label = "翻译服务"
-description = "点击「译」才发送选中文字。Google 网页翻译无需密钥，非官方接口可能受限。"
+description = "点击「译」才向所选服务发送选中文字，长文分段发送。Google 网页翻译无需密钥，非官方接口可能受限。"
 default = "google"
 style = "dropdown"
 options = [{ value = "google", label = "Google · 免密钥" }, { value = "deepl", label = "DeepL API" }]
@@ -22,7 +22,7 @@ options = [{ value = "google", label = "Google · 免密钥" }, { value = "deepl
 [target]
 type = "select"
 label = "目标语言"
-description = "自动识别原文语言。"
+description = "自动识别原文，点击结果上的语言按钮可临时换目标并重新翻译。"
 default = "zh"
 options = [{ value = "zh", label = "简体中文" }, { value = "en", label = "英语" }]
 
@@ -43,6 +43,7 @@ resident = "on_demand"
 ]]
 local p = require "island.presentation"
 local selection = require "island.selection"
+local clipboard = require "island.clipboard"
 local http = require "island.http"
 local json = require "island.json"
 local utf8 = require "island.utf8"
@@ -99,145 +100,223 @@ local providers = {
   },
 }
 
-local function view(title, subtitle, body, size, controls)
+local languages = { zh = "简体中文", en = "英语" }
+
+local function language(source)
+  if type(source) ~= "string" or #source > 12 then return "自动" end
+  local code = source:match("^%a%a%a?$") or source:match("^(%a%a%a?)%-%a+$")
+  if code then return languages[code:lower()] or code:upper() end
+  return "自动"
+end
+
+local function result_size(job)
+  if job.long or (#job.original > 36 and utf8.len(job.original) > 20) then return "xl" end
+  local length = utf8.len(job.translated)
+  if length > 72 then return "xl" end
+  return (length <= 32 or #job.translated <= 40) and "m" or "l"
+end
+
+local function result(job)
   local mark = ui.text("译", { key = "mark", style = "title" })
+  local provider = providers[cfg.provider].name
+  local other = job.target == "zh" and "en" or "zh"
+  local switch = ui.button(ui.text(job.target == "zh" and "中" or "英", { style = "title" }),
+    job.switch, { key = "target-" .. other, accessible_name = "翻译成" .. languages[other] })
+  local action, leading, center, body, size
+  if job.error then
+    local hint = job.count > 0 and ("第 " .. (job.count + 1) .. " 段 · 点右侧续译") or provider .. " · 点右侧重试"
+    center = p.titles(job.error, hint)
+    action = ui.button(ui.symbol("Refresh"), job.resume, {
+      key = "resume", accessible_name = job.count > 0 and "继续翻译" or "重新翻译",
+    })
+  else
+    action = ui.button(ui.symbol(job.feedback == "已复制" and "Check" or "Copy"), job.copy, {
+      key = "copy", accessible_name = "复制完整译文", disabled = not job.done,
+    })
+  end
+  if job.count == 0 then
+    leading = ui.text("译", { key = "mark", style = "kpi", color = p.color.accent })
+    if job.reading then
+      size = "xl"
+      body = ui.scroll_text(job.reading, { key = "source", style = "title" })
+      center = center or p.titles("正在译成" .. languages[job.target] .. "…", provider .. " · 原文")
+    elseif not center then
+      center = p.titles(job.long and "正在翻译第 1 段…" or "正在翻译…", provider .. " · " .. languages[job.target])
+    end
+  else
+    local pair = job.from .. " → " .. languages[job.target]
+    size = result_size(job)
+    local source = job.show_source
+    local text = source and job.original or job.translated
+    local next_view = source and "译文" or "原文"
+    leading = ui.button(ui.text(next_view, { color = p.color.accent, padding = { p.gap.controls, 0 } }),
+      job.toggle, { key = source and "show-translation" or "show-source", accessible_name = "显示" .. next_view })
+    if not center then
+      local status = job.feedback or (not job.done and "已译 " .. job.count .. " 段 · 继续中")
+      if size ~= "xl" and not source then
+        center = ui.vstack { spacing = p.gap.title, align = "start",
+          ui.text(status or pair .. " · " .. provider, { key = "pair", style = "subtitle", color = p.color.secondary }),
+          ui.text(job.original, { key = "original", style = "label", lines = 2 }),
+        }
+      else
+        center = p.titles(pair, status or provider .. (job.count > 1 and (" · 共 " .. job.count .. " 段") or ""))
+      end
+    end
+    body = ui.scroll_text(text, { key = source and "source" or ("translation-" .. job.target), style = "title" })
+  end
   return {
     compact = { leading = mark }, minimal = mark,
     expanded = {
-      size = size or "s",
-      leading = ui.text("译", { key = "mark", style = "kpi", color = p.color.accent }),
-      center = p.titles(title, subtitle), trailing = controls, bottom = body,
+      size = size or "s", leading = leading, center = center, bottom = body,
+      trailing = ui.hstack { spacing = p.gap.controls, switch, action },
     },
   }
-end
-
--- shortcut: 按 XL 七行的保守字数估算分页，宿主提供排版测量后改为按行分页。
-local function paginate(text)
-  local pages, start, count, prev, cut, tail = {}, 1, 0, "", nil, 0
-  local sentence
-  for pos, cp in utf8.codes(text) do
-    local ch = utf8.char(cp)
-    if count >= 72 then
-      local ending = ("。！？"):find(prev, 1, true) or text:sub(pos - 2, pos - 1):match("[.!?] ")
-      local word = prev == " " or (cp >= 0x3040 and cp <= 0x9fff)
-      if (ending or not sentence and word) and not ("，。！？、；：）】》」”’…,.!?:;)"):find(ch, 1, true)
-          and not ("（【《「“‘("):find(prev, 1, true) then
-        cut, tail, sentence = pos, 0, ending
-      end
-    end
-    if count >= 120 then
-      local joined = cp == 0x200d or prev == "\u{200d}" or cp == 0xfe0f
-          or (cp >= 0x300 and cp <= 0x36f) or (cp >= 0x1f3fb and cp <= 0x1f3ff)
-      if cut or not joined or count >= 128 then
-        if not cut then cut, tail = pos, 0 end
-        pages[#pages + 1] = text:sub(start, cut - 1)
-        start, count, cut, sentence = cut, tail, nil, nil
-      end
-    end
-    count, prev, tail = count + 1, ch, tail + 1
-  end
-  pages[#pages + 1] = text:sub(start)
-  return pages
-end
-
-local function result(text, source, session)
-  local provider = providers[cfg.provider]
-  local from = type(source) == "string" and #source <= 12
-      and (source:match("^%a%a%a?$") or source:match("^(%a%a%a?)%-%a+$")) or "自动"
-  local target = cfg.target == "zh" and "简体中文" or "英语"
-  local pair = from:upper() .. " → " .. target
-  text = text:gsub("[\r\n\t]+", " "):gsub("\u{2028}", " "):gsub("\u{2029}", " ")
-  local count = utf8.len(text)
-  if count <= 12 then return view(text, provider.name .. " · " .. pair) end
-  local pages = paginate(text)
-  local two_lines = count <= 32 or (#text == count and count <= 40)
-  local size = two_lines and "m" or count <= 72 and "l" or "xl"
-  local function page(n)
-    local controls, subtitle = nil, provider.name
-    if #pages > 1 then
-      subtitle = subtitle .. "  ·  " .. n .. " / " .. #pages
-      local function arrow(index, icon, label)
-        return ui.button(ui.symbol(icon), function()
-          if active == session then session.handle:update { view = page(index) } end
-        end, { key = icon, accessible_name = label, disabled = not pages[index] })
-      end
-      controls = ui.hstack { spacing = p.gap.controls,
-        arrow(n - 1, "ChevronLeft", "上一页"), arrow(n + 1, "ChevronRight", "下一页") }
-    end
-    return view(pair, subtitle, ui.text(pages[n], { key = "translation", style = "title", lines = 7 }), size, controls)
-  end
-  return page(1)
 end
 
 island.preview(function(request)
   if request.kind == "activity" and request.channel == "default" then
     local en = cfg.target == "en"
-    local sample = en and "A blue kite rises above the trees." or "蓝色的风筝越过树梢，迎着晚风缓缓升高。"
-    return { view = result(sample, en and "zh" or "en"), accent = p.color.accent }
+    local zh_text, en_text = "蓝色的风筝越过树梢。", "A blue kite rises."
+    local function preview() end
+    return { view = result {
+      target = cfg.target, count = 1, done = true, from = en and languages.zh or languages.en,
+      original = en and zh_text or en_text, translated = en and en_text or zh_text,
+      switch = preview, copy = preview, toggle = preview,
+    }, accent = p.color.accent }
   end
 end)
+
+local function cancel(session)
+  local job = session.job
+  session.job = nil
+  if job.cancel then job.cancel() end
+  job.key, job.cancel, job.part, job.cursor, job.original, job.translated, job.reading = nil
+end
 
 local function finish(dismiss)
   local old = active
   active = nil
   if not old then return end
-  old.key = nil
-  if old.cancel then old.cancel() end
+  cancel(old)
   if dismiss then old.handle:dismiss() end
 end
 
-local function translate(session)
-  if active ~= session then return end
+local function new_job(session, target)
   local provider = providers[cfg.provider]
-  local function fail(message)
-    session.handle:update { view = view(message, provider.name) }
+  local job = { target = target, original = "", translated = "", count = 0 }
+  session.job = job
+
+  local function current()
+    if active ~= session or session.job ~= job then return false end
+    if selection.current(session.token) then return true end
+    finish(true)
+    return false
   end
-  local function received(reply, err)
-    if active ~= session then return end
-    session.cancel = nil
-    if err == "timeout" then return fail("请求超时，请稍后重试") end
-    if not reply then return fail("连接失败，请检查网络") end
-    if reply.status == 429 then return fail("请求受限，请稍后重试") end
-    if provider.secret and reply.status == 456 then return fail("请检查翻译额度") end
-    if provider.secret and (reply.status == 401 or reply.status == 403) then
-      return fail("请检查偏好中的密钥")
-    end
-    if reply.status ~= 200 then return fail("服务不可用，请稍后重试") end
-    -- 500 个码点的短选区不接受异常大的响应，避免解析和分页长时间占用插件线程。
-    if #reply.body > 65536 then return fail("译文过长，请分段选择") end
-    local data = json.decode(reply.body)
-    local text, source
-    if type(data) == "table" then text, source = provider.parse(data) end
-    if type(text) ~= "string" or not text:find("%S") or text:find("%z") then
-      return fail("译文无效，请稍后重试")
-    end
-    if #text > 16384 then return fail("译文过长，请分段选择") end
-    session.handle:update { view = result(text, source, session) }
+  local function update()
+    session.handle:update { view = result(job) }
+  end
+  function job.toggle()
+    if not current() then return end
+    job.show_source, job.feedback = not job.show_source, nil
+    update()
+  end
+  function job.copy()
+    if not current() or not job.done then return end
+    local ok, written = pcall(clipboard.write, job.translated)
+    job.feedback = ok and written and "已复制" or "复制失败，请重试"
+    update()
+  end
+  function job.switch()
+    if not current() then return end
+    local reading = job.reading or (job.count > 0 and result_size(job) == "xl" and job.original)
+    cancel(session)
+    local next_job = new_job(session, target == "zh" and "en" or "zh")
+    next_job.reading = reading
+    session.handle:update { view = result(next_job) }
+    next_job.resume()
   end
 
-  if provider.secret then
-    local slot = cfg[provider.secret]
-    local ok, value = pcall(island.secrets.get, slot ~= "" and slot or provider.secret)
-    if not ok or not value or not value:match("^[!-~]+$") then return fail("请在偏好中配置密钥") end
-    session.key = value
+  function job.resume()
+    if not current() or job.cancel or job.done then return end
+    if job.error then job.error = nil; update() end
+    local function fail(message)
+      job.key, job.cancel, job.error = nil, nil, message
+      update()
+    end
+    local function append(text, source)
+      local part = job.part
+      job.original = job.original .. part
+      job.translated = job.translated .. (text or part)
+      job.part, job.cancel = nil, nil
+      if text then
+        job.reading = nil
+        local name = language(source)
+        job.from = job.from and job.from ~= name and "多种语言" or name
+        job.count = job.count + 1
+      end
+      job.done = not job.cursor
+      if job.done and job.count == 0 then
+        job.done, job.original, job.translated = false, "", ""
+        return fail("请选择含文字的内容")
+      end
+      if job.count > 0 and (job.done or text) then update() end
+      if job.cursor then job.resume() end
+    end
+    local function received(reply, err)
+      if not current() then return end
+      if err == "timeout" then return fail("请求超时") end
+      if not reply then return fail("连接失败，请检查网络") end
+      if reply.status == 429 then return fail("请求受限，请稍后重试") end
+      if provider.secret and reply.status == 456 then return fail("请检查翻译额度") end
+      if provider.secret and (reply.status == 401 or reply.status == 403) then
+        return fail("请检查偏好中的密钥")
+      end
+      if reply.status ~= 200 then return fail("服务不可用") end
+      -- JSON 模块最多解码 1 MiB，在复制单段响应前先拒绝超限数据。
+      if #reply.body > 1024 * 1024 then return fail("服务响应过大") end
+      local data = json.decode(reply.body)
+      local text, source
+      if type(data) == "table" then text, source = provider.parse(data) end
+      if type(text) ~= "string" or not text:find("%S") or text:find("%z") then
+        return fail("译文无效")
+      end
+      -- 有的服务丢弃首尾空白，段间的缩进和换行以选区为准。
+      local head, tail = job.part:match("^%s*"), job.part:reverse():match("^%s*"):reverse()
+      if head ~= "" then text = head .. text:gsub("^%s+", "") end
+      if tail ~= "" then text = text:reverse():gsub("^%s+", ""):reverse() .. tail end
+      append(text, source)
+    end
+    local function send()
+      local key = job.key
+      job.key = nil
+      if not job.part:find("%S") then return append() end
+      local request = provider.request(job.part, target, key)
+      if not request then return fail("选区无效，请重新选择") end
+      if not current() then return end
+      local ok, stop = pcall(http.request_async, request, received)
+      if not ok or not stop then return fail("请求失败") end
+      job.cancel = stop
+    end
+    if provider.secret then
+      local slot = cfg[provider.secret]
+      local ok, value = pcall(island.secrets.get, slot ~= "" and slot or provider.secret)
+      if not ok or not value or not value:match("^[!-~]+$") then return fail("请在偏好中配置密钥") end
+      job.key = value
+    end
+    if job.part then return send() end
+    job.cancel = selection.read(session.token, function(text, err, cursor)
+      if not current() then return end
+      if err or not text then return fail("选区读取失败") end
+      job.part, job.cursor, job.cancel = text, cursor, nil
+      if cursor and not job.long then
+        job.long = true
+        if not job.reading then update() end
+      end
+      send()
+    end, job.cursor)
+    if not job.cancel then fail("选区读取失败") end
   end
-  local function selected(text, err)
-    if active ~= session then return end
-    local key = session.key
-    session.key, session.cancel = nil, nil
-    if err == "too_long" then return fail("最多 500 字，请缩短选区") end
-    if err or not text or not text:find("%S") then return fail("选区失效，请重新选择") end
-    local request = provider.request(text, cfg.target, key)
-    if not request then return fail("选区无效，请重新选择") end
-    local ok, cancel = pcall(http.request_async, request, received)
-    if not ok or not cancel then return fail("请求失败，请稍后重试") end
-    session.cancel = cancel
-  end
-  session.cancel = selection.read(session.token, selected)
-  if not session.cancel then
-    session.key = nil
-    fail("选区失效，请重新选择")
-  end
+  return job
 end
 
 local stop = selection.watch(function(token)
@@ -246,9 +325,10 @@ local stop = selection.watch(function(token)
   if not token then return end
   local session = { token = token }
   active = session
+  local job = new_job(session, cfg.target)
   session.handle = island.transient {
-    view = view("正在翻译…", providers[cfg.provider].name), accent = p.color.accent,
-    on_expand = function() translate(session) end,
+    view = result(job), accent = p.color.accent,
+    on_expand = function() if active == session then session.job.resume() end end,
     on_end = function() if active == session then finish(false) end end,
   }
 end)

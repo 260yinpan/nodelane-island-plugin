@@ -81,6 +81,7 @@ struct State {
     token: Option<u64>,
     window: usize,
     pending: Option<u64>,
+    cursor: Option<u64>,
     reply: Option<Reply>,
     closed: bool,
 }
@@ -94,6 +95,7 @@ impl State {
     fn replace(&mut self, window: Option<HWND>) {
         self.token = window.map(|_| serial());
         self.window = window.unwrap_or_default().0 as usize;
+        self.cursor = None;
         self.abort();
     }
 
@@ -102,14 +104,16 @@ impl State {
         self.reply = None;
     }
 
-    fn request(&mut self, token: u64) -> bool {
+    fn request(&mut self, token: u64, cursor: Option<u64>) -> bool {
         if self.closed
             || self.pending.is_some()
             || self.reply.is_some()
             || self.token != Some(token)
+            || cursor.is_some() && cursor != self.cursor
         {
             return false;
         }
+        self.cursor = cursor;
         self.pending = Some(serial());
         true
     }
@@ -121,6 +125,14 @@ impl State {
         self.pending = None;
         self.reply = Some(reply);
         true
+    }
+
+    fn take(&mut self) -> Option<Reply> {
+        let reply = self.reply.take()?;
+        if let Ok((_, next)) = &reply {
+            self.cursor = *next;
+        }
+        Some(reply)
     }
 }
 
@@ -148,9 +160,9 @@ impl Worker {
         Some(Self { thread, id, slot })
     }
 
-    pub fn request(&self, token: u64) -> bool {
+    pub fn request(&self, token: u64, cursor: Option<u64>) -> bool {
         let mut state = self.slot.lock().unwrap();
-        if !state.request(token) {
+        if !state.request(token, cursor) {
             return false;
         }
         if !wake(self.id) {
@@ -164,14 +176,23 @@ impl Worker {
         self.slot.lock().unwrap().abort();
     }
 
-    pub fn poll(&self) -> (Option<u64>, Option<Reply>) {
+    fn checked(&self) -> std::sync::MutexGuard<'_, State> {
         let mut state = self.slot.lock().unwrap();
         // SAFETY: 投递与领取之间可能已经换窗，回调不得拿到旧窗口内容。
         if self.thread.is_finished() || state.window != unsafe { GetForegroundWindow() }.0 as usize
         {
             state.replace(None);
         }
-        (state.token, state.reply.take())
+        state
+    }
+
+    pub fn current(&self, token: u64) -> bool {
+        self.checked().token == Some(token)
+    }
+
+    pub fn poll(&self) -> (Option<u64>, Option<Reply>) {
+        let mut state = self.checked();
+        (state.token, state.take())
     }
 
     pub fn stop(self) {
@@ -206,7 +227,7 @@ fn run(slot: &Mutex<State>, ready: mpsc::SyncSender<u32>, notify: impl Fn()) -> 
             if state.closed {
                 break;
             }
-            state.pending
+            state.pending.map(|id| (id, state.cursor))
         };
         if let Some(window) = CHANGED.take() {
             let was_active = current.is_some();
@@ -221,8 +242,8 @@ fn run(slot: &Mutex<State>, ready: mpsc::SyncSender<u32>, notify: impl Fn()) -> 
                     .replace(current.as_ref().map(|s| s.window));
                 notify();
             }
-        } else if let (Some(id), Some(selection)) = (pending, &current) {
-            let reply = selection.read(&uia, || {
+        } else if let (Some((id, resume)), Some(selection)) = (pending, &mut current) {
+            let reply = selection.read(&uia, id, resume, || {
                 let state = slot.lock().unwrap();
                 !state.closed && state.pending == Some(id) && CHANGED.get().is_none()
             });
@@ -243,24 +264,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn replacing_selection_revokes_even_undelivered_reply() {
+    fn only_delivery_advances_the_cursor_and_a_new_selection_revokes_it() {
         let mut state = State::default();
         let window = Some(HWND::default());
         state.replace(window);
-        let old = state.token.unwrap();
-        assert!(state.request(old));
-        assert!(!state.request(old));
-        let cancelled = state.pending.unwrap();
+        let token = state.token.unwrap();
+
+        let mut cursor = None;
+        for _ in 0..2 {
+            assert!(state.request(token, cursor));
+            assert!(!state.request(token, cursor));
+            let id = state.pending.unwrap();
+            let part = ("part".into(), Some(id));
+            assert!(state.complete(id, Ok(part.clone())));
+            assert_eq!(state.take(), Some(Ok(part)));
+            if cursor.is_some() {
+                assert!(!state.request(token, cursor));
+            }
+            cursor = Some(id);
+        }
+
+        assert!(state.request(token, cursor));
+        let late = state.pending.unwrap();
         state.abort();
-        assert!(state.request(old));
-        assert!(!state.complete(cancelled, Ok("stale".into())));
-        assert!(state.complete(state.pending.unwrap(), Ok("fixture".into())));
+        assert!(state.request(token, cursor));
+        assert!(!state.complete(late, Ok(("late".into(), None))));
+        assert!(state.complete(state.pending.unwrap(), Err(uia::UNAVAILABLE)));
+        assert_eq!(state.take(), Some(Err(uia::UNAVAILABLE)));
+        assert!(state.request(token, cursor));
+        let last = Ok(("last".into(), None));
+        assert!(state.complete(state.pending.unwrap(), last.clone()));
+        state.abort();
+        assert!(state.take().is_none());
+        assert!(state.request(token, cursor));
+        assert!(state.complete(state.pending.unwrap(), last.clone()));
+        assert_eq!(state.take(), Some(last));
+        assert!(!state.request(token, cursor));
+
+        assert!(state.request(token, None));
+        let next = state.pending;
+        assert!(state.complete(next.unwrap(), Ok(("undelivered".into(), next))));
         state.replace(window);
-        assert!(state.reply.is_none());
-        assert!(!state.request(old));
-        let next = state.token.unwrap();
-        assert!(state.request(next));
+        assert!(state.reply.is_none() && !state.request(token, None));
+        let token = state.token.unwrap();
+        assert!(!state.request(token, next));
+        assert!(state.request(token, None));
         state.replace(None);
-        assert!(state.pending.is_none() && !state.request(next));
+        assert!(state.pending.is_none() && !state.request(token, None));
     }
 }

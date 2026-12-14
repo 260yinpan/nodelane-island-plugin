@@ -1,14 +1,20 @@
-//! NodeSeek 专用浏览器持有网站会话，Lua 只接收归一后的业务内容。
+//! NodeSeek 只在用户授权时使用专用浏览器，Lua 只接收归一后的业务内容。
 
 mod browser;
 #[allow(dead_code, reason = "复用现有模块的 Lua 5.1 绑定和 ABI 2 校验")]
 #[path = "../../island-http/src/lua.rs"]
 mod lua;
+mod session;
 mod site;
+mod transport;
 
 use browser::Worker;
 use lua::{BusyGuard, Function, Lua};
 use std::ffi::{CStr, c_char, c_int, c_void};
+use windows::{
+    Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    core::{HSTRING, w},
+};
 
 const READY: &CStr = c"island.nodeseek.ready";
 const CLOSED: &CStr = c"island.nodeseek.closed";
@@ -43,7 +49,7 @@ extern "C-unwind" fn start(lua: Lua) -> c_int {
     let Ok(profile) = lua.text(1) else {
         return lua.failure("invalid");
     };
-    if !browser::valid_id(&profile) {
+    if !session::valid(&profile) {
         return lua.failure("invalid");
     }
     // SAFETY: VM 以八字节对齐分配完整 userdata，先安装终结器以覆盖加载失败与卸载。
@@ -89,6 +95,7 @@ extern "C-unwind" fn open(lua: Lua) -> c_int {
     };
     let name = match kind.as_str() {
         "login" | "post" => &kind,
+        "verify" => "profile",
         "message" => "message_open",
         "at" => "at_open",
         "reply" => "reply_open",
@@ -107,18 +114,48 @@ extern "C-unwind" fn open(lua: Lua) -> c_int {
     let Some(url) = site::url(name, id.as_deref(), floor.as_deref()) else {
         return lua.failure("invalid");
     };
-    if !with_worker(lua, |w| w.as_ref().is_some_and(|w| w.open(url))) {
-        return lua.failure("unavailable");
+    if matches!(kind.as_str(), "login" | "verify") {
+        if !with_worker(lua, |w| w.as_ref().is_some_and(|w| w.open(url))) {
+            return lua.failure("unavailable");
+        }
+    } else {
+        let _busy = BusyGuard::enter(lua);
+        // SAFETY: 仅把经过站内路径及编号校验的 HTTPS 地址交给系统，不附带授权信息。
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                &HSTRING::from(url),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if result.0 as isize <= 32 {
+            return lua.failure("unavailable");
+        }
     }
     lua.push_integer(1);
     1
 }
 
-extern "C-unwind" fn is_open(lua: Lua) -> c_int {
-    if !with_worker(lua, |w| w.as_ref().is_some_and(Worker::is_open)) {
+extern "C-unwind" fn authorization(lua: Lua) -> c_int {
+    let Some(status) = with_worker(lua, |w| w.as_ref().and_then(Worker::authorization)) else {
         return 0;
-    }
-    lua.push_integer(1);
+    };
+    lua.push_bytes(status.as_bytes());
+    1
+}
+
+extern "C-unwind" fn retry_after(lua: Lua) -> c_int {
+    let Some(delay) = lua
+        .text(1)
+        .ok()
+        .and_then(|header| transport::retry_after(&header))
+    else {
+        return 0;
+    };
+    lua.push_integer(delay.min(isize::MAX as u64) as isize);
     1
 }
 
@@ -145,7 +182,14 @@ extern "C-unwind" fn poll(lua: Lua) -> c_int {
             lua.push_bytes(body.as_bytes());
             1
         }
-        Some(Err(error)) => lua.failure(error),
+        Some(Err((error, delay))) => {
+            let count = lua.failure(error);
+            if let Some(ms) = delay {
+                lua.push_integer(ms.min(isize::MAX as u64) as isize);
+                return count + 1;
+            }
+            count
+        }
         None => 0,
     }
 }
@@ -178,7 +222,8 @@ extern "C-unwind" fn luaopen_island_nodeseek(lua: Lua) -> c_int {
     lua.module(&[
         (c"start", start),
         (c"open", open),
-        (c"is_open", is_open),
+        (c"authorization", authorization),
+        (c"retry_after", retry_after),
         (c"request", request),
         (c"poll", poll),
         (c"abort", abort),

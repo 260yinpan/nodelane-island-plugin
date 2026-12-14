@@ -10,10 +10,10 @@ mod support;
 use island_core::{
     activity::{ActivityId, ActivitySnapshot, HostCommand, Presentation},
     arbiter::Owner,
-    layout::{self, CompactKind, Layout, Monospace, Paint},
-    prefs::{PrefsNode, SettingValue},
+    layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
+    prefs::{Action, PrefsNode, SettingValue},
     stage::StageEvent,
-    view::Size,
+    view::{Rect, Size},
 };
 use island_script::{
     PluginEvent, PluginHost, PluginRouter, PrefsSession, PrefsUpdate, SettingsUpdate, UnloadResult,
@@ -26,16 +26,22 @@ use windows::Win32::{
     System::Threading::WaitForSingleObject,
 };
 
-const CITY: &str = r#"
-[plugins.weather.settings.city]
-name = "杭州"
-latitude = 30.29365
-longitude = 120.16142
+const CITIES: &str = r#"
+[plugins.weather.settings]
+cities = [
+    { id = "hz", name = "杭州", latitude = 30.29365, longitude = 120.16142 },
+    { id = "bj", name = "北京", latitude = 39.9, longitude = 116.4 },
+    { id = "heb", name = "哈尔滨", latitude = 45.75, longitude = 126.65 },
+]
 "#;
 
-const REPORT: &str = r#"{
-    "current":{"temperature_2m":17.5,"time":"2026-09-13T21:45","weather_code":80,"is_day":0,"wind_speed_10m":3.6,"wind_direction_10m":359},
+const REPORT: &str = r#"forecast {
+    "current":{"temperature_2m":17.5,"time":"2026-09-13T21:45","weather_code":80,"is_day":0,"wind_speed_10m":3.6,"wind_direction_10m":359,
+        "wind_gusts_10m":6.3,"apparent_temperature":15.3,"relative_humidity_2m":79,"visibility":13820,"uv_index":0},
+    "daily":{"time":["2026-09-13"],"temperature_2m_max":[21.2],"temperature_2m_min":[9.8],
+        "sunrise":["2026-09-13T05:22"],"sunset":["2026-09-13T18:34"]},
     "hourly":{"time":["2026-09-13T21:00","2026-09-13T22:00","2026-09-13T23:00","2026-09-14T00:00","2026-09-14T01:00","2026-09-14T02:00","2026-09-14T03:00"],
+        "temperature_2m":[42,16.9,null,-1.8,-0.1,1.9,3.3],"weather_code":[80,63,61,2,0,71,3],"is_day":[0,0,0,0,0,0,0],
         "precipitation_probability":[98,85,null,75,30,0,9],"rain":[44,2.1,1.3,null,0.4,0,0.1],"showers":[0,0.3,0.2,0,0,0,0.1]}
 }"#;
 
@@ -76,6 +82,8 @@ return { request_async = function(opts, callback)
     assert(id)
     if id == "forecast" then
         assert(url:find("forecast_hours=7", 1, true) and url:find("wind_speed_unit=ms", 1, true))
+        assert(url:find("hourly=temperature_2m,weather_code,is_day", 1, true) and url:find("timezone=auto", 1, true))
+        assert(url:find("uv_index", 1, true) and url:find("daily=temperature_2m_max,temperature_2m_min", 1, true))
         assert(not url:find("name=", 1, true))
     end
     return schedule(id, callback)
@@ -109,7 +117,7 @@ fn present(host: &PluginHost, mode: Option<Presentation>) {
     ));
 }
 
-fn step(host: &PluginHost, input: &str) -> Vec<ActivitySnapshot> {
+fn step(host: &PluginHost, input: &str) -> Option<Box<ActivitySnapshot>> {
     assert!(host.send(
         "weather",
         PluginEvent::Custom {
@@ -117,13 +125,13 @@ fn step(host: &PluginHost, input: &str) -> Vec<ActivitySnapshot> {
             payload: Some(input.as_bytes().to_vec()),
         }
     ));
-    let mut out = Vec::new();
+    let mut latest = None;
     loop {
         match next(host) {
-            HostCommand::Upsert(s) if s.id.id.as_ref() == "receipt" => return out,
+            HostCommand::Upsert(s) if s.id.id.as_ref() == "receipt" => return latest,
             HostCommand::Upsert(s) => {
                 assert_eq!(s.id, ActivityId::new("weather", "forecast"));
-                out.push(*s);
+                latest = Some(s);
             }
             _ => panic!("天气插件回调失败"),
         }
@@ -134,16 +142,35 @@ fn expanded(s: &ActivitySnapshot) -> Layout {
     layout::expanded(&s.views, s.views.expanded.size, 1280., &Monospace)
 }
 
-fn has(view: &Layout, value: &str) -> bool {
-    view.primitives
-        .iter()
-        .any(|p| matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == value))
+fn view_after(host: &PluginHost, input: &str) -> Layout {
+    expanded(&step(host, input).unwrap())
 }
 
-fn refresh(host: &PluginHost, view: &Layout) {
-    let button = view.buttons().find(|p| {
-        matches!(&p.paint, Paint::Button(b) if b.accessible_name.as_deref() == Some("刷新天气"))
-    }).unwrap();
+fn compact(s: &ActivitySnapshot, expanded: Option<&Layout>) -> Layout {
+    layout::compact(&s.views, 1280., CompactKind::Single, expanded, &Monospace)
+}
+
+fn text_rect(view: &Layout, value: &str) -> Option<Rect> {
+    view.primitives.iter().find_map(|p| match &p.paint {
+        Paint::Text(t) if t.text.content.as_ref() == value => Some(p.rect),
+        _ => None,
+    })
+}
+
+fn has(view: &Layout, value: &str) -> bool {
+    text_rect(view, value).is_some()
+}
+
+fn button<'a>(view: &'a Layout, label: &str) -> &'a Primitive {
+    view.buttons()
+        .find(
+            |p| matches!(&p.paint, Paint::Button(b) if b.accessible_name.as_deref() == Some(label)),
+        )
+        .unwrap_or_else(|| panic!("缺少按钮 {label}"))
+}
+
+fn click(host: &PluginHost, view: &Layout, label: &str) {
+    let button = button(view, label);
     assert!(host.route(StageEvent::Click {
         owner: Owner::Activity(ActivityId::new("weather", "forecast")),
         node: button.id.clone(),
@@ -155,7 +182,7 @@ fn refresh(host: &PluginHost, view: &Layout) {
 #[test]
 #[ignore = "使用公开的杭州中心坐标验证 Open-Meteo 和实际异步 HTTP 模块"]
 fn live_forecast_and_unload_during_refresh() {
-    let f = files(CITY, true);
+    let f = files(CITIES, true);
     let mut host = f.start();
     present(&host, Some(Presentation::Expanded));
     loop {
@@ -164,9 +191,9 @@ fn live_forecast_and_unload_during_refresh() {
         };
         let view = expanded(&s);
         assert!(!has(&view, "暂时无法获取天气，请重试"));
-        if has(&view, "Open-Meteo") {
-            assert!(has(&view, "杭州") && has(&view, "降水概率"));
-            refresh(&host, &view);
+        if has(&view, "降水概率") {
+            assert!(has(&view, "杭州") && has(&view, "气温") && !has(&view, "最高 —"));
+            click(&host, &view, "刷新天气");
             let HostCommand::Upsert(loading) = next(&host) else {
                 panic!("刷新失败")
             };
@@ -184,37 +211,47 @@ fn live_forecast_and_unload_during_refresh() {
 
 #[test]
 fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failure() {
-    let f = files(CITY, false);
+    let f = files(CITIES, false);
     let mut host = f.start();
-    assert!(has(&expanded(&step(&host, "idle")[0]), "杭州"));
     present(&host, Some(Presentation::Expanded));
     step(&host, "url latitude=30.29365&longitude=120.16142");
-    let report = format!("forecast {REPORT}");
-    let data = step(&host, &report).pop().unwrap();
-    let compact = layout::compact(&data.views, 1280., CompactKind::Single, None, &Monospace);
-    assert!(has(&compact, "18°") && data.views.minimal.is_some());
+    let data = step(&host, REPORT).unwrap();
+    let small = compact(&data, None);
+    assert!(has(&small, "18°") && data.views.minimal.is_some());
     let full = expanded(&data);
     assert_eq!(full.size, Size::new(480., 260.));
+    let narrow = layout::expanded(&data.views, data.views.expanded.size, 384., &Monospace);
+    for view in [&full, &narrow] {
+        for layer in &view.primitives[..4] {
+            assert_eq!(layer.path.slot, Slot::Background);
+            assert_eq!(layer.rect, Rect::new(0., 0., view.size.width, 260.));
+        }
+        assert_eq!(
+            view.primitives
+                .iter()
+                .filter(|p| matches!(&p.paint, Paint::Canvas(_)) && p.path.slot == Slot::Bottom)
+                .count(),
+            6
+        );
+        assert!(has(view, "22:00") && has(view, "03:00") && has(view, "9%"));
+    }
     let movement = |layout: &Layout| {
-        layout.primitives.iter().find_map(|p| match &p.paint {
-            Paint::Canvas(c) => c.scroll,
-            _ => None,
-        })
-    };
-    assert_eq!(movement(&compact), None);
-    let rain = movement(&full).unwrap();
-    assert!(rain.vertical);
-    let y = |value: &str| {
-        full.primitives
+        layout
+            .primitives
             .iter()
-            .find_map(|p| match &p.paint {
-                Paint::Text(t) if t.text.content.as_ref() == value => Some(p.rect.center().1),
+            .filter_map(|p| match &p.paint {
+                Paint::Canvas(c) => c.scroll,
                 _ => None,
             })
-            .unwrap()
+            .min_by_key(|s| s.period_ms)
     };
+    assert_eq!(movement(&small), None);
+    let rain = movement(&full).unwrap();
+    assert!(rain.vertical);
+    let y = |value| text_rect(&full, value).unwrap().center().1;
     for (name, value) in [
         ("当地时间", "22:00"),
+        ("气温", "17°"),
         ("降水概率", "85%"),
         ("雨量 mm", "2.4"),
     ] {
@@ -222,62 +259,65 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
     }
     for value in [
         "阵雨",
-        "北风",
-        "3.6 m/s",
-        "Open-Meteo",
-        "22:00",
+        "体感 15°",
+        "最高 21°",
+        "最低 10°",
+        "-2°",
+        "0°",
+        "3°",
         "00:00",
-        "03:00",
-        "85%",
         "—",
         "0%",
-        "9%",
-        "2.4",
         "0.0",
         "0.2",
     ] {
         assert!(has(&full, value), "缺少 {value}");
     }
-    assert!(!has(&full, "98%") && !has(&full, "44.0"));
-    present(&host, Some(Presentation::Compact));
-    assert!(
-        step(&host, "count 1")
-            .pop()
-            .unwrap()
-            .views
-            .expanded
-            .bottom
-            .is_none()
+    assert!(!has(&full, "98%") && !has(&full, "44.0") && !has(&full, "42°"));
+    assert!(!has(&full, "Open-Meteo"));
+    click(&host, &full, "查看天气详情");
+    let detail = view_after(&host, "count 1");
+    assert_eq!(
+        button(&full, "刷新天气").rect,
+        button(&detail, "刷新天气").rect
     );
-    present(&host, Some(Presentation::Expanded));
-    assert!(has(
-        &expanded(&step(&host, "count 1").pop().unwrap()),
-        "阵雨"
-    ));
+    for value in [
+        "北风",
+        "3.6 m/s",
+        "6.3 m/s",
+        "79%",
+        "紫外线指数",
+        "0.0",
+        "13.8 km",
+        "05:22",
+        "18:34",
+        "Open-Meteo",
+    ] {
+        assert!(has(&detail, value), "详情缺少 {value}");
+    }
+    assert!(button(&detail, "打开天气数据来源 Open-Meteo").rect.height >= 36.);
+    click(&host, &detail, "查看逐时预报");
+    assert!(has(&view_after(&host, "count 1"), "当地时间"));
     step(&host, "timer");
-    let stale = step(&host, "forecast timeout").pop().unwrap();
+    let stale = step(&host, "forecast timeout").unwrap();
     let failed = expanded(&stale);
-    assert!(has(&failed, "更新失败") && has(&failed, "18°"));
-    assert!(
-        !layout::compact(
-            &stale.views,
-            1280.,
-            CompactKind::Single,
-            Some(&failed),
-            &Monospace
-        )
-        .has_elements()
-    );
-    refresh(&host, &failed);
-    let snow = report.replace("80,", "73,").replace("17.5", "-4.2");
-    let back = expanded(&step(&host, &snow).pop().unwrap());
+    assert!(has(&failed, "18°"));
+    let narrow = layout::expanded(&stale.views, stale.views.expanded.size, 384., &Monospace);
+    for value in ["1/3", "更新失败", "上次 21:45"] {
+        let width = |view| text_rect(view, value).unwrap().width;
+        assert_eq!(width(&narrow), width(&failed), "窄屏截断了 {value}");
+    }
+    assert!(!compact(&stale, Some(&failed)).has_elements());
+    click(&host, &failed, "刷新天气");
+    let snow = REPORT.replace("80,", "73,").replace("17.5", "-4.2");
+    let back = view_after(&host, &snow);
     assert!(has(&back, "中雪") && has(&back, "-4°") && !has(&back, "更新失败"));
     assert!(movement(&back).unwrap().period_ms > rain.period_ms);
-    refresh(&host, &back);
-    let clear = report
+    click(&host, &back, "刷新天气");
+    let clear = REPORT
         .replace("80,", "0,")
         .replace("\"is_day\":0", "\"is_day\":1");
-    let sun = expanded(&step(&host, &clear).pop().unwrap());
+    let sun = view_after(&host, &clear);
     assert!(has(&sun, "晴") && !movement(&sun).unwrap().vertical);
     present(&host, None);
     step(&host, "idle");
@@ -285,10 +325,53 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
 }
 
 #[test]
-fn changing_city_cancels_requests_and_rejects_late_results() {
-    let f = files(CITY, false);
+fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
+    let f = files(CITIES, false);
     let mut host = f.start();
-    step(&host, "idle");
+    present(&host, Some(Presentation::Expanded));
+    let first = view_after(&host, REPORT);
+    assert!(has(&first, "杭州") && has(&first, "1/3"));
+    click(&host, &first, "上一个城市");
+    let loading = view_after(&host, "url latitude=45.75000&longitude=126.65000");
+    assert!(has(&loading, "哈尔滨") && has(&loading, "3/3") && !has(&loading, "18°"));
+    click(&host, &loading, "下一个城市");
+    let again = view_after(&host, "count 2");
+    assert!(has(&again, "杭州") && has(&again, "18°"));
+    let late = format!("!{REPORT}");
+    assert!(step(&host, &late).is_none());
+
+    click(&host, &again, "上一个城市");
+    let invalid = step(&host, "forecast invalid").unwrap();
+    let failed = expanded(&invalid);
+    assert!(!compact(&invalid, Some(&failed)).has_elements());
+    assert!(
+        has(&failed, "哈尔滨") && has(&failed, "暂时无法获取天气，请重试") && !has(&failed, "18°")
+    );
+    click(&host, &failed, "刷新天气");
+    let second = view_after(&host, &REPORT.replace("17.5", "-8.3"));
+    assert!(has(&second, "哈尔滨") && has(&second, "-8°"));
+    present(&host, Some(Presentation::Compact));
+    let snapshot = step(&host, "count 4").unwrap();
+    let closed = &snapshot.views.expanded;
+    assert!(closed.bottom.is_none() && closed.background.is_none());
+    assert!(has(&compact(&snapshot, None), "-8°"));
+    present(&host, Some(Presentation::Expanded));
+    let reopened = view_after(&host, "count 4");
+    assert!(has(&reopened, "哈尔滨"));
+    click(&host, &reopened, "下一个城市");
+    let cached = view_after(&host, "count 4");
+    assert!(has(&cached, "18°"));
+    click(&host, &cached, "上一个城市");
+    assert!(has(&view_after(&host, "count 4"), "-8°"));
+    step(&host, "timer");
+    step(&host, "url latitude=45.75000&longitude=126.65000");
+    let stale = view_after(&host, "forecast denied");
+    assert!(has(&stale, "-8°") && !has(&stale, "18°"));
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+    drop(host);
+
+    let mut host = f.start();
+    assert!(has(&view_after(&host, "idle"), "杭州"));
     present(&host, Some(Presentation::Expanded));
     step(&host, "count 1");
     fn change(host: &mut PluginHost, settings: &str) {
@@ -300,28 +383,19 @@ fn changing_city_cancels_requests_and_rejects_late_results() {
     }
     change(
         &mut host,
-        "city = { name = '宁波', latitude = 29.88, longitude = 121.55 }",
+        "cities = [{ id = 'nb', name = '宁波', latitude = 29.88, longitude = 121.55 }]",
     );
-    step(&host, "url latitude=29.88000&longitude=121.55000");
-    assert!(step(&host, &format!("!forecast {REPORT}")).is_empty());
-    let failed = expanded(&step(&host, "forecast invalid").pop().unwrap());
-    assert!(
-        has(&failed, "宁波") && has(&failed, "暂时无法获取天气，请重试") && !has(&failed, "18°")
-    );
-    refresh(&host, &failed);
-    let active = expanded(&step(&host, &format!("forecast {REPORT}")).pop().unwrap());
-    assert!(has(&active, "宁波") && has(&active, "18°"));
-    refresh(&host, &active);
-    step(&host, "count 4");
+    let switched = view_after(&host, "url latitude=29.88000&longitude=121.55000");
+    assert!(has(&switched, "宁波") && step(&host, &late).is_none());
     present(&host, None);
     step(&host, "idle");
-    assert!(step(&host, &format!("!forecast {REPORT}")).is_empty());
+    assert!(step(&host, &late).is_none());
     change(
         &mut host,
-        "city = { name = '无效坐标', latitude = 95, longitude = 121.55 }",
+        "cities = [{ id = 'bad', name = '无效坐标', latitude = 95, longitude = 121.55 }]",
     );
     present(&host, Some(Presentation::Compact));
-    assert!(has(&expanded(&step(&host, "idle").pop().unwrap()), "天气"));
+    assert!(has(&view_after(&host, "idle"), "天气"));
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
 }
 
@@ -338,7 +412,7 @@ fn rows(session: &PrefsSession) -> Vec<PrefsNode> {
     children.clone()
 }
 
-fn choose(session: &PrefsSession, row: &PrefsNode) {
+fn city_action(row: &PrefsNode) -> &Action {
     let PrefsNode::Row {
         trailing: Some(action),
         ..
@@ -349,30 +423,33 @@ fn choose(session: &PrefsSession, row: &PrefsNode) {
     let PrefsNode::Action(action) = action.content() else {
         panic!("缺少按钮")
     };
-    assert!(session.action(action.on_click.clone(), None));
+    action
 }
 
 #[test]
 fn location_is_opt_in_and_search_replies_are_scoped_to_the_preferences_session() {
     let f = files("", false);
     let spec = discover(&f.dir).unwrap().plugins.remove(0);
+    let root = f.dir.clone();
     let (tx, rx) = mpsc::channel();
     let mut router = PluginRouter::default();
-    router.set_config_writer(move |_, key, value| {
-        assert_eq!(key, "city");
-        tx.send(value.clone()).unwrap();
-        Ok(value.unwrap_or_else(|| toml::Table::new().into()))
+    router.set_draft_writer(move |draft| {
+        assert!(draft.secrets.is_empty());
+        let config = toml::toml! { plugins.weather.settings = (draft.settings.clone()) };
+        fs::write(root.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+        let loaded = discover(&root).unwrap().plugins.remove(0).settings;
+        assert_eq!(loaded, draft.settings);
+        let cities = loaded["cities"].as_array().unwrap();
+        tx.send((cities.clone(), draft.remove)).unwrap();
+        Ok(loaded)
     });
     let mut host = PluginHost::with_router(router).unwrap();
     // SAFETY: 临时插件目录只含本仓库脚本和测试模块。
     unsafe { host.load(spec, None) }.unwrap();
     preview::check(&host, "weather", "forecast", "杭州");
     present(&host, Some(Presentation::Compact));
-    assert!(has(
-        &expanded(&step(&host, "idle")[0]),
-        "请在插件偏好中选择城市"
-    ));
-    let search = || {
+    assert!(has(&view_after(&host, "idle"), "请在插件偏好中选择城市"));
+    let search = |count| {
         let session = host.router().open_preferences("weather").unwrap().unwrap();
         let input = rows(&session);
         let PrefsNode::Input { on_change, .. } = input[1].content() else {
@@ -383,7 +460,7 @@ fn location_is_opt_in_and_search_replies_are_scoped_to_the_preferences_session()
             Some(SettingValue::String(" 杭州& ".into()))
         ));
         let page = rows(&session);
-        step(&host, "idle");
+        step(&host, &format!("count {count}"));
         let PrefsNode::Action(button) = page[2].content() else {
             panic!("缺少搜索按钮")
         };
@@ -396,8 +473,8 @@ fn location_is_opt_in_and_search_replies_are_scoped_to_the_preferences_session()
         session
     };
     let response = r#"search {"results":[{"name":"杭州","admin1":"四川","latitude":30.06517,"longitude":102.19527},{"name":"杭州","admin1":"浙江","latitude":30.29365,"longitude":120.16142},{"name":"非法","latitude":999,"longitude":0}]}"#;
-    drop(search());
-    let s = search();
+    drop(search(0));
+    let s = search(1);
     step(&host, &format!("!{response}"));
     step(&host, response);
     let results = rows(&s);
@@ -406,15 +483,60 @@ fn location_is_opt_in_and_search_replies_are_scoped_to_the_preferences_session()
         matches!(results[4].content(), PrefsNode::Row { description: Some(text), .. } if text == "浙江")
     );
     assert!(rx.try_recv().is_err());
-    choose(&s, &results[4]);
-    let selected = rows(&s);
-    let saved = rx.try_recv().unwrap().unwrap();
-    assert_eq!(saved["name"].as_str(), Some("杭州"));
-    assert_eq!(saved["longitude"].as_float(), Some(120.16142));
-    step(&host, "url latitude=30.29365&longitude=120.16142");
-    choose(&s, &selected[0]);
+    assert!(s.action(city_action(&results[4]).on_click.clone(), None));
     rows(&s);
-    assert!(rx.try_recv().unwrap().is_none());
+    let (saved, removed) = rx.try_recv().unwrap();
+    assert!(removed.is_none());
+    assert_eq!(saved[0]["name"].as_str(), Some("杭州"));
+    assert_eq!(saved[0]["longitude"].as_float(), Some(120.16142));
+    step(&host, "url latitude=30.29365&longitude=120.16142");
+    drop(s);
+    let s = search(3);
+    step(&host, response);
+    let results = rows(&s);
+    let existing = city_action(&results[4]);
+    assert!(existing.disabled && existing.label == "已添加");
+    assert!(s.action(city_action(&results[3]).on_click.clone(), None));
+    let both = rows(&s);
+    let (pair, _) = rx.try_recv().unwrap();
+    assert_eq!(pair[1]["region"].as_str(), Some("四川"));
+    let PrefsNode::Collection {
+        items,
+        on_reorder: Some(reorder),
+        ..
+    } = both[0].content()
+    else {
+        panic!("缺少可排序城市列表")
+    };
+    let ids = items
+        .iter()
+        .rev()
+        .map(|row| SettingValue::String(row.id.clone()))
+        .collect();
+    assert!(s.action(reorder.clone(), Some(SettingValue::Array(ids))));
+    let ordered = rows(&s);
+    let (reversed, _) = rx.try_recv().unwrap();
+    assert_eq!(reversed[0]["region"].as_str(), Some("四川"));
+    assert_eq!(reversed[1]["region"].as_str(), Some("浙江"));
+    assert!(has(&view_after(&host, "count 4"), "杭州 · 浙江"));
+    let mut cold = f.start();
+    assert!(has(&view_after(&cold, "idle"), "杭州 · 四川"));
+    assert_eq!(cold.unload("weather"), UnloadResult::Exited);
+    let remove = |row: &PrefsNode, index: usize| {
+        let PrefsNode::Collection { items, .. } = row.content() else {
+            panic!("缺少城市列表")
+        };
+        assert!(s.action(items[index].on_delete.clone().unwrap(), None));
+        rows(&s)
+    };
+    let last = remove(&ordered[0], 1);
+    let (remaining, removed) = rx.try_recv().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(removed.unwrap().title, "杭州");
+    step(&host, "url latitude=30.06517&longitude=102.19527");
+    remove(&last[0], 0);
+    let (empty, removed) = rx.try_recv().unwrap();
+    assert!(empty.is_empty() && removed.is_some());
     step(&host, "idle");
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
 }

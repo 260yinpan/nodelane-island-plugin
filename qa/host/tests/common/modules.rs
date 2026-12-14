@@ -1,5 +1,5 @@
 #[path = "cdylib.rs"]
-mod cdylib;
+pub(super) mod cdylib;
 use std::{
     fs, io,
     path::{Path, PathBuf},

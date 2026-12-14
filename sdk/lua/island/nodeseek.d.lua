@@ -2,11 +2,11 @@
 
 local ns = {}
 
----@alias NodeSeekFailure "expired"|"network"|"blocked"|"invalid"|"unavailable"|"timeout"|"busy"
+---@alias NodeSeekFailure "unauthorized"|"expired"|"network"|"blocked"|"limited"|"invalid"|"unavailable"|"timeout"|"busy"
 
----仅在用户点击时打开独立的 NodeSeek 官网窗口，成功表示已受理，关闭时发送 island.nodeseek.closed。
----@param profile string # 由偏好页 ctx.new_id() 生成并存入本插件凭据槽的本地目录标识。
----@param target? "login"|"post"|"at"|"reply"|"message"
+---用户主动登录或验证时打开专属授权页，结束时发送 island.nodeseek.closed。原帖、私信等走默认浏览器。
+---@param profile string # v2: 加偏好页 ctx.new_id()，仅存入本插件凭据槽。
+---@param target? "login"|"verify"|"post"|"at"|"reply"|"message"
 ---@param id? string|integer # 帖子编号或私信用户编号。
 ---@param floor? string|integer # 帖子楼层。
 ---@return 1? accepted
@@ -17,10 +17,19 @@ function ns.open(profile, target, id, floor) end
 ---@return boolean
 function ns.is_open() end
 
----同一批次内串行读取一个来源。logout 在清理专属浏览器数据完成后返回空对象。
+---最后一次授权结果。关闭页面不会授权。ns.close() 后无结果。
+---@return "pending"|"accepted"|"cancelled"|"unavailable"|nil
+function ns.authorization() end
+
+---解析 Retry-After 的秒数或 HTTP 日期，返回应等待的毫秒数。
+---@param header string
+---@return integer?
+function ns.retry_after(header) end
+
+---以原生 HTTP 串行读取一个来源。logout 在清除专属网页登录资料和本机授权后返回空对象。
 ---@param profile string
 ---@param kind "profile"|"at"|"reply"|"message"|"logout"
----@param callback fun(json: string?, err: NodeSeekFailure?)
+---@param callback fun(json: string?, err: NodeSeekFailure?, retry_ms: integer?)
 ---@return (fun())? cancel
 ---@return NodeSeekFailure? err
 function ns.request(profile, kind, callback) end
@@ -31,7 +40,7 @@ function ns.request(profile, kind, callback) end
 ---@return NodeSeekFailure? err
 function ns.posts(body) end
 
----丢弃本批请求并释放控制器、窗口与工作线程。保留网站专属资料。
+---丢弃本批请求，释放工作线程、连接和临时会话。不清除持久授权。
 function ns.close() end
 
 return ns

@@ -1,4 +1,4 @@
-//! 真实 VM 和 JSON / UTF-8 模块，合成选区、密钥与 HTTP 回执。
+//! 真实 VM 和 JSON / UTF-8 模块，合成选区、密钥、剪贴板与 HTTP 回执。
 #[path = "common/cdylib.rs"]
 mod cdylib;
 #[path = "common/preview.rs"]
@@ -75,18 +75,22 @@ fn step(host: &PluginHost, input: &str) -> Vec<HostCommand> {
     }
 }
 
-fn select(host: &PluginHost, token: &str) -> Box<ActivitySnapshot> {
-    let mut commands = step(host, &format!("select {token}"));
-    let Some(HostCommand::Transient(s)) = commands.pop() else {
+fn select(host: &PluginHost) -> Box<ActivitySnapshot> {
+    let [command]: [_; 1] = step(host, "select A").try_into().unwrap();
+    let HostCommand::Transient(s) = command else {
         panic!("未显示划词入口")
     };
-    assert!(commands.is_empty());
+    s
+}
+
+fn expand(host: &PluginHost) -> Box<ActivitySnapshot> {
+    let s = select(host);
+    assert!(host.route(StageEvent::TransientExpanded(s.id.clone())));
     s
 }
 
 fn request(host: &PluginHost) -> Box<ActivitySnapshot> {
-    let s = select(host, "A");
-    assert!(host.route(StageEvent::TransientExpanded(s.id.clone())));
+    let s = expand(host);
     assert!(step(host, "read").is_empty());
     s
 }
@@ -104,28 +108,24 @@ fn updated(command: HostCommand) -> Box<ActivitySnapshot> {
 
 fn check(s: &ActivitySnapshot, expected: &str) {
     let view = layout(s);
-    assert!(
-        view.primitives
-            .iter()
-            .any(|p| { matches!(&p.paint, Paint::Text(t) if t.text.content.contains(expected)) }),
-        "未找到 {expected}"
-    );
-    assert!(!view.primitives.iter().any(|p| {
-        matches!(&p.paint, Paint::Text(t) if t.text.content.contains("private detail"))
-    }));
+    let mut text = view.primitives.iter().filter_map(|p| match &p.paint {
+        Paint::Text(t) => Some(&t.text.content),
+        Paint::ScrollText(t) => Some(&t.content),
+        _ => None,
+    });
+    assert!(text.clone().all(|s| !s.contains("private detail")));
+    assert!(text.any(|s| s.contains(expected)), "未找到 {expected}");
 }
 
 fn reply(host: &PluginHost, input: &str) -> Box<ActivitySnapshot> {
-    let mut commands = step(host, input);
-    let s = updated(commands.pop().unwrap());
-    assert!(commands.is_empty());
-    s
+    let [command]: [_; 1] = step(host, input).try_into().unwrap();
+    updated(command)
 }
 
 #[test]
-fn google_waits_for_expansion_and_sends_only_the_selection_in_a_post_body() {
+fn google_reads_and_copies_only_on_explicit_actions() {
     let (f, mut host) = open("");
-    let s = select(&host, "A");
+    let s = select(&host);
     let spec = &host.plugins()[0];
     assert_eq!(spec.icon, PluginIcon::parse("Globe"));
     let provider = spec.schema.get("provider").unwrap();
@@ -134,7 +134,7 @@ fn google_waits_for_expansion_and_sends_only_the_selection_in_a_post_body() {
     };
     assert_eq!(options[0].label, "Google · 免密钥");
     assert!(provider.description.as_ref().unwrap().contains("非官方"));
-    preview::check(&host, "translate", "default", "蓝色的风筝");
+    preview::check(&host, "translate", "default", "A blue kite rises.");
     let ViewKind::Text(mark) = &s.views.compact_leading.as_ref().unwrap().kind else {
         panic!("缺少文字入口")
     };
@@ -144,12 +144,24 @@ fn google_waits_for_expansion_and_sends_only_the_selection_in_a_post_body() {
     assert!(host.route(StageEvent::TransientExpanded(s.id.clone())));
     assert!(step(&host, "read").is_empty());
     check(&s, "正在翻译");
-    let result = reply(&host, GOOGLE);
+    let mut result = reply(&host, GOOGLE);
     assert_eq!(result.id, s.id);
     check(&result, "蓝色的风筝🚀");
-    check(&result, "EN → 简体中文");
+    check(&result, "英语 → 简体中文");
+    check(&result, "雪 +");
+
+    for failure in ["busy", "clipboard"] {
+        step(&host, &format!("fail {failure}"));
+        result = click(&host, &result, "copy");
+        check(&result, "复制失败");
+        assert_eq!(body(&result), "蓝色的风筝🚀");
+    }
+    step(&host, "fail none");
+    let source = click(&host, &result, "show-source");
+    check(&click(&host, &source, "copy"), "已复制");
+    step(&host, "copied 蓝色的风筝🚀");
     assert_eq!(host.unload("translate"), UnloadResult::Exited);
-    assert_eq!(trace(&f), "read\nrequest\nstop\n");
+    assert_eq!(trace(&f), "read\nrequest\ncopy\ncopy\ncopy\nstop\n");
 }
 
 #[test]
@@ -171,8 +183,7 @@ fn deepl_uses_only_its_credential_slot_and_the_matching_endpoint() {
         if mode != "missing" {
             step(&host, &format!("key {mode}"));
         }
-        let s = select(&host, "A");
-        assert!(host.route(StageEvent::TransientExpanded(s.id)));
+        expand(&host);
         check(&updated(next(&host)), "配置密钥");
         assert_eq!(host.unload("translate"), UnloadResult::Exited);
         assert_eq!(trace(&f), "secret\nstop\n");
@@ -182,6 +193,12 @@ fn deepl_uses_only_its_credential_slot_and_the_matching_endpoint() {
 #[test]
 fn dismissal_selection_change_settings_and_unload_invalidate_late_callbacks() {
     let (f, mut host) = open("");
+    let stale = expand(&host);
+    reply(&host, "more");
+    step(&host, "revoke");
+    assert_eq!(step(&host, GOOGLE), [HostCommand::End(stale.id)]);
+    assert_eq!(trace(&f), "read\nrequest\n");
+
     let first = request(&host);
     assert!(host.route(StageEvent::TransientEnded(first.id)));
     let second = request(&host);
@@ -208,40 +225,25 @@ fn dismissal_selection_change_settings_and_unload_invalidate_late_callbacks() {
     assert_eq!(changed.unwrap(), SettingsUpdate::Applied);
     assert_eq!(next(&host), HostCommand::End(third.id.clone()));
     assert!(step(&host, "late_read").is_empty());
+    let reading = expand(&host);
+    assert!(step(&host, "select A").is_empty());
+    assert!(host.route(StageEvent::TransientEnded(reading.id)));
+    assert!(step(&host, "late_read").is_empty());
     request(&host);
     assert_eq!(host.unload("translate"), UnloadResult::Exited);
     assert_eq!(
         trace(&f),
-        "read\nrequest\ncancel\nread\nrequest\ncancel\nread\ncancel_read\nsecret\nread\nrequest\nstop\ncancel\n"
+        concat!(
+            "read\nrequest\nread\nrequest\ncancel\nread\nrequest\ncancel\nread\ncancel_read\n",
+            "secret\nread\ncancel_read\nsecret\nread\nrequest\nstop\ncancel\n"
+        )
     );
-}
-
-#[test]
-fn closing_during_read_prevents_even_a_late_result_from_starting_http() {
-    let (f, mut host) = open("provider='deepl'");
-    step(&host, "key free:fx");
-    let s = select(&host, "A");
-    assert!(host.route(StageEvent::TransientExpanded(s.id.clone())));
-    assert!(step(&host, "select A").is_empty());
-    assert_eq!(trace(&f), "secret\nread\n");
-    assert!(host.route(StageEvent::TransientEnded(s.id)));
-    assert!(step(&host, "late_read").is_empty());
-    assert_eq!(trace(&f), "secret\nread\ncancel_read\n");
-    let next_selection = select(&host, "B");
-    assert!(host.route(StageEvent::TransientExpanded(next_selection.id.clone())));
-    assert!(step(&host, "read").is_empty());
-    check(&reply(&host, "status 403"), "检查偏好中的密钥");
-    assert!(host.route(StageEvent::TransientEnded(next_selection.id)));
-    request(&host);
-    check(&reply(&host, "status 456"), "翻译额度");
-    assert_eq!(host.unload("translate"), UnloadResult::Exited);
 }
 
 #[test]
 fn errors_do_not_retry_forward_or_disclose_raw_responses() {
     let (f, mut host) = open("");
     let failures = [
-        ("status 429", "请求受限"),
         ("status 302", "服务不可用"),
         ("error timeout", "请求超时"),
         ("error private detail", "连接失败"),
@@ -251,94 +253,177 @@ fn errors_do_not_retry_forward_or_disclose_raw_responses() {
             r#"reply {"sentences":[{"trans":"part"},null,{"trans":"missing"}]}"#,
             "译文无效",
         ),
-        ("large 16385", "译文过长"),
-        ("large 65537", "译文过长"),
+        ("large 1048576", "服务响应过大"),
     ];
     for (input, message) in failures {
         let s = request(&host);
         check(&reply(&host, input), message);
         assert!(host.route(StageEvent::TransientEnded(s.id)));
     }
-    for (failure, message) in [("start", "请求失败"), ("throw", "请求失败")] {
+    for failure in ["start", "throw", "read"] {
         step(&host, &format!("fail {failure}"));
-        let s = select(&host, "B");
-        assert!(host.route(StageEvent::TransientExpanded(s.id.clone())));
-        check(&reply(&host, "read"), message);
+        let s = expand(&host);
+        if failure == "read" {
+            check(&updated(next(&host)), "选区读取失败");
+        } else {
+            check(&reply(&host, "read"), "请求失败");
+        }
         assert!(host.route(StageEvent::TransientEnded(s.id)));
     }
     step(&host, "fail none");
-    let s = select(&host, "C");
-    assert!(host.route(StageEvent::TransientExpanded(s.id.clone())));
-    check(&reply(&host, "read too_long"), "最多 500");
-    assert!(host.route(StageEvent::TransientEnded(s.id)));
-    step(&host, "fail read");
-    let s = select(&host, "D");
-    assert!(host.route(StageEvent::TransientExpanded(s.id.clone())));
-    check(&updated(next(&host)), "选区失效");
-    assert!(host.route(StageEvent::TransientEnded(s.id)));
-    step(&host, "fail none");
     request(&host);
-    check(&reply(&host, GOOGLE), "蓝色的风筝");
+    assert_eq!(body(&reply(&host, "large 65537")).len(), 65537);
     assert_eq!(host.unload("translate"), UnloadResult::Exited);
     assert_eq!(trace(&f).matches("request").count(), failures.len() + 3);
     assert!(!trace(&f).contains("secret"));
 }
 
+fn click(host: &PluginHost, s: &ActivitySnapshot, key: &str) -> Box<ActivitySnapshot> {
+    let view = layout(s);
+    let button = view
+        .buttons()
+        .find(|p| p.id == NodeId::Stable(Identity::Key(key.into())))
+        .unwrap();
+    assert!(host.route(StageEvent::Click {
+        owner: Owner::Activity(s.id.clone()),
+        node: button.id.clone(),
+        path: button.path.clone(),
+        toggle: None,
+    }));
+    updated(next(host))
+}
+
+fn body(s: &ActivitySnapshot) -> &str {
+    let ViewKind::ScrollText { content, .. } = &s.views.expanded.bottom.as_ref().unwrap().kind
+    else {
+        panic!("正文不可滚动")
+    };
+    content
+}
+
 #[test]
-fn long_translations_remain_readable_past_eight_pages() {
-    let (_f, host) = open("target='en'");
-    request(&host);
-    let first = "春".repeat(84) + "。";
-    let text = first.clone()
-        + &"蓝".repeat(119)
-        + "天。"
-        + &"The blue kite floats above an electroencephalograph. ".repeat(24)
-        + "🌤️";
-    let mut s = reply(
+fn switching_target_cancels_outstanding_work_and_a_late_translation_cannot_revive_it() {
+    let (f, mut host) = open("");
+    let first = request(&host);
+    step(&host, "target en");
+    let switched = click(&host, &first, "target-en");
+    check(&switched, "英语");
+    assert!(switched.views.expanded.bottom.is_none());
+    assert!(step(&host, "read").is_empty());
+    assert!(step(&host, &GOOGLE.replace("reply", "late")).is_empty());
+    let english = reply(
         &host,
-        &format!(r#"reply {{"src":"zh","sentences":[{{"trans":"{text}"}}]}}"#),
+        r#"reply {"src":"zh","sentences":[{"trans":"A blue kite."}]}"#,
     );
-    let mut joined = String::new();
-    let mut pages = 0;
-    loop {
-        assert_eq!(s.views.expanded.size, ExpandedSize::Xl);
-        let view = layout::expanded(&s.views, s.views.expanded.size, 384., &Monospace);
-        let keyed = |key: &str| {
-            view.primitives
-                .iter()
-                .find(|p| p.id == NodeId::Stable(Identity::Key(key.into())))
-                .unwrap()
-        };
-        let paragraph = keyed("translation");
-        let Paint::Text(run) = &paragraph.paint else {
-            panic!()
-        };
-        let metrics = run.text.style.metrics();
-        let columns = (paragraph.rect.width / metrics.size).floor() as usize;
-        let rows = (paragraph.rect.height / metrics.line_height).floor() as usize;
-        assert!(run.text.content.chars().count() <= rows * columns);
-        assert!(!run.text.content.starts_with('。'));
-        if pages == 0 {
-            assert_eq!(run.text.content.as_ref(), first);
-        }
-        if pages > 2 {
-            assert!(joined.ends_with(". "));
-        }
-        joined.push_str(&run.text.content);
-        pages += 1;
-        let button = keyed("ChevronRight");
-        if matches!(&button.paint, Paint::Button(state) if state.disabled) {
-            break;
-        }
-        assert!(joined.len() < text.len());
-        assert!(host.route(StageEvent::Click {
-            owner: Owner::Activity(s.id.clone()),
-            node: button.id.clone(),
-            path: button.path.clone(),
-            toggle: None,
-        }));
-        s = updated(next(&host));
+    assert_eq!(body(&english), "A blue kite.");
+    step(&host, "target zh");
+    let reset = click(&host, &english, "target-zh");
+    assert!(reset.views.expanded.bottom.is_none());
+    assert!(step(&host, "read").is_empty());
+    check(&reply(&host, GOOGLE), "蓝色的风筝");
+    assert_eq!(host.unload("translate"), UnloadResult::Exited);
+    assert_eq!(
+        trace(&f),
+        "read\nrequest\ncancel\nread\nrequest\nread\nrequest\nstop\n"
+    );
+}
+
+#[test]
+fn deepl_retries_the_failed_read_or_request_without_resending_finished_blocks() {
+    let (f, mut host) = open("provider='deepl'\ntarget='en'");
+    step(&host, "key free:fx");
+    expand(&host);
+    step(&host, "sample \n \r\n");
+    reply(&host, "more");
+    let original = "e\u{301} ✨\u{2028}第一段。\r\n\r\n";
+    step(&host, &format!("sample {original}"));
+    assert!(step(&host, "more").is_empty());
+    for (status, message) in [
+        ("status 403", "检查偏好中的密钥"),
+        ("status 456", "翻译额度"),
+    ] {
+        let error = reply(&host, status);
+        check(&error, message);
+        click(&host, &error, "resume");
     }
-    assert!(pages > 8);
-    assert_eq!(joined, text);
+    let first = reply(&host, DEEPL);
+    let failed = reply(&host, "read unavailable");
+    check(&failed, "选区读取失败");
+    assert_eq!(body(&failed), body(&first));
+    click(&host, &failed, "resume");
+    step(&host, "sample 第二段。");
+    assert!(step(&host, "read").is_empty());
+    let last = reply(
+        &host,
+        r#"reply {"translations":[{"text":"It flies.\n\n📖"}]}"#,
+    );
+    assert_eq!(
+        body(&last),
+        "\n \r\nA blue kite rises above the trees.\r\n\r\nIt flies.\n\n📖"
+    );
+    let source = click(&host, &last, "show-source");
+    assert_eq!(body(&source), format!("\n \r\n{original}第二段。"));
+    assert_eq!(trace(&f).matches("request").count(), 4);
+    assert_eq!(host.unload("translate"), UnloadResult::Exited);
+}
+
+#[test]
+fn rate_limit_retains_partial_result_and_manual_resume_completes_over_one_mebibyte() {
+    let (f, mut host) = open("");
+    expand(&host);
+    let part = "长".repeat(4093) + "🪁\n";
+    assert_eq!(part.encode_utf16().count(), 4096);
+    let start = part.replace('长', "首");
+    step(&host, &format!("sample {start}"));
+    let translated = "译".repeat(4093) + "🚀";
+    let response = format!(r#"reply {{"src":"en","sentences":[{{"trans":"{translated}"}}]}}"#);
+    check(&reply(&host, "more"), "第 1 段");
+    let first = reply(&host, &response.replace('译', "初"));
+    check(&first, "已译 1 段");
+    assert!(
+        layout(&first)
+            .primitives
+            .iter()
+            .any(|p| p.id == NodeId::Stable(Identity::Key("copy".into()))
+                && matches!(&p.paint, Paint::Button(state) if state.disabled))
+    );
+    step(&host, &format!("sample {part}"));
+    assert!(step(&host, "more").is_empty());
+    let failed = reply(&host, "status 429");
+    check(&failed, "请求受限");
+    check(&failed, "第 2 段");
+    assert_eq!(body(&failed), body(&first));
+    assert_eq!(trace(&f), "read\nrequest\nread\nrequest\n");
+
+    click(&host, &failed, "resume");
+    let mut last = reply(&host, &response);
+    for n in 2..86 {
+        assert!(step(&host, if n == 85 { "read" } else { "more" }).is_empty());
+        last = reply(&host, &response);
+    }
+    let line = translated + "\n";
+    let expected = line.replace('译', "初") + &line.repeat(85);
+    assert!(expected.len() > 1024 * 1024);
+    assert_eq!(last.views.expanded.size, ExpandedSize::Xl);
+    assert_eq!(body(&last), expected);
+    let narrow = layout::expanded(&last.views, ExpandedSize::Xl, 384., &Monospace);
+    assert!(narrow.primitives.iter().any(|p| {
+        matches!(&p.paint, Paint::ScrollText(run)
+            if run.content.as_ref() == expected && run.lines.last() == Some(&expected.len())
+                && run.lines.len() as f32 * run.style.metrics().line_height > p.rect.height)
+    }));
+    let source = click(&host, &last, "show-source");
+    assert_eq!(body(&source), start + &part.repeat(85));
+    let copy = click(&host, &source, "copy");
+    check(&copy, "已复制");
+    step(&host, &format!("copied {expected}"));
+    let translation = click(&host, &copy, "show-translation");
+    assert_eq!(body(&translation), expected);
+    assert_eq!(trace(&f).matches("request").count(), 87);
+    step(&host, "target en");
+    let switching = click(&host, &translation, "target-en");
+    assert_eq!(switching.views.expanded.size, ExpandedSize::Xl);
+    assert_eq!(body(&switching), body(&source));
+    check(&switching, "正在译成英语");
+    assert_eq!(host.unload("translate"), UnloadResult::Exited);
 }

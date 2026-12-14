@@ -194,7 +194,12 @@ pub fn parse(kind: &str, body: &[u8]) -> Result<Value, &'static str> {
     };
     let root: Value = serde_json::from_slice(body).map_err(|_| INVALID)?;
     if root["success"] == false {
-        return Err(INVALID);
+        return Err(match id(&root["code"]).as_deref() {
+            Some("401") => "expired",
+            Some("403") => "blocked",
+            Some("429") => "limited",
+            _ => INVALID,
+        });
     }
     let rows = [&root[key], &root["data"][key], &root["data"]]
         .into_iter()

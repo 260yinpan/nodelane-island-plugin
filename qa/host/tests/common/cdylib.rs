@@ -16,8 +16,8 @@ pub fn build(names: &[&str], test_exports: bool) -> PathBuf {
     let mut cargo = Command::new(env!("CARGO"));
     cargo.current_dir(&root);
     if test_exports {
-        // 仅媒体夹具开放测试导出，不能污染加载、卸载测试用的发行 DLL。
-        target.push("media-fixture");
+        // 夹具开放测试导出，不能污染加载、卸载测试用的发行 DLL。
+        target.push(format!("{}-fixture", names.join("-")));
         cargo.arg("rustc");
     } else {
         cargo.arg("build");

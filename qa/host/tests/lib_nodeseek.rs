@@ -1,4 +1,4 @@
-//! 仅使用本地 RSS、无效目标和合成的浏览器回执，不打开真实网页。
+//! 仅使用本地 RSS、无效目标和合成回执，不打开真实网页。
 #[path = "common/cdylib.rs"]
 mod cdylib;
 #[allow(dead_code, reason = "只使用插件夹具和有界接收")]
@@ -25,6 +25,9 @@ fn dll_validates_targets_and_releases_the_worker_on_close_and_unload() {
         local id = "00000000-0000-0000-0000-000000000001"
         assert(not ns.is_open())
         assert(not ns.open("../", "login"))
+        assert(not ns.open(id, "login") and not ns.open(id, "verify"))
+        assert(not ns.authorization())
+        assert(ns.retry_after("123") == 123000 and not ns.retry_after("a\nb"))
         assert(not ns.request(id, "posts", function() end))
         assert(not ns.open(id, "https://other.invalid/"))
         assert(not ns.open(id, "message", "42/redirect"))
@@ -36,7 +39,10 @@ fn dll_validates_targets_and_releases_the_worker_on_close_and_unload() {
         local json = assert(ns.posts("<rss><channel><item><title>test</title><link>https://www.nodeseek.com/post-3-1</link></item></channel></rss>"))
         assert(json:find("test", 1, true))
         assert(not ns.request(id, "not-a-source", function() end))
-        island.activity {id = "ready"}
+        assert(ns.request(id, "profile", function(body, err)
+            assert(not body and err == "unauthorized" and not ns.is_open())
+            island.activity {id = "ready"}
+        end))
     "#);
     let mut host = fixture.start();
     assert!(matches!(next(&host), HostCommand::Upsert(s) if s.id.id.as_ref() == "ready"));
@@ -54,7 +60,8 @@ fn cancellation_recovery_and_logout_have_separate_results() {
         .unwrap();
     lua.load(
         r#"
-        local events, timer, reply, aborted, closed, page = {}, nil, nil, 0, 0, false
+        local events, timer, reply, aborted, closed, page, external = {}, nil, nil, 0, 0
+        local id = "v2:00000000-0000-0000-0000-000000000001"
         island = {
           on = function(name, fn) events[name] = fn end,
           after = function(_, fn)
@@ -64,41 +71,52 @@ fn cancellation_recovery_and_logout_have_separate_results() {
         }
         local ns = (... )({
           start = function() return {} end,
-          open = function() page = true; return 1 end,
-          is_open = function() if page then return 1 end end,
-          request = function(_, kind) if kind == "logout" then page = false end; return 1 end,
-          poll = function() return reply end,
+          open = function(worker, target)
+            if worker then page = "pending" else external = target end
+            return 1
+          end,
+          authorization = function() return page end,
+          request = function(_, kind) if kind == "logout" then page = nil end; return 1 end,
+          poll = function()
+            if reply == "limited" then return nil, "limited", 30000 end
+            return reply
+          end,
           abort = function() aborted = aborted+1 end,
           close = function() closed = closed+1 end,
         }, "ready")
-        local value
-        local function receive(body, err) value = body or err end
-        assert(ns.open("a") and ns.is_open())
-        assert(not ns.request("a", "profile", receive))
-        local cancel = assert(ns.request("a","logout",receive))
+        local value, delay
+        local function receive(body, err, ms) value, delay = body or err, ms end
+        assert(ns.open(id) and ns.is_open())
+        assert(not ns.request(id, "profile", receive))
+        local cancel = assert(ns.request(id,"logout",receive))
         reply = "{}"
         events.ready()
         assert(value == "{}" and not ns.is_open() and not timer)
         value, reply = nil, nil
-        local stop = assert(ns.request("a", "profile", receive))
-        assert(not ns.request("a", "message", receive))
+        local stop = assert(ns.request(id, "profile", receive))
+        assert(ns.open(id, "message", 5) and external == "message" and not ns.is_open())
+        assert(not ns.request(id, "message", receive))
         stop()
         events.ready()
         assert(not value and aborted == 1)
-        assert(ns.request("a","at",receive))
+        assert(ns.request(id,"at",receive))
         stop()
         cancel()
         timer()
         assert(value == "timeout" and aborted == 2)
-        assert(ns.request("a","reply",receive))
+        assert(ns.request(id,"at",receive))
+        reply = "limited"
+        events.ready()
+        assert(value == "limited" and delay == 30000)
+        assert(ns.request(id,"reply",receive))
         reply = "fresh"
         timer()
         assert(value == "fresh")
-        assert(ns.request("a", "message", function(body) error(body) end))
+        assert(ns.request(id, "message", function(body) error(body) end))
         reply = "sensitive content"
         local ok, err = pcall(events.ready)
         assert(not ok and not err:find(reply, 1, true))
-        assert(ns.request("a", "at", receive))
+        assert(ns.request(id, "at", receive))
         events.unload()
         events.ready()
         assert(closed == 1 and not timer and value == "fresh" and not ns.open("b"))

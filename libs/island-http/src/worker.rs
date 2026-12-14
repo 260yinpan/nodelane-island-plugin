@@ -1,7 +1,8 @@
 use super::{
-    Call, Request, Response, Signal, Signals,
+    Call, Client, Request, Response, channel,
     lua::{Function, Lua},
-    push_result, send,
+    push_result,
+    winhttp::Cancel,
 };
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
@@ -16,7 +17,7 @@ const TYPE: &CStr = c"island.http.worker";
 const BODY_LIMIT: usize = 8 * 1024 * 1024;
 
 struct Worker {
-    cancel: mpsc::SyncSender<Signal>,
+    cancel: Cancel,
     result: mpsc::Receiver<WinResult<Response>>,
     thread: JoinHandle<()>,
 }
@@ -56,13 +57,12 @@ pub(super) extern "C-unwind" fn start(lua: Lua) -> c_int {
         lua_setmetatable(lua, -2);
         slot
     };
-    let signals = Signals::new();
-    let cancel = signals.tx.clone();
+    let (cancel, signals) = channel();
     let (done, result) = mpsc::sync_channel(1);
     let thread = thread::Builder::new()
         .name("island.http".into())
         .spawn(move || {
-            let reply = send(req, &signals, BODY_LIMIT);
+            let reply = Client::default().send(req, &signals, BODY_LIMIT);
             // 结果留在本代，只投递一次空唤醒。代次失效时投递可能永久失败，线程必须退出。
             if done.send(reply).is_ok() {
                 post(handle, EVENT.as_ptr(), ptr::null(), 0);
@@ -87,7 +87,7 @@ extern "C-unwind" fn cancel(lua: Lua) -> c_int {
     let worker = unsafe { (*luaL_checkudata(lua, 1, TYPE.as_ptr()).cast::<Slot>()).take() };
     if let Some(worker) = worker {
         drop(worker.result);
-        let _ = worker.cancel.try_send(Signal::Cancel);
+        worker.cancel.cancel();
         let _ = worker.thread.join();
     }
     0

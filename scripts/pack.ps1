@@ -23,7 +23,7 @@ $modules = [ordered]@{
     privacy = @()
     resources = @('resources')
     timer = @()
-    translate = @('http', 'json', 'selection', 'utf8')
+    translate = @('clipboard', 'http', 'json', 'selection', 'utf8')
     weather = @('http', 'json')
 }
 

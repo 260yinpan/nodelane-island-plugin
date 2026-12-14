@@ -1,5 +1,6 @@
--- 代替选区、凭据和网络，只记录阶段名，故意允许已取消的回执迟到。
+-- 代替选区、凭据、剪贴板和网络，只记录阶段名，故意允许已取消的回执迟到。
 local watch, token, read, late_read, pending, late, key, failure
+local cursor, expected, copied, revoked
 local sample = "雪 +\n🚀&%?\""
 local function trace(event)
   local file = assert(io.open(island.native("events"), "ab"))
@@ -15,29 +16,44 @@ island.secrets.get = function(slot)
   return key
 end
 
+package.loaded["island.clipboard"] = {
+  write = function(text)
+    trace("copy")
+    if failure == "busy" then return nil, "busy" end
+    if failure == "clipboard" then error("private detail") end
+    copied = text
+    return true
+  end,
+}
+
 package.loaded["island.http"] = {
   request_async = function(req, done)
     trace("request")
     assert(not pending and req.method == "POST")
     local headers = req.headers
     assert(not headers.Cookie)
+    local target = expected or island.settings.target
     if island.settings.provider == "google" then
       assert(req.url == "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&dj=1")
       assert(not headers.Authorization and headers["Content-Type"]:match("^application/x%-www%-form%-urlencoded"))
-      local target = island.settings.target == "en" and "en" or "zh-CN"
-      assert(req.body == "sl=auto&tl=" .. target .. "&q=%E9%9B%AA%20%2B%0A%F0%9F%9A%80%26%25%3F%22")
+      local prefix = "sl=auto&tl=" .. (target == "en" and "en" or "zh-CN") .. "&q="
+      assert(req.body:sub(1, #prefix) == prefix)
+      local encoded = req.body:sub(#prefix + 1)
+      assert(not encoded:find("[^%w_.~%%%-]"))
+      assert(encoded:gsub("%%(%x%x)", function(n) return string.char(tonumber(n, 16)) end) == sample)
     else
       local host = key == "free:fx" and "api-free.deepl.com" or "api.deepl.com"
       assert(req.url == "https://" .. host .. "/v2/translate")
       assert(headers.Authorization == "DeepL-Auth-Key " .. key and headers["Content-Type"] == "application/json")
       local body = assert(require("island.json").decode(req.body))
       assert(#body.text == 1 and body.text[1] == sample and not body.source_lang)
-      assert(body.target_lang == (island.settings.target == "en" and "EN-US" or "ZH-HANS"))
+      assert(body.target_lang == (target == "en" and "EN-US" or "ZH-HANS"))
     end
     if failure == "start" then return nil, "private detail" end
     if failure == "throw" then error("private detail") end
     pending = done
     return function()
+      if pending ~= done then return end
       trace("cancel")
       late, pending = done, nil
     end
@@ -45,16 +61,24 @@ package.loaded["island.http"] = {
 }
 
 island.on("step", function(input)
-  local op, arg = input:match("^(%S+)%s*(.*)$")
+  local op, arg = input:match("^(%S+)%s?(.*)$")
   if op == "select" then
     token = arg ~= "" and arg or nil
+    expected, cursor, revoked = nil, nil, false
     watch(token)
   elseif op == "key" then key = arg
   elseif op == "fail" then failure = arg
-  elseif op == "read" then
+  elseif op == "target" then expected = arg
+  elseif op == "sample" then sample = arg
+  elseif op == "copied" then assert(copied == arg)
+  elseif op == "revoke" then revoked = true
+  elseif op == "read" or op == "more" then
     local cb = assert(read)
     read = nil
-    if arg == "" then cb(sample) else cb(nil, arg) end
+    if arg == "" then
+      cursor = op == "more" and ((cursor or "") .. "+") or nil
+      cb(sample, nil, cursor)
+    else cb(nil, arg) end
   elseif op == "late_read" then
     assert(late_read)(sample)
   elseif op == "late" then
@@ -76,12 +100,16 @@ return {
     watch = fn
     return function() trace("stop") end
   end,
-  read = function(id, cb)
-    assert(token and id == token)
+  current = function(id) return id == token and not revoked end,
+  read = function(id, cb, position)
+    assert(token and id == token and not read)
+    if not position then cursor = nil end
+    assert(position == cursor)
     trace("read")
     if failure == "read" then return nil, "unavailable" end
     read = cb
     return function()
+      if read ~= cb then return end
       trace("cancel_read")
       late_read, read = read, nil
     end

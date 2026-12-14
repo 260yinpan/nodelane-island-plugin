@@ -150,6 +150,35 @@ impl Fixture {
 }
 
 #[test]
+fn clipboard_validates_before_publish_and_recovers_without_truncation() -> Result {
+    let f = Fixture::new()?;
+    // 测试入口只将 HGLOBAL 交给合成接收方，不打开系统剪贴板。
+    fs::copy(
+        modules::cdylib::build(&["clipboard"], true).join("island_clipboard.dll"),
+        f.files.dir.join("island/clipboard_fixture.dll"),
+    )?;
+    f.lua
+        .load(
+            r#"
+        local write = require("island.clipboard_fixture").write
+        for _, text in ipairs({false, 42, "", "private\0data", "\255"}) do
+            local ok, err = write(text)
+            assert(ok == nil and err == "invalid")
+        end
+        local ok, err = write("private", true)
+        assert(ok == nil and err == "busy")
+        local text = string.rep("雨\n🌤\r\n風\r", 100000) .. "结尾"
+        assert(#text > 1024 * 1024)
+        local ok, copy = write(text)
+        assert(ok == true and copy == string.rep("雨\r\n🌤\r\n風\r\n", 100000) .. "结尾")
+    "#,
+        )
+        .exec()?;
+    f.pairs(2); // 非法输入必须在尝试发布前拒绝。
+    Ok(())
+}
+
+#[test]
 fn utf8_matches_lua53_byte_positions_and_errors() -> Result {
     let f = Fixture::new()?;
     f.lua

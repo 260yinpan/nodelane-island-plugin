@@ -6,6 +6,12 @@
 
 位置按字节从 1 开始，负数从末尾倒数。区间按字符的起始字节选取。`len` 遇到非法编码返回 `nil` 和首个出错字节的位置。
 
+## `island.clipboard`
+
+随包文件为 `island/clipboard.dll`。模块只提供写入。仅在用户点击复制时调用 `require("island.clipboard").write(text)`。成功返回 `true`，写入完整的 Unicode 纯文本，换行统一为 CRLF。Windows 的剪贴板历史和同步设置可能影响复制后的内容。
+
+失败返回 `nil, err`。空串、非法 UTF-8 或内嵌 NUL 返回 `invalid`。剪贴板被占用时立即返回 `busy`。内存不足或系统写入失败返回 `unavailable`。模块在打开剪贴板前准备好全部内容，不做截断。Windows 清空后若写入失败，旧内容可能已丢失。
+
 ## `island.process`
 
 随包文件：`island/process.dll`。两个调用均不创建控制台。

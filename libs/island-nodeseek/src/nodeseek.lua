@@ -1,5 +1,5 @@
 local native, ready = ...
-local ns = { posts = native.posts }
+local ns = { posts = native.posts, retry_after = native.retry_after }
 local worker, profile, pending, timer
 local listening, unloaded = false, false
 
@@ -8,16 +8,20 @@ local function reset()
   if timer then timer:cancel(); timer = nil end
 end
 
-local function finish(body, err)
+local function finish(body, err, retry_ms)
   local done = pending
   reset()
-  if not pcall(done, body, err) then error("NodeSeek callback failed", 0) end
+  if not pcall(done, body, err, retry_ms) then error("NodeSeek callback failed", 0) end
 end
 
-local function drain()
+local function drain(timeout)
   if not pending then return end
-  local body, err = native.poll(worker)
-  if body or err then finish(body, err) end
+  local body, err, retry_ms = native.poll(worker)
+  if body or err then return finish(body, err, retry_ms) end
+  if timeout == true then
+    native.abort(worker)
+    finish(nil, "timeout")
+  end
 end
 
 function ns.close()
@@ -42,11 +46,20 @@ local function attach(id)
   return true
 end
 
+function ns.authorization()
+  if worker then return native.authorization(worker) end
+end
+
 function ns.is_open()
-  return worker ~= nil and native.is_open(worker) == 1
+  return ns.authorization() == "pending"
 end
 
 function ns.open(id, target, member, floor)
+  if unloaded then return nil, "unavailable" end
+  if target and target ~= "login" and target ~= "verify" then
+    return native.open(nil, target, member and tostring(member), floor and tostring(floor))
+  end
+  if type(id) ~= "string" or id:sub(1, 3) ~= "v2:" then return nil, "unauthorized" end
   local ok, err = attach(id)
   if not ok then return nil, err end
   if pending then return nil, "busy" end
@@ -71,10 +84,7 @@ function ns.request(id, kind, callback)
   timeout = island.after(15000, function()
     if timer ~= timeout then return end
     timer = nil
-    local body, failure = native.poll(worker)
-    if body or failure then return finish(body, failure) end
-    native.abort(worker)
-    finish(nil, "timeout")
+    drain(true)
   end)
   timer = timeout
   return stop

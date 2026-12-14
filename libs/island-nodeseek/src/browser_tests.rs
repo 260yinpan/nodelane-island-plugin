@@ -1,232 +1,224 @@
 use super::*;
-use std::time::Instant;
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
-use windows::core::GUID;
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    path::PathBuf,
+    time::Duration,
+};
+use windows::{
+    Win32::{
+        Foundation::CloseHandle,
+        System::{JobObjects::*, Threading::GetCurrentProcess},
+    },
+    core::{GUID, PCWSTR},
+};
 
-fn bridge() -> Bridge {
-    Bridge {
-        state: Arc::default(),
-        notify: Arc::new(|_| {}),
-    }
-}
-
-#[test]
-fn fixed_destinations_and_dismissed_commands() {
-    assert!(valid_id(&format!("{:?}", GUID::new().unwrap())));
-    for id in ["", ".", "../x", "12345678-1234-1234-1234-1234567890/1"] {
-        assert!(!valid_id(id));
-    }
-    let profile = site::url("profile", None, None).unwrap();
-    assert!(resource(&profile, "GET", Some(&profile)));
-    for url in [
-        "https://www.nodeseek.com.other.invalid/",
-        "https://www.nodeseek.com@host.invalid/",
-        "https://other.invalid/",
-        "file:///local",
-        "http://www.nodeseek.com/",
-        "https://www.nodeseek.com:443/",
-    ] {
-        assert!(!navigation(url, None));
-        assert!(!resource(url, "GET", Some(&profile)));
-    }
-    assert!(!resource(&profile, "POST", Some(&profile)));
-    assert!(!resource(
-        "https://www.nodeseek.com/other",
-        "GET",
-        Some(&profile)
-    ));
-    assert!(!navigation("https://challenges.cloudflare.com/", None));
-    let bridge = bridge();
-    bridge.state.lock().unwrap().showing = true;
-    assert!(bridge.opening());
-    bridge.state.lock().unwrap().serial = 7;
-    bridge.finish(6, Ok("stale".into()));
-    assert!(bridge.active(7));
-    bridge.finish(7, Err("network"));
-    bridge.finish(7, Ok("duplicate".into()));
-    assert_eq!(bridge.state.lock().unwrap().reply, Some(Err("network")));
-    bridge.state.lock().unwrap().stop = true;
-    assert!(!bridge.opening());
-}
-
-fn marker(env: &ICoreWebView2Environment, web: &ICoreWebView2, write: bool) -> String {
-    let (tx, rx) = mpsc::channel();
-    let mut token = 0;
-    // SAFETY: 本测试的全新隐藏控制器在本地返回合成站点，根本不访问官网。
-    unsafe {
-        let page = if write {
-            "<script>localStorage.setItem('fixture','kept');document.title = 'saved'</script>"
-        } else {
-            "<script>document.title = localStorage.getItem('fixture') || 'empty'</script>"
-        };
-        let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(page.as_bytes())).unwrap();
-        let reply = env
-            .CreateWebResourceResponse(
-                &stream,
-                200,
-                w!("OK"),
-                w!("Content-Type: text/html\r\nCache-Control: no-store"),
-            )
-            .unwrap();
-        let json = windows::Win32::UI::Shell::SHCreateMemStream(Some(
-            br#"{"data":[],"private":"discard"}"#,
-        ))
-        .unwrap();
-        let notifications = env
-            .CreateWebResourceResponse(
-                &json,
-                200,
-                w!("OK"),
-                w!("Content-Type: application/json\r\nCache-Control: no-store"),
-            )
-            .unwrap();
-        web.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)
-            .unwrap();
-        web.add_WebResourceRequested(
-            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-                let args = args.ok_or(E_FAIL)?;
-                let url = uri(&args.Request()?)?.0;
-                args.SetResponse(if url == "https://fixture.invalid/notifications" {
-                    &notifications
-                } else {
-                    &reply
-                })
-            })),
-            &mut token,
-        )
-        .unwrap();
-        web.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(move |sender, _| {
-                let mut title = PWSTR::null();
-                let result = sender
-                    .ok_or(E_FAIL.into())
-                    .and_then(|web| web.DocumentTitle(&mut title))
-                    .map(|_| take_pwstr(title));
-                let _ = tx.send(result);
-                Ok(())
-            })),
-            &mut token,
-        )
-        .unwrap();
-        web.Navigate(w!("https://fixture.invalid/")).unwrap();
-    }
-    wait_with_pump(rx).unwrap().unwrap()
-}
-
-fn run_sample(id: &str, expected: &str) {
-    let start = Instant::now();
-    let mut browser = Browser::new(id).expect("isolated WebView2 environment");
-    let view = View::create(&browser.env, browser.frame.window).unwrap();
-    // SAFETY: 隐藏控制器只显示本地虚构域，以非敏感存储标识验证专属用户目录持久性。
-    let web = unsafe { view.0.CoreWebView2().unwrap() };
-    assert_eq!(marker(&browser.env, &web, expected == "saved"), expected);
-    let (tx, rx) = mpsc::channel();
-    let mut state = bridge();
-    state.notify = Arc::new(move |_| {
-        let _ = tx.send(());
-    });
-    let events = read(
-        &browser.env,
-        &web,
-        "at".into(),
-        "https://fixture.invalid/notifications".into(),
-        0,
-        state.clone(),
+fn grant(until: u64) -> session::Grant {
+    session::Grant::new(
+        "session",
+        &"synthetic-only".encode_utf16().collect::<Vec<_>>(),
+        until,
     )
-    .unwrap();
-    wait_with_pump(rx).unwrap();
-    assert_eq!(
-        state.state.lock().unwrap().reply.take(),
-        Some(Ok(r#"{"items":[]}"#.into()))
-    );
-    let target = Rc::new(RefCell::new(String::new()));
-    restrict(&browser.env, &web, Some(target.clone())).unwrap();
-    browser.reader = Some(Reader {
-        _view: view,
-        web,
-        target,
-        events: Some(events),
-    });
-    if expected == "kept" {
-        let (tx, rx) = mpsc::channel();
-        state.notify = Arc::new(move |_| {
+    .unwrap()
+}
+
+#[test]
+fn rejects_invalid_profiles_and_grants() {
+    for id in [
+        "",
+        ".",
+        "../x",
+        "v2:../x",
+        "12345678-1234-1234-1234-1234567890/1",
+    ] {
+        assert!(!session::valid(id));
+    }
+    assert!(session::Grant::new("session", &[13], 0).is_err());
+    assert!(session::Grant::new("unrelated", &[65], 0).is_err());
+    assert!(matches!(
+        session::Grant::new("session", &[65], 1),
+        Err("expired")
+    ));
+}
+
+fn worker(id: &str) -> (Worker, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let worker = Worker::start(id.into(), move |event| {
+        if event == READY {
             let _ = tx.send(());
-        });
-        state.state.lock().unwrap().serial = 1;
-        browser.request("logout".into(), 1, state.clone()).unwrap();
-        wait_with_pump(rx).unwrap();
-        assert_eq!(state.state.lock().unwrap().reply, Some(Ok("{}".into())));
-    }
-    let created = start.elapsed();
-    let mut processes = Vec::new();
-    // SAFETY: 只检查该测试专属环境枚举出的进程统计数据。
-    unsafe {
-        let infos = browser
-            .env
-            .cast::<ICoreWebView2Environment8>()
-            .unwrap()
-            .GetProcessInfos()
-            .unwrap();
-        let mut count = 0;
-        infos.Count(&mut count).unwrap();
-        for i in 0..count {
-            let mut id = 0;
-            infos
-                .GetValueAtIndex(i)
-                .unwrap()
-                .ProcessId(&mut id)
-                .unwrap();
-            let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, id as u32) else {
+        }
+    })
+    .unwrap();
+    (worker, rx)
+}
+
+fn call(w: &Worker, rx: &mpsc::Receiver<()>, kind: &str) -> Reply {
+    assert!(w.request(kind.into()));
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    w.poll().unwrap()
+}
+
+fn run(id: &str) {
+    // SAFETY: 只计数这个合成测试进程及其派生进程，包含测试期间已经自行退出的子进程。
+    let job = unsafe {
+        let job = CreateJobObjectW(None, PCWSTR::null()).unwrap();
+        AssignProcessToJobObject(job, GetCurrentProcess()).unwrap();
+        job
+    };
+
+    let (w, rx) = worker(id);
+    assert_eq!(call(&w, &rx, "profile"), Err(("unauthorized", None)));
+    assert_eq!(call(&w, &rx, "logout"), Ok("{}".into()));
+    w.stop();
+    let profile = format!("v2:{id}");
+    session::tests::check_storage(&profile);
+    let (w, rx) = worker(&profile);
+    assert_eq!(call(&w, &rx, "at"), Err(("unauthorized", None)));
+    let bridge = Bridge {
+        state: w.state.clone(),
+        notify: Arc::new(|_| {}),
+    };
+    let mut saved = None;
+    bridge.state.lock().unwrap().authorization = Some("pending");
+    bridge.closed(&profile, Err("cancelled"), &mut saved);
+    bridge.closed(&profile, Ok(grant(0)), &mut saved);
+    assert_eq!(w.authorization(), Some("cancelled"));
+    assert!(saved.is_none());
+    bridge.state.lock().unwrap().authorization = Some("pending");
+    bridge.closed(&profile, Ok(grant(u64::MAX)), &mut saved);
+    assert_eq!(w.authorization(), Some("accepted"));
+    w.stop();
+    bridge.state.lock().unwrap().authorization = Some("pending");
+    bridge.closed(&profile, Ok(grant(0)), &mut None);
+    assert_ne!(bridge.state.lock().unwrap().authorization, Some("accepted"));
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    transport::PORT
+        .set(server.local_addr().unwrap().port())
+        .unwrap();
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redirect = format!(
+        "302 Found\r\nLocation: http://{}/",
+        other.local_addr().unwrap()
+    );
+    const OK: (&str, &str) = ("200 OK", r#"{"data":[],"private":"discard"}"#);
+    let (started, waiting) = mpsc::channel();
+    let (resume, released) = mpsc::channel();
+    let responder = thread::spawn(move || {
+        for (status, body) in [
+            OK,
+            OK,
+            OK,
+            ("429 Too Many Requests\r\nRetry-After: 7", ""),
+            ("403 Forbidden", ""),
+            (&redirect, ""),
+            ("401 Unauthorized", ""),
+            ("200 OK", "<html>verification required</html>"),
+            ("200 OK", r#"{"success":false,"code":403}"#),
+            ("cut", ""),
+            ("wait", ""),
+            ("wait", ""),
+        ] {
+            let (mut socket, _) = server.accept().unwrap();
+            let lines = BufReader::new(&socket)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|l| !l.is_empty())
+                .collect::<Vec<_>>();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.eq_ignore_ascii_case("Cookie: session=synthetic-only"))
+            );
+            if status == "wait" {
+                started.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
                 continue;
+            }
+            let (status, len) = match status {
+                "cut" => ("200 OK", 500),
+                s if s.starts_with("302") || s.starts_with("429") => (s, 6_000_000),
+                s => (s, body.len()),
             };
-            processes.push(handle);
+            write!(
+                socket,
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n{body}"
+            )
+            .unwrap();
         }
-        println!(
-            "NodeSeek standalone synthetic test. START {created:?} PID_COUNT {}",
-            processes.len()
-        );
+    });
+    let (w, rx) = worker(&profile);
+    for _ in 0..3 {
+        assert_eq!(call(&w, &rx, "at"), Ok(r#"{"items":[]}"#.into()));
+        assert_eq!(w.authorization(), None);
     }
-    let now = Instant::now();
-    drop(browser);
-    let release = now.elapsed();
-    for handle in processes {
-        // SAFETY: 只等待本次测试从专有 WebView2 进程组取得的进程句柄，不操作系统其他浏览器。
-        unsafe {
-            assert_eq!(WaitForSingleObject(handle, 10000), WAIT_OBJECT_0);
-            CloseHandle(handle).unwrap();
-        }
+    assert_eq!(call(&w, &rx, "at"), Err(("limited", Some(7000))));
+    assert_eq!(call(&w, &rx, "at"), Err(("blocked", None)));
+    w.stop();
+    let (w, rx) = worker(&profile);
+    assert_eq!(call(&w, &rx, "at"), Err(("blocked", None)));
+    for expected in ["blocked", "expired", "blocked", "blocked"] {
+        grant(u64::MAX).save(&profile).unwrap();
+        assert_eq!(call(&w, &rx, "at"), Err((expected, None)));
+        assert_eq!(session::load(&profile).err(), Some(expected));
     }
+    grant(u64::MAX).save(&profile).unwrap();
+    assert!(matches!(
+        call(&w, &rx, "at"),
+        Err(("network" | "invalid", None))
+    ));
+    assert_eq!(call(&w, &rx, "logout"), Ok("{}".into()));
+    assert_eq!(call(&w, &rx, "at"), Err(("unauthorized", None)));
+    grant(u64::MAX).save(&profile).unwrap();
+    assert!(w.request("at".into()));
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    w.abort();
+    resume.send(()).unwrap();
+    assert!(w.request("at".into()));
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    w.stop();
+    resume.send(()).unwrap();
+    responder.join().unwrap();
+    other.set_nonblocking(true).unwrap();
+    assert_eq!(
+        other.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(rx.try_recv().is_err());
+    session::clear(&profile).unwrap();
+
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    // SAFETY: 句柄属于当前测试的私有 Job，计数完成后释放。
+    unsafe {
+        QueryInformationJobObject(
+            Some(job),
+            JobObjectBasicAccountingInformation,
+            (&raw mut info).cast(),
+            size_of_val(&info) as u32,
+            None,
+        )
+        .unwrap();
+        CloseHandle(job).unwrap();
+    }
+    assert_eq!(info.TotalProcesses, 1);
+    let views = login::ENVIRONMENTS.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(views, 0);
     println!(
-        "STA close {release:?}; processes exited after {:?}",
-        now.elapsed()
+        "3 syncs, reload, HTTP 302/401/403/429, HTML/JSON challenges, disconnect, cancel, logout and unload; WebView2 environments = {views}, child processes = {}",
+        info.TotalProcesses - 1
     );
 }
 
 #[test]
-fn isolated_browser_profile_retains_state_then_clears_and_stops() {
-    const TEST: &str = "ISLAND_WEBVIEW_TEST";
+fn native_sync_and_cleanup_spawn_no_browser() {
+    const TEST: &str = "ISLAND_NODESEEK_HTTP_TEST";
     if let Ok(id) = std::env::var(TEST) {
-        assert!(valid_id(&id));
+        assert!(session::valid(&id));
         assert_eq!(
             std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap(),
             std::env::temp_dir().join(&id)
         );
-        unsafe extern "system" fn timeout(_: HWND, _: u32, _: usize, _: u32) {
-            // SAFETY: 只中断测试子进程当前线程上失去回执的消息泵。
-            unsafe { PostQuitMessage(1) }
-        }
-        // SAFETY: 隔离测试子进程里的单一 STA，全部对象先于 COM 反初始化而释放。
-        unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
-            assert_ne!(SetTimer(None, 0, 30000, Some(timeout)), 0);
-        }
-        run_sample(&id, "saved");
-        run_sample(&id, "kept");
-        run_sample(&id, "empty");
-        // SAFETY: 与本测试线程成功的初始化配对。
-        unsafe { CoUninitialize() }
-        return;
+        return run(&id);
     }
     let id = format!("{:?}", GUID::new().unwrap());
     let dir = std::env::temp_dir().join(&id);
@@ -235,12 +227,9 @@ fn isolated_browser_profile_retains_state_then_clears_and_stops() {
         .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
         .env(TEST, &id)
         .env("LOCALAPPDATA", &dir)
-        .env_remove("WEBVIEW2_USER_DATA_FOLDER")
-        .env_remove("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
-        .env_remove("WEBVIEW2_BROWSER_EXECUTABLE_FOLDER")
         .status()
         .unwrap();
-    assert!(status.success());
-    assert!(valid_id(&id) && dir.parent() == Some(std::env::temp_dir().as_path()));
+    assert!(session::valid(&id) && dir.parent() == Some(std::env::temp_dir().as_path()));
     std::fs::remove_dir_all(dir).unwrap();
+    assert!(status.success());
 }

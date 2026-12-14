@@ -1,6 +1,10 @@
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{E_NOTIMPL, HWND},
+        Globalization::{
+            U_ZERO_ERROR, UBRK_CHARACTER, UBRK_SENTENCE, UBRK_WORD, ubrk_close, ubrk_open,
+            ubrk_preceding,
+        },
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -13,18 +17,18 @@ use windows::{
             Accessibility::{
                 CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
                 IUIAutomationTextRange, TextPatternRangeEndpoint_End as END,
-                TextPatternRangeEndpoint_Start as START, UIA_IsPasswordPropertyId,
-                UIA_TextPatternId,
+                TextPatternRangeEndpoint_Start as START, UIA_E_NOTSUPPORTED,
+                UIA_IsPasswordPropertyId, UIA_TextPatternId,
             },
             WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
         },
     },
-    core::Result,
+    core::{BSTR, Result, s},
 };
 
-const LIMIT: usize = 500;
+const CHUNK: usize = 4096;
 pub const UNAVAILABLE: &str = "unavailable";
-pub type Reply = std::result::Result<String, &'static str>;
+pub type Reply = std::result::Result<(String, Option<u64>), &'static str>;
 
 pub struct Apartment;
 
@@ -85,6 +89,8 @@ pub struct Selection {
     pub window: HWND,
     element: IUIAutomationElement,
     range: IUIAutomationTextRange,
+    cursor: Option<(u64, IUIAutomationTextRange)>,
+    next: Option<(u64, IUIAutomationTextRange)>,
 }
 
 impl Selection {
@@ -110,6 +116,8 @@ impl Selection {
                 window,
                 element,
                 range,
+                cursor: None,
+                next: None,
             })
         }
     }
@@ -131,29 +139,133 @@ impl Selection {
         None
     }
 
-    pub fn read(&self, uia: &IUIAutomation2, authorized: impl FnOnce() -> bool) -> Reply {
+    pub fn read(
+        &mut self,
+        uia: &IUIAutomation2,
+        id: u64,
+        resume: Option<u64>,
+        authorized: impl Fn() -> bool,
+    ) -> Reply {
         let range = self.matches(uia).ok_or(UNAVAILABLE)?;
-        if !authorized() {
-            return Err(UNAVAILABLE);
+        // 未领取或超时的结果不能推进游标，下一次请求携带的游标才代表已确认的位置。
+        if self
+            .next
+            .as_ref()
+            .is_some_and(|(key, _)| Some(*key) == resume)
+        {
+            self.cursor = self.next.take();
         }
-        // SAFETY: 已复核原选区，按每个 Unicode 标量最多两个 UTF-16 码元多取一位来检查超限。
-        let data = unsafe { range.GetText((2 * LIMIT + 1) as i32) }.map_err(|_| UNAVAILABLE)?;
+        let previous = match (resume, &self.cursor) {
+            (None, _) => None,
+            (Some(key), Some((current, range))) if key == *current => Some(range),
+            _ => return Err(UNAVAILABLE),
+        };
+        let (text, cursor) = read_chunk(&range, previous, authorized).ok_or(UNAVAILABLE)?;
         self.matches(uia).ok_or(UNAVAILABLE)?;
-        validate(&data)
+        self.next = cursor.map(|range| (id, range));
+        Ok((text, self.next.as_ref().map(|(key, _)| *key)))
     }
 }
 
-fn validate(data: &[u16]) -> Reply {
-    if data.len() > 2 * LIMIT {
-        return Err("too_long");
+fn boundary(data: &[u16]) -> Option<usize> {
+    if data.len() <= CHUNK {
+        return Some(data.len());
     }
-    let text = String::from_utf16(data).map_err(|_| UNAVAILABLE)?;
-    if text.chars().count() > LIMIT {
-        Err("too_long")
-    } else if text.trim().is_empty() || text.contains('\0') {
-        Err(UNAVAILABLE)
-    } else {
-        Ok(text)
+    // 优先选后半段的段落、句子和词边界，不为很短的开头单发一次请求。
+    if let Some(end) = (CHUNK / 2..=CHUNK).rev().find(|&i| match data[i - 1] {
+        0x0d => data[i] != 0x0a,
+        0x0a | 0x2028 | 0x2029 => true,
+        _ => false,
+    }) {
+        return Some(end);
+    }
+    for kind in [UBRK_SENTENCE, UBRK_WORD, UBRK_CHARACTER] {
+        let mut status = U_ZERO_ERROR;
+        // SAFETY: 系统 ICU 按 UTF-16 码元定位，迭代器在输入缓冲区释放前关闭。
+        let end = unsafe {
+            let it = ubrk_open(kind, s!(""), data.as_ptr(), data.len() as i32, &mut status);
+            if it.is_null() {
+                return None;
+            }
+            if status.0 > 0 {
+                ubrk_close(it);
+                return None;
+            }
+            let pos = ubrk_preceding(it, CHUNK as i32 + 1);
+            ubrk_close(it);
+            usize::try_from(pos).ok()?
+        };
+        if end >= CHUNK / 2 || (kind == UBRK_CHARACTER && end > 0) {
+            return Some(end);
+        }
+    }
+    // shortcut: 单个字素大于整块时仅保证标量完整，服务允许超大单次请求时再扩块。
+    Some(CHUNK - usize::from((0xd800..=0xdbff).contains(&data[CHUNK - 1])))
+}
+
+fn read_chunk(
+    range: &IUIAutomationTextRange,
+    previous: Option<&IUIAutomationTextRange>,
+    authorized: impl Fn() -> bool,
+) -> Option<(String, Option<IUIAutomationTextRange>)> {
+    // SAFETY: 只移动同一 MTA 上的范围副本，检查续读端点仍在原选区内部，不改变用户选区。
+    unsafe {
+        let rest = range.Clone().ok()?;
+        if let Some(prev) = previous {
+            if prev.CompareEndpoints(END, range, START).ok()? <= 0
+                || prev.CompareEndpoints(END, range, END).ok()? >= 0
+            {
+                return None;
+            }
+            rest.MoveEndpointByRange(START, prev, END).ok()?;
+            if rest.CompareEndpoints(START, prev, END).ok()? != 0
+                || rest.CompareEndpoints(END, range, END).ok()? != 0
+            {
+                return None;
+            }
+        }
+        if !cleartext(&rest.GetEnclosingElement().ok()?) || !authorized() {
+            return None;
+        }
+        let data = rest.GetText((CHUNK + 64) as i32).ok()?;
+        verify_chunk(&rest, &data, authorized)
+    }
+}
+
+fn verify_chunk(
+    rest: &IUIAutomationTextRange,
+    data: &[u16],
+    authorized: impl Fn() -> bool,
+) -> Option<(String, Option<IUIAutomationTextRange>)> {
+    let end = boundary(data)?;
+    let part = data.get(..end)?;
+    if part.is_empty() || part.contains(&0) || !authorized() {
+        return None;
+    }
+    let text = String::from_utf16(part).ok()?;
+    // SAFETY: 只查询当前 MTA 持有的选区范围，匹配后校验两个端点再读取。
+    unsafe {
+        let found = rest.FindText(&BSTR::from_wide(part), false, false);
+        if end == data.len() {
+            // 拒绝应用截断的前缀。仅明确不支持查找的控件依赖 GetText 的长度约定。
+            let complete = match found {
+                Ok(found) => found.Compare(rest).ok()?.as_bool(),
+                Err(err) => err.code() == E_NOTIMPL || err.code().0 as u32 == UIA_E_NOTSUPPORTED,
+            };
+            return complete.then_some((text, None));
+        }
+        // UIA 的 Character 可能是字素或更大的单位。只接受从当前起点精确匹配的前缀。
+        let found = found.ok()?;
+        if found.CompareEndpoints(START, rest, START).ok()? != 0
+            || found.CompareEndpoints(END, rest, START).ok()? <= 0
+            || found.CompareEndpoints(END, rest, END).ok()? >= 0
+            || !cleartext(&found.GetEnclosingElement().ok()?)
+            || !authorized()
+            || &*found.GetText((CHUNK + 1) as i32).ok()? != part
+        {
+            return None;
+        }
+        Some((text, Some(found)))
     }
 }
 
@@ -169,7 +281,7 @@ mod tests {
                 Foundation::{LPARAM, WPARAM},
                 UI::{Controls::EM_SETSEL, WindowsAndMessaging::*},
             },
-            core::w,
+            core::{PCWSTR, w},
         };
         let (send, receive) = mpsc::channel();
         let ui = thread::spawn(move || {
@@ -192,7 +304,7 @@ mod tests {
                     )
                     .unwrap()
                 };
-                let plain = edit(0);
+                let plain = edit((ES_MULTILINE | ES_AUTOHSCROLL | ES_AUTOVSCROLL) as u32);
                 let masked = edit(ES_PASSWORD as u32);
                 send.send((plain.0 as usize, masked.0 as usize)).unwrap();
                 let mut msg = MSG::default();
@@ -225,6 +337,7 @@ mod tests {
             select(1, 4);
             let range = single_range(&field).unwrap();
             assert_eq!(range.GetText(8).unwrap().to_string(), "ixt");
+            assert!(verify_chunk(&range, &range.GetText(2).unwrap(), || true).is_none());
             select(3, 5);
             assert!(
                 !range
@@ -232,26 +345,66 @@ mod tests {
                     .unwrap()
                     .as_bool()
             );
+            let oversized = "a".to_owned() + &"\u{301}".repeat(CHUNK + 32);
+            for text in [
+                "字".repeat(501),
+                "🪐".repeat(501),
+                "x".repeat(CHUNK - 1) + "🪐" + &"y".repeat(CHUNK * 2),
+                "x".repeat(CHUNK - 1) + "e\u{301}" + &"z".repeat(CHUNK),
+                "x".repeat(CHUNK - 1) + "👨‍👩‍👧‍👧" + &"z".repeat(CHUNK),
+                "x".repeat(CHUNK - 1) + "\r\n" + &"下一行\r\n".repeat(1200),
+                " ".repeat(CHUNK + 32) + "尾巴",
+                oversized.clone(),
+            ] {
+                let framed: Vec<u16> = format!("前缀{text}后缀\0").encode_utf16().collect();
+                SetWindowTextW(plain, PCWSTR(framed.as_ptr())).unwrap();
+                select(2, (framed.len() - 3) as isize);
+                let whole = single_range(&field).unwrap();
+                assert!(read_chunk(&whole, None, || false).is_none());
+                let mut cursor = None;
+                let mut result = String::new();
+                loop {
+                    let (part, next) = read_chunk(&whole, cursor.as_ref(), || true).unwrap();
+                    assert!(part.encode_utf16().count() <= CHUNK);
+                    if cursor.is_some() {
+                        let retry = read_chunk(&whole, cursor.as_ref(), || true).unwrap();
+                        assert_eq!(part, retry.0);
+                    }
+                    if text != oversized {
+                        assert!(!part.starts_with(['\u{301}', '\n']) && !part.ends_with('\r'));
+                    }
+                    result.push_str(&part);
+                    assert!(text.starts_with(&result) && !part.is_empty());
+                    if next.is_none() {
+                        break;
+                    }
+                    cursor = next;
+                }
+                assert_eq!(result, text);
+                assert!(
+                    whole
+                        .Compare(&single_range(&field).unwrap())
+                        .unwrap()
+                        .as_bool()
+                );
+            }
             PostMessageW(Some(plain), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap();
         }
         ui.join().unwrap();
     }
 
     #[test]
-    fn validates_complete_unicode_without_truncating() {
-        for input in ["", " \r\n", "first\0last"] {
-            assert_eq!(
-                validate(&input.encode_utf16().collect::<Vec<_>>()),
-                Err(UNAVAILABLE)
-            );
+    fn chunk_boundary_prefers_paragraph_sentence_word_then_grapheme() {
+        let cut = |text: String| boundary(&text.encode_utf16().collect::<Vec<_>>()).unwrap();
+        let start = "x".repeat(3000);
+        assert_eq!(cut(start.clone() + "\r\n" + &"句子。".repeat(500)), 3002);
+        assert_eq!(cut(start.clone() + "。" + &"中文".repeat(700)), 3001);
+        assert_eq!(cut(start.clone() + " " + &"a".repeat(1200)), 3001);
+        for grapheme in ["e\u{301}", "🪐", "👨‍👩‍👧‍👧", "\r\n"] {
+            assert_eq!(cut("x".repeat(CHUNK - 1) + grapheme + "b"), CHUNK - 1);
         }
-        assert_eq!(validate(&[0xD800]), Err(UNAVAILABLE));
-        for scalar in ["字", "🪐"] {
-            let allowed = scalar.repeat(LIMIT);
-            let mut units: Vec<_> = allowed.encode_utf16().collect();
-            assert_eq!(validate(&units), Ok(allowed));
-            units.push(b'x' as u16);
-            assert_eq!(validate(&units), Err("too_long"));
-        }
+        assert_eq!(cut("a".to_owned() + &"\u{301}".repeat(5000)), CHUNK);
+        let long = "a".to_owned() + &"\u{301}".repeat(CHUNK - 2);
+        assert_eq!(cut(long + "\u{1d165}\u{301}"), CHUNK - 1);
     }
 }

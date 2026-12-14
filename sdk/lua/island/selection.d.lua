@@ -8,12 +8,18 @@ local selection = {}
 ---@return string? err # 同一模块只支持一个监听。
 function selection.watch(callback) end
 
----仅在用户明确触发后调用。异步复核并读取最多 500 个 Unicode 标量，超限整段拒绝。
+---检查监听、令牌、工作线程和前台窗口，不取词。焦点控件和选区端点由 read 复核。
+---@param token string
+---@return boolean
+function selection.current(token) end
+
+---用户明确触发后逐段读取，每段至多 4096 个 UTF-16 码元，保留空白和换行。
 ---选区变化、取消或卸载会丢弃待处理回调。
 ---@param token string # 最新 watch 回调中的令牌。
----@param callback fun(text: string?, err: "too_long"|"unavailable"|nil)
+---@param callback fun(text: string?, err: "unavailable"|nil, next_cursor: string?) # 成功且无续读游标时读完。
+---@param cursor? string # 上次回调的单次续读游标，省略时从头读取。
 ---@return (fun())? cancel # 撤销本次取词，监听保留，旧句柄不会影响新请求。
 ---@return string? err # 启动失败返回 unavailable。
-function selection.read(token, callback) end
+function selection.read(token, callback, cursor) end
 
 return selection

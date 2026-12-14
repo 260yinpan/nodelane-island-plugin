@@ -26,6 +26,8 @@ unsafe extern "C-unwind" {
     fn lua_setmetatable(l: Lua, index: c_int) -> c_int;
     fn lua_pushcclosure(l: Lua, f: Function, upvalues: c_int);
     fn lua_pushvalue(l: Lua, index: c_int);
+    fn lua_pushnil(l: Lua);
+    fn lua_pushboolean(l: Lua, value: c_int);
     fn luaL_loadbuffer(l: Lua, data: *const u8, len: usize, name: *const c_char) -> c_int;
     fn lua_call(l: Lua, args: c_int, results: c_int);
 }
@@ -76,23 +78,38 @@ extern "C-unwind" fn cancel(lua: Lua) -> c_int {
     finalize(lua)
 }
 
+fn with_worker<T>(lua: Lua, f: impl FnOnce(&Worker) -> T) -> Option<T> {
+    // SAFETY: 校验私有类型，工作线程槽仅在本次调用内借用，期间不重入 Lua。
+    let slot = unsafe { &*luaL_checkudata(lua, 1, TYPE.as_ptr()).cast::<Slot>() };
+    slot.as_ref().map(f)
+}
+
 extern "C-unwind" fn abort(lua: Lua) -> c_int {
-    // SAFETY: 仅释放本代工作线程的取词槽，不改变监听生命周期。
-    if let Some(worker) =
-        unsafe { (*luaL_checkudata(lua, 1, TYPE.as_ptr()).cast::<Slot>()).as_ref() }
-    {
-        worker.abort();
-    }
+    with_worker(lua, Worker::abort);
     0
+}
+
+extern "C-unwind" fn current(lua: Lua) -> c_int {
+    let id = lua.text(2).ok().and_then(|id| id.parse().ok());
+    let active = id.and_then(|token| with_worker(lua, |w| w.current(token))) == Some(true);
+    // SAFETY: 回调帧有一个返回值槽。
+    unsafe { lua_pushboolean(lua, active.into()) };
+    1
 }
 
 extern "C-unwind" fn request(lua: Lua) -> c_int {
     let Some(token) = lua.text(2).ok().and_then(|id| id.parse().ok()) else {
         return lua.failure(uia::UNAVAILABLE);
     };
-    // SAFETY: 仅在调用帧内借用 VM 独占的工作线程槽，期间不会进入 Lua。
-    let worker = unsafe { (*luaL_checkudata(lua, 1, TYPE.as_ptr()).cast::<Slot>()).as_ref() };
-    if !worker.is_some_and(|worker| worker.request(token)) {
+    let cursor = if lua.kind(3) > 0 {
+        let Some(id) = lua.text(3).ok().and_then(|id| id.parse().ok()) else {
+            return lua.failure(uia::UNAVAILABLE);
+        };
+        Some(id)
+    } else {
+        None
+    };
+    if with_worker(lua, |w| w.request(token, cursor)) != Some(true) {
         return lua.failure(uia::UNAVAILABLE);
     }
     lua.push_integer(1);
@@ -100,20 +117,22 @@ extern "C-unwind" fn request(lua: Lua) -> c_int {
 }
 
 extern "C-unwind" fn poll(lua: Lua) -> c_int {
-    // SAFETY: 同一用户数据只能从 VM 所在线程访问，返回 Lua 前结束借用。
-    let Some((Some(token), reply)) = (unsafe {
-        (*luaL_checkudata(lua, 1, TYPE.as_ptr()).cast::<Slot>())
-            .as_ref()
-            .map(Worker::poll)
-    }) else {
+    let Some((Some(token), reply)) = with_worker(lua, Worker::poll) else {
         return 0;
     };
     lua.push_bytes(token.to_string().as_bytes());
     match reply {
         None => 1,
-        Some(Ok(text)) => {
+        Some(Ok((text, cursor))) => {
             lua.push_bytes(text.as_bytes());
-            2
+            if let Some(cursor) = cursor {
+                // SAFETY: 保留错误值的位置，第四个返回值是下一段的游标。
+                unsafe { lua_pushnil(lua) };
+                lua.push_bytes(cursor.to_string().as_bytes());
+                4
+            } else {
+                2
+            }
         }
         Some(Err(err)) => 1 + lua.failure(err),
     }
@@ -124,12 +143,13 @@ extern "C-unwind" fn luaopen_island_selection(lua: Lua) -> c_int {
     const SCRIPT: &[u8] = include_bytes!("selection.lua");
     lua.module(&[
         (c"start", start),
+        (c"current", current),
         (c"request", request),
         (c"abort", abort),
         (c"poll", poll),
         (c"cancel", cancel),
     ]);
-    // SAFETY: 将私有原生函数表和事件名只交给内嵌脚本，插件只获得 watch/read。
+    // SAFETY: 将私有原生函数表和事件名只交给内嵌脚本。
     unsafe {
         if luaL_loadbuffer(
             lua,
