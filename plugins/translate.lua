@@ -114,12 +114,16 @@ end
 -- shortcut: 按 XL 七行的保守字数估算分页，宿主提供排版测量后改为按行分页。
 local function paginate(text)
   local pages, start, count, prev, cut, tail = {}, 1, 0, "", nil, 0
+  local sentence
   for pos, cp in utf8.codes(text) do
     local ch = utf8.char(cp)
-    if count >= 72 and (prev == " " or (cp >= 0x3040 and cp <= 0x9fff))
-        and not ("，。！？、；：）】》」”’…,.!?:;)"):find(ch, 1, true)
-        and not ("（【《「“‘("):find(prev, 1, true) then
-      cut, tail = pos, 0
+    if count >= 72 then
+      local ending = ("。！？"):find(prev, 1, true) or text:sub(pos - 2, pos - 1):match("[.!?] ")
+      local word = prev == " " or (cp >= 0x3040 and cp <= 0x9fff)
+      if (ending or not sentence and word) and not ("，。！？、；：）】》」”’…,.!?:;)"):find(ch, 1, true)
+          and not ("（【《「“‘("):find(prev, 1, true) then
+        cut, tail, sentence = pos, 0, ending
+      end
     end
     if count >= 120 then
       local joined = cp == 0x200d or prev == "\u{200d}" or cp == 0xfe0f
@@ -127,7 +131,7 @@ local function paginate(text)
       if cut or not joined or count >= 128 then
         if not cut then cut, tail = pos, 0 end
         pages[#pages + 1] = text:sub(start, cut - 1)
-        start, count, cut = cut, tail, nil
+        start, count, cut, sentence = cut, tail, nil, nil
       end
     end
     count, prev, tail = count + 1, ch, tail + 1
@@ -146,7 +150,8 @@ local function result(text, source, session)
   local count = utf8.len(text)
   if count <= 12 then return view(text, provider.name .. " · " .. pair) end
   local pages = paginate(text)
-  local size = count <= 32 and "m" or count <= 72 and "l" or "xl"
+  local two_lines = count <= 32 or (#text == count and count <= 40)
+  local size = two_lines and "m" or count <= 72 and "l" or "xl"
   local function page(n)
     local controls, subtitle = nil, provider.name
     if #pages > 1 then

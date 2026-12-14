@@ -19,8 +19,7 @@ use std::{fs, path::PathBuf, sync::LazyLock};
 use support::{Fixture, next};
 
 const GOOGLE: &str = r#"reply {"src":"en","sentences":[{"trans":"蓝色的"},{"trans":"风筝🚀"},{"src_translit":"kite"}]}"#;
-const DEEPL: &str =
-    r#"reply {"translations":[{"detected_source_language":"ZH","text":"Blue kite"}]}"#;
+const DEEPL: &str = r#"reply {"translations":[{"detected_source_language":"ZH","text":"A blue kite rises above the trees."}]}"#;
 
 fn open(settings: &str) -> (Fixture, PluginHost) {
     static DLL: LazyLock<PathBuf> = LazyLock::new(|| cdylib::build(&["json", "utf8"], false));
@@ -152,7 +151,9 @@ fn deepl_uses_only_its_credential_slot_and_the_matching_endpoint() {
         ));
         assert!(step(&host, &format!("key {key}")).is_empty());
         request(&host);
-        check(&reply(&host, DEEPL), "Blue kite");
+        let translated = reply(&host, DEEPL);
+        check(&translated, "A blue kite");
+        assert_eq!(translated.views.expanded.size, ExpandedSize::M);
         assert_eq!(host.unload("translate"), UnloadResult::Exited);
         assert_eq!(trace(&f), "secret\nread\nrequest\nstop\n");
     }
@@ -278,7 +279,9 @@ fn errors_do_not_retry_forward_or_disclose_raw_responses() {
 fn long_translations_remain_readable_past_eight_pages() {
     let (_f, host) = open("target='en'");
     request(&host);
-    let text = "蓝".repeat(119)
+    let first = "春".repeat(84) + "。";
+    let text = first.clone()
+        + &"蓝".repeat(119)
         + "天。"
         + &"The blue kite floats above an electroencephalograph. ".repeat(24)
         + "🌤️";
@@ -306,8 +309,11 @@ fn long_translations_remain_readable_past_eight_pages() {
         let rows = (paragraph.rect.height / metrics.line_height).floor() as usize;
         assert!(run.text.content.chars().count() <= rows * columns);
         assert!(!run.text.content.starts_with('。'));
-        if pages > 1 {
-            assert!(joined.ends_with(' '));
+        if pages == 0 {
+            assert_eq!(run.text.content.as_ref(), first);
+        }
+        if pages > 2 {
+            assert!(joined.ends_with(". "));
         }
         joined.push_str(&run.text.content);
         pages += 1;
