@@ -6,6 +6,7 @@
 @version     0.2.1
 @author      Island
 @api         1
+@min_host    0.4.0
 @icon        Globe
 ==/IslandPlugin==
 
@@ -28,8 +29,6 @@ resident = "always"
 local network = require "island.network"
 local p = require "island.presentation"
 local ui, color, gap = island.ui, p.color, p.gap
--- 同为 API 1 的旧宿主会拒绝 none，加载时只探测一次。
-local instant = pcall(ui.text, "0", { transition = "none" }) and "none" or nil
 local blue, mint = "#50AEFF", "#44E3AB"
 local act, pending
 local expanded = false
@@ -100,7 +99,7 @@ local function amount(n, suffix)
 end
 
 local function text(value, style, tint, key, width)
-    return ui.text(value, { key = key, style = style, color = tint, transition = instant,
+    return ui.text(value, { key = key, style = style, color = tint, transition = "none",
         frame = width and { w = width } })
 end
 
@@ -140,7 +139,7 @@ local function address(ip, key)
     -- 给长 IPv6 留足两行，避免分页内重排时末段被省略。
     local long = #ip > 16 and ip:find(":")
     return ui.text(ip, { key = key, style = long and "metric" or "kpi", lines = long and 2 or 1,
-        frame = { w = "fill", h = long and 32 or nil }, transition = instant })
+        frame = { w = "fill", h = long and 32 or nil }, transition = "none" })
 end
 
 local function identity(s)
@@ -175,7 +174,7 @@ local function overview(t)
             if down > 0 then g:rect(x, 54-down, 13, down, { color = mint, corner = 3 }) end
             if up > 0 then g:rect(x, 54-down-up, 13, up, { color = blue, corner = 3 }) end
         end
-    end, { key = "hours", frame = { w = "fill" } })
+    end, { key = "hours", transition = "none", frame = { w = "fill" } })
     return ui.vstack { key = "overview", spacing = 10,
         ui.hstack { spacing = 24,
             total("近 24 小时", t.day_sent + t.day_received, "day"),
@@ -219,7 +218,8 @@ local function trend(icon, label, tint, history)
     return ui.vstack { frame = { w = "fill" }, spacing = 8, align = "start",
         direction(icon, tint, label),
         text(amount(peak, "B/s"), "kpi", color.primary, icon .. ":peak", "fill"),
-        ui.sparkline(samples, { color = tint, frame = { w = "fill", h = 48 } }),
+        ui.sparkline(samples, { key = icon .. ":trend", transition = "none",
+            color = tint, frame = { w = "fill", h = 48 } }),
     }
 end
 

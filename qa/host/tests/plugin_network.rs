@@ -8,11 +8,13 @@ mod preview;
 mod support;
 
 use island_core::{
+    Stage,
     activity::{ActivityId, ActivitySnapshot, ChannelPolicy, HostCommand, Presentation},
     arbiter::Owner,
+    geometry::Viewport,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
-    stage::StageEvent,
-    view::{ContentTransition, SeriesKind, Size, SymbolId, TextStyle},
+    stage::{Gesture, Input, StageEvent},
+    view::{ContentTransition, Rect, SeriesKind, Size, SymbolId, TextStyle},
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult};
 use std::{
@@ -404,6 +406,76 @@ fn counters_use_elapsed_time_and_rebase_across_resets_switches_and_outages() {
             "0 0\n".repeat(rebases.len())
         )
     );
+}
+
+#[test]
+fn traffic_and_rolling_rates_refresh_once_per_visible_change() {
+    fn second(stage: &mut Stage<Monospace>, now: &mut Duration) -> usize {
+        const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 144);
+        (0..144)
+            .filter(|_| {
+                *now += FRAME;
+                stage.advance(FRAME.as_secs_f32(), *now)
+            })
+            .count()
+    }
+
+    let f = simulated();
+    let host = f.start();
+    snapshot(&host);
+    present(&host, Presentation::Expanded);
+    snapshot(&host);
+    send(&host, "island.network.1", "203.0.113.9\n加拿大");
+    let next = || Input::Command(HostCommand::Upsert(Box::new(snapshot(&host))));
+    let screen = Rect::new(0., 0., 1920., 1080.);
+    let mut stage = Stage::new(
+        Viewport {
+            monitor: screen,
+            work: screen,
+        },
+        false,
+        Monospace,
+    );
+    let mut now = Duration::ZERO;
+    stage.handle(
+        Input::Configure("network".into(), host.plugins()[0].policy.clone()),
+        now,
+    );
+    stage.handle(next(), now);
+    second(&mut stage, &mut now);
+    let dock = stage.frame().blobs[0].contour.center;
+    stage.handle(Input::Down(dock, Gesture::Left), now);
+    stage.handle(Input::Up(dock), now);
+    second(&mut stage, &mut now);
+
+    // 先空闲，再让末柱每秒只长不到 0.02 DIP，第三次采样时可见数字不变。
+    for (at, bytes, frames) in [(1, 0, 0), (2, 1, 1), (3, 2, 1)] {
+        send(
+            &host,
+            "sample",
+            &format!("{at} A 192.0.2.8 400000{bytes} 900000{bytes}"),
+        );
+        stage.handle(next(), now);
+        assert_eq!(second(&mut stage, &mut now), frames);
+    }
+    let point = stage.frame().blobs.last().unwrap().contour.center;
+    for _ in 0..2 {
+        stage.handle(Input::Wheel { point, delta: -120 }, now);
+        assert!(second(&mut stage, &mut now) > 1);
+    }
+    send(&host, "sample", "4 A 192.0.2.8 4000002 9000002");
+    stage.handle(next(), now);
+    let mut lines = 0;
+    stage.draw_commands(|cmd| {
+        if let Paint::Series(s) = cmd.paint {
+            assert_eq!(&s.samples[26..], &[0., 1., 1., 0.]);
+            assert!(cmd.samples.is_empty());
+            assert_eq!((cmd.opacity, cmd.scale), (1., 1.));
+            lines += 1;
+        }
+    });
+    assert_eq!(lines, 2);
+    assert_eq!(second(&mut stage, &mut now), 1);
 }
 
 #[test]
