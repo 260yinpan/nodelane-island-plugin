@@ -64,12 +64,12 @@ fn no_read_before_click_or_after_selection_change() {
           end,
         }
         local token, text, reads, stopped, dropped = "a", nil, 0, 0, 0
-        local cursor, next_cursor
+        local cursor, next_cursor, checking
         local s = (...)({
           start = function() return {} end,
           cancel = function() stopped = stopped + 1 end,
           abort = function() dropped = dropped + 1 end,
-          current = function(_, id) return id == token end,
+          current = function(_, id) if not checking then return id == token end end,
           request = function(_, id, pos)
             assert(id == token)
             if pos and pos ~= cursor then return nil end
@@ -77,6 +77,7 @@ fn no_read_before_click_or_after_selection_change() {
             return true
           end,
           poll = function()
+            if checking then return token end
             if text then cursor = next_cursor end
             return token, text, not text and "unavailable" or nil, next_cursor
           end,
@@ -92,11 +93,24 @@ fn no_read_before_click_or_after_selection_change() {
         end
         callbacks.changed()
         assert(current == "a" and s.current(current) and reads == 0 and not timer)
+        local resumed = 0
+        local function resume() resumed = resumed + 1 end
+        checking = true
+        assert(s.current(current, resume) == nil)
+        callbacks.changed()
+        assert(resumed == 0 and current == "a")
+        checking = false
+        callbacks.changed()
+        callbacks.changed()
+        assert(resumed == 1 and reads == 0)
         assert(s.read(current, receive) and not s.read(current, receive))
+        checking = true
+        assert(s.current(current, resume) == nil)
+        checking = false
         token, text = "b", "stale"
         assert(not s.current("a") and not s.current("b"))
         callbacks.changed()
-        assert(current == "b" and not delivered and not timer and not s.read("a", receive))
+        assert(current == "b" and resumed == 1 and not delivered and not timer and not s.read("a", receive))
         deliver(nil, nil)
         text = "fixture"
         local stop = assert(s.read(current, receive))
@@ -111,9 +125,15 @@ fn no_read_before_click_or_after_selection_change() {
         deliver(nil, ("字"):rep(501) .. "\r\n", "first")
         assert(not s.read(current, receive, "wrong"))
         local retry = continuation
+        checking = true
+        local cancel_part = assert(s.read(current, receive, retry))
+        callbacks.changed()
+        assert(timer and continuation == retry)
+        cancel_part()
+        checking = false
         assert(s.read(current, receive, retry))
         timer()
-        assert(delivered == "unavailable" and not timer and dropped == 3)
+        assert(delivered == "unavailable" and not timer and dropped == 4)
         deliver(retry, nil)
         deliver(retry, "  \r\n", "second")
         assert(not s.read(current, receive, retry))

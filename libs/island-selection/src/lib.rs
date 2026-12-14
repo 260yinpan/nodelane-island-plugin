@@ -91,7 +91,13 @@ extern "C-unwind" fn abort(lua: Lua) -> c_int {
 
 extern "C-unwind" fn current(lua: Lua) -> c_int {
     let id = lua.text(2).ok().and_then(|id| id.parse().ok());
-    let active = id.and_then(|token| with_worker(lua, |w| w.current(token))) == Some(true);
+    let Some(active) = id
+        .and_then(|token| with_worker(lua, |w| w.current(token)))
+        .unwrap_or(Some(false))
+    else {
+        // 复核尚未完成，不能把暂时不可用当作选区已撤销。
+        return 0;
+    };
     // SAFETY: 回调帧有一个返回值槽。
     unsafe { lua_pushboolean(lua, active.into()) };
     1

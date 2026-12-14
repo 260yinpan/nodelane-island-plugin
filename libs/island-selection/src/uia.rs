@@ -1,6 +1,6 @@
 use windows::{
     Win32::{
-        Foundation::{E_NOTIMPL, HWND},
+        Foundation::HWND,
         Globalization::{
             U_ZERO_ERROR, UBRK_CHARACTER, UBRK_SENTENCE, UBRK_WORD, ubrk_close, ubrk_open,
             ubrk_preceding,
@@ -17,7 +17,7 @@ use windows::{
             Accessibility::{
                 CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
                 IUIAutomationTextRange, TextPatternRangeEndpoint_End as END,
-                TextPatternRangeEndpoint_Start as START, UIA_E_NOTSUPPORTED,
+                TextPatternRangeEndpoint_Start as START, TextUnit_Character,
                 UIA_IsPasswordPropertyId, UIA_TextPatternId,
             },
             WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
@@ -122,21 +122,23 @@ impl Selection {
         }
     }
 
+    pub fn same(&self, uia: &IUIAutomation2, now: &Self) -> bool {
+        // SAFETY: 只比较同一 MTA 的控件和两端位置。不同代理对象也可能指向同一选区。
+        unsafe {
+            self.window == now.window
+                && uia
+                    .CompareElements(&self.element, &now.element)
+                    .is_ok_and(|v| v.as_bool())
+                && self.range.CompareEndpoints(START, &now.range, START) == Ok(0)
+                && self.range.CompareEndpoints(END, &now.range, END) == Ok(0)
+        }
+    }
+
     fn matches(&self, uia: &IUIAutomation2) -> Option<IUIAutomationTextRange> {
         let now = Self::detect(uia, self.window)?;
-        // SAFETY: 两次检测使用同一 MTA 和 UIA 实例。控件或任一端点变化均拒绝读取。
-        unsafe {
-            if uia
-                .CompareElements(&self.element, &now.element)
-                .ok()?
-                .as_bool()
-                && self.range.Compare(&now.range).ok()?.as_bool()
-                && GetForegroundWindow() == self.window
-            {
-                return Some(now.range);
-            }
-        }
-        None
+        // SAFETY: 跨进程比较期间也可能切走前台。
+        (self.same(uia, &now) && unsafe { GetForegroundWindow() } == self.window)
+            .then_some(now.range)
     }
 
     pub fn read(
@@ -210,8 +212,8 @@ fn read_chunk(
 ) -> Option<(String, Option<IUIAutomationTextRange>)> {
     // SAFETY: 只移动同一 MTA 上的范围副本，检查续读端点仍在原选区内部，不改变用户选区。
     unsafe {
-        let rest = range.Clone().ok()?;
-        if let Some(prev) = previous {
+        let rest = if let Some(prev) = previous {
+            let rest = range.Clone().ok()?;
             if prev.CompareEndpoints(END, range, START).ok()? <= 0
                 || prev.CompareEndpoints(END, range, END).ok()? >= 0
             {
@@ -223,12 +225,23 @@ fn read_chunk(
             {
                 return None;
             }
-        }
-        if !cleartext(&rest.GetEnclosingElement().ok()?) || !authorized() {
+            rest
+        } else {
+            // 首段只增加 COM 引用，不要求只读控件也支持 Clone。
+            range.clone()
+        };
+        let data = checked_text(&rest, &authorized)?;
+        verify_chunk(&rest, &data, authorized)
+    }
+}
+
+fn checked_text(range: &IUIAutomationTextRange, authorized: &impl Fn() -> bool) -> Option<BSTR> {
+    // SAFETY: 端点比较可能跨进程，每次取词紧邻检查密码属性和本次授权。
+    unsafe {
+        if !cleartext(&range.GetEnclosingElement().ok()?) || !authorized() {
             return None;
         }
-        let data = rest.GetText((CHUNK + 64) as i32).ok()?;
-        verify_chunk(&rest, &data, authorized)
+        range.GetText((CHUNK + 64) as i32).ok()
     }
 }
 
@@ -243,29 +256,91 @@ fn verify_chunk(
         return None;
     }
     let text = String::from_utf16(part).ok()?;
-    // SAFETY: 只查询当前 MTA 持有的选区范围，匹配后校验两个端点再读取。
+    // SAFETY: 查找结果可能位于同一段文字的另一次出现，先比较端点再使用。
     unsafe {
-        let found = rest.FindText(&BSTR::from_wide(part), false, false);
-        if end == data.len() {
-            // 拒绝应用截断的前缀。仅明确不支持查找的控件依赖 GetText 的长度约定。
-            let complete = match found {
-                Ok(found) => found.Compare(rest).ok()?.as_bool(),
-                Err(err) => err.code() == E_NOTIMPL || err.code().0 as u32 == UIA_E_NOTSUPPORTED,
-            };
-            return complete.then_some((text, None));
-        }
-        // UIA 的 Character 可能是字素或更大的单位。只接受从当前起点精确匹配的前缀。
-        let found = found.ok()?;
-        if found.CompareEndpoints(START, rest, START).ok()? != 0
-            || found.CompareEndpoints(END, rest, START).ok()? <= 0
-            || found.CompareEndpoints(END, rest, END).ok()? >= 0
-            || !cleartext(&found.GetEnclosingElement().ok()?)
-            || !authorized()
-            || &*found.GetText((CHUNK + 1) as i32).ok()? != part
+        let last = end == data.len();
+        if let Ok(found) = rest.FindText(&BSTR::from_wide(part), false, false)
+            && found.CompareEndpoints(START, rest, START) == Ok(0)
+            && let Ok(order) = found.CompareEndpoints(END, rest, END)
         {
-            return None;
+            if last && order == 0 {
+                return Some((text, None));
+            }
+            if order < 0
+                && found.CompareEndpoints(END, rest, START).ok()? > 0
+                && &*checked_text(&found, &authorized)? == part
+            {
+                // 短返回却只覆盖真前缀，说明控件截断了 GetText。
+                return (!last).then_some((text, Some(found)));
+            }
         }
-        Some((text, Some(found)))
+        if last {
+            return covers_end(rest, part, authorized).then_some((text, None));
+        }
+        Some((text, Some(locate_prefix(rest, part, authorized)?)))
+    }
+}
+
+fn locate_prefix(
+    rest: &IUIAutomationTextRange,
+    part: &[u16],
+    authorized: impl Fn() -> bool,
+) -> Option<IUIAutomationTextRange> {
+    // 跨格式时 FindText 可能失配。Character 并非总是 UTF-16 码元，先试等长，再二分定位。
+    let (mut low, mut high) = (1, part.len() as i32);
+    let mut count = high;
+    // SAFETY: 只移动副本，越过原终点的候选范围绝不取词。
+    unsafe {
+        let prefix = rest.Clone().ok()?;
+        while low <= high && authorized() {
+            prefix.MoveEndpointByRange(END, rest, START).ok()?;
+            prefix
+                .MoveEndpointByUnit(END, TextUnit_Character, count)
+                .ok()?;
+            if prefix.CompareEndpoints(START, rest, START).ok()? != 0
+                || prefix.CompareEndpoints(END, rest, START).ok()? <= 0
+            {
+                return None;
+            }
+            if prefix.CompareEndpoints(END, rest, END).ok()? < 0 {
+                let actual = checked_text(&prefix, &authorized)?;
+                if &*actual == part {
+                    return Some(prefix);
+                }
+                if actual.len() < part.len() {
+                    low = count + 1;
+                    count = (low + high) / 2;
+                    continue;
+                }
+            }
+            high = count - 1;
+            count = (low + high) / 2;
+        }
+    }
+    None
+}
+
+fn covers_end(rest: &IUIAutomationTextRange, data: &[u16], authorized: impl Fn() -> bool) -> bool {
+    // SAFETY: 拆出最后一个 UIA 单元，要求两段精确拼回原文，防止组合字或跨行选区被截断。
+    unsafe {
+        let (Ok(prefix), Ok(tail)) = (rest.Clone(), rest.Clone()) else {
+            return false;
+        };
+        prefix.MoveEndpointByUnit(END, TextUnit_Character, -1) == Ok(-1)
+            && prefix.CompareEndpoints(START, rest, START) == Ok(0)
+            && prefix
+                .CompareEndpoints(END, rest, START)
+                .is_ok_and(|v| v > 0)
+            && prefix.CompareEndpoints(END, rest, END).is_ok_and(|v| v < 0)
+            && tail.MoveEndpointByRange(START, &prefix, END).is_ok()
+            && tail.CompareEndpoints(START, &prefix, END) == Ok(0)
+            && tail.CompareEndpoints(END, rest, END) == Ok(0)
+            && checked_text(&prefix, &authorized).is_some_and(|p| {
+                !p.is_empty()
+                    && p.len() < data.len()
+                    && data.starts_with(&p)
+                    && checked_text(&tail, &authorized).is_some_and(|s| *s == data[p.len()..])
+            })
     }
 }
 
@@ -338,17 +413,42 @@ mod tests {
             let range = single_range(&field).unwrap();
             assert_eq!(range.GetText(8).unwrap().to_string(), "ixt");
             assert!(verify_chunk(&range, &range.GetText(2).unwrap(), || true).is_none());
-            select(3, 5);
-            assert!(
-                !range
-                    .Compare(&single_range(&field).unwrap())
-                    .unwrap()
-                    .as_bool()
-            );
+            let snapshot = || Selection {
+                window: plain,
+                element: field.clone(),
+                range: single_range(&field).unwrap(),
+                cursor: None,
+                next: None,
+            };
+            let original = snapshot();
+            select(1, 4);
+            assert!(original.same(&uia, &snapshot()));
+            for (a, b) in [(1, 5), (2, 4), (3, 5)] {
+                select(a, b);
+                assert!(!original.same(&uia, &snapshot()));
+            }
+            // 模拟跨格式时查找失败，仍需拒绝截断和授权已撤销的正文。
+            select(1, 4);
+            let data = range.GetText(8).unwrap();
+            assert!(covers_end(&range, &data, || true));
+            assert!(!covers_end(&range, &data[..2], || true));
+            assert!(!covers_end(&range, &data, || false));
+            select(1, 2);
+            let single = single_range(&field).unwrap();
+            assert!(!covers_end(&single, &single.GetText(8).unwrap(), || true));
+            assert_eq!(read_chunk(&single, None, || true).unwrap().0, "i");
+            SetWindowTextW(plain, w!("Ae\u{301}")).unwrap();
+            select(0, 3);
+            let combined = single_range(&field).unwrap();
+            let data = combined.GetText(8).unwrap();
+            assert!(!covers_end(&combined, &data[..2], || true));
+            assert!(covers_end(&combined, &data, || true));
             let oversized = "a".to_owned() + &"\u{301}".repeat(CHUNK + 32);
             for text in [
                 "字".repeat(501),
                 "🪐".repeat(501),
+                "第一行\r\n第二行 👨‍👩‍👧‍👧".into(),
+                "🪐e\u{301}".repeat(1700),
                 "x".repeat(CHUNK - 1) + "🪐" + &"y".repeat(CHUNK * 2),
                 "x".repeat(CHUNK - 1) + "e\u{301}" + &"z".repeat(CHUNK),
                 "x".repeat(CHUNK - 1) + "👨‍👩‍👧‍👧" + &"z".repeat(CHUNK),
@@ -361,6 +461,12 @@ mod tests {
                 select(2, (framed.len() - 3) as isize);
                 let whole = single_range(&field).unwrap();
                 assert!(read_chunk(&whole, None, || false).is_none());
+                let data = whole.GetText((CHUNK + 64) as i32).unwrap();
+                if data.len() > CHUNK && text != oversized {
+                    let part = &data[..boundary(&data).unwrap()];
+                    let prefix = locate_prefix(&whole, part, || true).unwrap();
+                    assert_eq!(&*checked_text(&prefix, &|| true).unwrap(), part);
+                }
                 let mut cursor = None;
                 let mut result = String::new();
                 loop {

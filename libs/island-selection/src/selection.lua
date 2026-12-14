@@ -1,10 +1,10 @@
 local native, event = ...
 local selection = {}
-local worker, changed, current, pending, revoke, timer
+local worker, changed, current, pending, revoke, timer, resume
 local listening, closed = false, false
 
 local function reset()
-  pending, revoke = nil, nil
+  pending, revoke, resume = nil, nil, nil
   if timer then timer:cancel(); timer = nil end
 end
 
@@ -29,6 +29,10 @@ local function drain()
     if not pcall(changed, token) then error("selection callback failed", 0) end
   elseif pending and (text or err) then
     finish(text, err, cursor)
+  elseif resume and native.current(worker, token) then
+    local ready = resume
+    resume = nil
+    if not pcall(ready) then error("selection continuation failed", 0) end
   end
 end
 
@@ -48,13 +52,18 @@ function selection.watch(callback)
   end
 end
 
-function selection.current(token)
-  return worker ~= nil and current ~= nil and token == current and native.current(worker, token)
+function selection.current(token, ready)
+  if ready ~= nil and type(ready) ~= "function" then error("expected a selection callback", 2) end
+  if not worker or not current or token ~= current then return false end
+  local valid = native.current(worker, token)
+  -- 复核期间只保留一次续办。换选区时由 reset 丢弃，不靠延时猜测复核完成时间。
+  if ready then resume = valid == nil and ready or nil end
+  return valid
 end
 
 function selection.read(token, callback, cursor)
   if type(callback) ~= "function" then error("expected a selection read callback", 2) end
-  if pending or not selection.current(token) or not native.request(worker, token, cursor) then
+  if pending or selection.current(token) == false or not native.request(worker, token, cursor) then
     return nil, "unavailable"
   end
   local function stop()

@@ -1,6 +1,6 @@
 use crate::uia::{self, Reply, Selection};
 use std::{
-    cell::Cell,
+    cell::OnceCell,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -21,9 +21,16 @@ use windows::{
     core::Owned,
 };
 
+#[derive(Clone, Copy)]
+enum Change {
+    Clear,
+    Focus,
+    Select(usize),
+}
+
 thread_local! {
-    // OUTOFCONTEXT 在安装钩子的线程回调，只合并触发源，避免在可重入回调中跨进程查询。
-    static CHANGED: Cell<Option<HWND>> = const { Cell::new(None) };
+    // OUTOFCONTEXT 只回到安装线程。回调立即封住交付窗口，跨进程查询留给消息循环。
+    static SLOT: OnceCell<Arc<Mutex<State>>> = const { OnceCell::new() };
 }
 
 fn wake(thread: u32) -> bool {
@@ -46,18 +53,21 @@ unsafe extern "system" fn changed(
         if event != EVENT_SYSTEM_FOREGROUND && GetAncestor(window, GA_ROOT) != foreground {
             return;
         }
-        if matches!(
-            event,
-            EVENT_OBJECT_TEXTSELECTIONCHANGED | EVENT_SYSTEM_CAPTUREEND
-        ) && GetAsyncKeyState(VK_LBUTTON.0.into()) >= 0
-            && GetAsyncKeyState(VK_RBUTTON.0.into()) >= 0
-        {
-            foreground
-        } else {
-            HWND::default()
+        match event {
+            EVENT_SYSTEM_FOREGROUND => Change::Clear,
+            EVENT_OBJECT_FOCUS => Change::Focus,
+            _ if GetAsyncKeyState(VK_LBUTTON.0.into()) < 0
+                || GetAsyncKeyState(VK_RBUTTON.0.into()) < 0 =>
+            {
+                Change::Clear
+            }
+            _ => Change::Select(foreground.0 as usize),
         }
     };
-    if CHANGED.replace(Some(source)).is_none() {
+    if SLOT.with(|slot| {
+        slot.get()
+            .is_some_and(|s| s.lock().unwrap().changed(source))
+    }) {
         // SAFETY: WINEVENT_OUTOFCONTEXT 始终在安装线程执行。
         wake(unsafe { GetCurrentThreadId() });
     }
@@ -83,6 +93,9 @@ struct State {
     pending: Option<u64>,
     cursor: Option<u64>,
     reply: Option<Reply>,
+    change: Option<Change>,
+    checking: bool,
+    waiting: bool,
     closed: bool,
 }
 
@@ -92,16 +105,51 @@ fn serial() -> u64 {
 }
 
 impl State {
+    fn changed(&mut self, source: Change) -> bool {
+        if matches!(source, Change::Clear) {
+            // 切窗后即使同批又选中原范围，也不能沿用旧授权和未领取的正文。
+            self.replace(None);
+        } else if matches!(source, Change::Focus) && self.change.is_some() {
+            return false;
+        }
+        self.checking = true;
+        self.change.replace(source).is_none()
+    }
+
     fn replace(&mut self, window: Option<HWND>) {
         self.token = window.map(|_| serial());
         self.window = window.unwrap_or_default().0 as usize;
         self.cursor = None;
+        self.waiting = false;
         self.abort();
+    }
+
+    fn superseded(&mut self, change: Change, same: bool) -> bool {
+        let Some(next) = self.change else {
+            self.checking = false;
+            return false;
+        };
+        // 已经确认失焦，即便下一次复核又回到原处，也不能恢复旧授权。
+        if !same {
+            self.replace(None);
+        }
+        if matches!((change, next), (Change::Select(_), Change::Focus)) {
+            self.change = Some(change);
+        }
+        true
     }
 
     fn abort(&mut self) {
         self.pending = None;
         self.reply = None;
+    }
+
+    fn current(&mut self, token: u64) -> Option<bool> {
+        if self.token != Some(token) {
+            return Some(false);
+        }
+        self.waiting = self.checking;
+        (!self.checking).then_some(true)
     }
 
     fn request(&mut self, token: u64, cursor: Option<u64>) -> bool {
@@ -128,6 +176,9 @@ impl State {
     }
 
     fn take(&mut self) -> Option<Reply> {
+        if self.checking {
+            return None;
+        }
         let reply = self.reply.take()?;
         if let Ok((_, next)) = &reply {
             self.cursor = *next;
@@ -150,7 +201,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("island.selection".into())
             .spawn(move || {
-                let _ = run(&shared, ready, notify);
+                let _ = run(shared, ready, notify);
             })
             .ok()?;
         let Ok(id) = started.recv() else {
@@ -186,8 +237,8 @@ impl Worker {
         state
     }
 
-    pub fn current(&self, token: u64) -> bool {
-        self.checked().token == Some(token)
+    pub fn current(&self, token: u64) -> Option<bool> {
+        self.checked().current(token)
     }
 
     pub fn poll(&self) -> (Option<u64>, Option<Reply>) {
@@ -202,9 +253,10 @@ impl Worker {
     }
 }
 
-fn run(slot: &Mutex<State>, ready: mpsc::SyncSender<u32>, notify: impl Fn()) -> Option<()> {
+fn run(slot: Arc<Mutex<State>>, ready: mpsc::SyncSender<u32>, notify: impl Fn()) -> Option<()> {
     let _apartment = uia::Apartment::new().ok()?;
     let uia = uia::automation().ok()?;
+    SLOT.with(|s| s.set(slot.clone())).ok()?;
     let _hooks = [
         hook(EVENT_SYSTEM_FOREGROUND)?,
         hook(EVENT_OBJECT_FOCUS)?,
@@ -217,41 +269,71 @@ fn run(slot: &Mutex<State>, ready: mpsc::SyncSender<u32>, notify: impl Fn()) -> 
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         ready.send(GetCurrentThreadId()).ok()?;
     }
-    let mut current = None;
+    let mut current: Option<Selection> = None;
     // SAFETY: 本线程独占消息循环，未注册任何跨线程直接回调。
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         // SAFETY: 只分发本线程队列中的有效消息。
         unsafe { DispatchMessageW(&msg) };
-        let pending = {
-            let state = slot.lock().unwrap();
+        let change = {
+            let mut state = slot.lock().unwrap();
             if state.closed {
                 break;
             }
-            state.pending.map(|id| (id, state.cursor))
+            state.change.take()
         };
-        if let Some(window) = CHANGED.take() {
-            let was_active = current.is_some();
-            if was_active {
-                // 查询新选区可能等待外部进程，先撤销旧令牌和未领取的正文。
-                slot.lock().unwrap().replace(None);
+        if let Some(change) = change {
+            let next = match change {
+                Change::Clear => None,
+                Change::Focus => current
+                    .as_ref()
+                    .and_then(|s| Selection::detect(&uia, s.window)),
+                Change::Select(window) => Selection::detect(&uia, HWND(window as _)),
+            };
+            let same = current
+                .as_ref()
+                .zip(next.as_ref())
+                .is_some_and(|(a, b)| a.same(&uia, b));
+            // SAFETY: 先分发查询期间到达的 WinEvent，再决定是否允许领取结果。
+            unsafe {
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
             }
-            current = Selection::detect(&uia, window);
-            if was_active || current.is_some() {
-                slot.lock()
-                    .unwrap()
-                    .replace(current.as_ref().map(|s| s.window));
+            let mut state = slot.lock().unwrap();
+            if state.superseded(change, same) {
+                continue;
+            }
+            if !same || state.token.is_none() {
+                let publish = matches!(change, Change::Select(_));
+                state.replace(next.as_ref().filter(|_| publish).map(|s| s.window));
+                drop(state);
+                let was_active = current.is_some();
+                current = next.filter(|_| publish);
+                if was_active || current.is_some() {
+                    notify();
+                }
+                continue;
+            }
+            if std::mem::take(&mut state.waiting) || state.reply.is_some() {
+                drop(state);
                 notify();
             }
-        } else if let (Some((id, resume)), Some(selection)) = (pending, &mut current) {
+        }
+        // 重复事件可能与取词共用一次唤醒，不能把待处理请求留到下一条消息。
+        let state = slot.lock().unwrap();
+        let pending = state.pending.map(|id| (id, state.cursor));
+        drop(state);
+        if let (Some((id, resume)), Some(selection)) = (pending, &mut current) {
             let reply = selection.read(&uia, id, resume, || {
                 let state = slot.lock().unwrap();
-                !state.closed && state.pending == Some(id) && CHANGED.get().is_none()
+                !state.closed && state.pending == Some(id) && !state.checking
             });
             // SAFETY: 先分发查询期间到达的 WinEvent，再决定是否允许领取结果。
             unsafe {
                 let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
             }
-            if CHANGED.get().is_none() && slot.lock().unwrap().complete(id, reply) {
+            // 读取本身也可能引出重复通知。先暂存成功结果，复核后交付，避免反复取词直到超时。
+            let mut state = slot.lock().unwrap();
+            if (reply.is_ok() || !state.checking) && state.complete(id, reply) && !state.checking {
+                drop(state);
                 notify();
             }
         }
@@ -277,6 +359,14 @@ mod tests {
             let id = state.pending.unwrap();
             let part = ("part".into(), Some(id));
             assert!(state.complete(id, Ok(part.clone())));
+            assert!(state.changed(Change::Select(1)));
+            assert!(!state.changed(Change::Focus));
+            assert_eq!(state.current(token), None);
+            assert_eq!(state.take(), None);
+            assert_eq!(state.cursor, cursor);
+            assert!(matches!(state.change.take(), Some(Change::Select(1))));
+            assert!(!state.superseded(Change::Select(1), true));
+            assert_eq!(state.current(token), Some(true));
             assert_eq!(state.take(), Some(Ok(part)));
             if cursor.is_some() {
                 assert!(!state.request(token, cursor));
@@ -304,11 +394,26 @@ mod tests {
         assert!(state.request(token, None));
         let next = state.pending;
         assert!(state.complete(next.unwrap(), Ok(("undelivered".into(), next))));
+        // 前台切走又切回，同一批的 Select 只能发布新令牌，不能恢复旧回执。
+        assert!(state.changed(Change::Clear));
+        assert!(!state.changed(Change::Select(1)));
+        assert_eq!(state.current(token), Some(false));
+        assert!(state.reply.is_none());
+        let change = state.change.take().unwrap();
+        assert!(!state.superseded(change, true));
         state.replace(window);
         assert!(state.reply.is_none() && !state.request(token, None));
         let token = state.token.unwrap();
         assert!(!state.request(token, next));
         assert!(state.request(token, None));
+        // 复核期间同窗焦点 A → B → A，B 的检测结果不能被最后一次事件吞掉。
+        assert!(state.complete(state.pending.unwrap(), Ok(("old".into(), None))));
+        assert!(state.changed(Change::Focus));
+        let focus = state.change.take().unwrap();
+        assert!(state.changed(Change::Focus));
+        assert!(state.superseded(focus, false));
+        assert_eq!(state.current(token), Some(false));
+        assert!(state.reply.is_none());
         state.replace(None);
         assert!(state.pending.is_none() && !state.request(token, None));
     }
