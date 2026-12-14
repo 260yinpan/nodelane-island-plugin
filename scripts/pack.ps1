@@ -19,6 +19,7 @@ $modules = [ordered]@{
     devices = @('devices')
     media = @('media')
     network = @('network')
+    nodeseek = @('http', 'json', 'nodeseek')
     privacy = @()
     resources = @('resources')
     timer = @()

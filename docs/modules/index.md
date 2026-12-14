@@ -7,6 +7,7 @@
 | [HTTP 请求与测试连接](http.md) | `island.http` |
 | [解析 JSON 和转义文本](http.md#json) | `island.json` |
 | [B 站响应与消息入口](http.md#b-站响应与消息入口) | `island.bilibili` |
+| [NodeSeek 登录与站内消息](nodeseek.md) | `island.nodeseek` |
 | [文本与进程](tools.md) | `island.utf8`、`island.process` |
 | [文本选区](selection.md) | `island.selection` |
 | [播放、音量与歌词](media.md) | `island.media` |

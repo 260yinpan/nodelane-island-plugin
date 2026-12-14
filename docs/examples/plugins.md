@@ -9,6 +9,7 @@
 | `devices` | `island/devices.dll` | 对同一设备消抖，只报告真实变化；电量未知时只显示连接结果 |
 | `media` | `island/media.dll` | 播控、翻页歌词和系统主音量 |
 | `network` | `island/network.dll` | 网速、外网查询、流量趋势 |
+| [`nodeseek`](nodeseek.md) | `island/http.dll`、`island/json.dll`、`island/nodeseek.dll` | 在专属窗口登录，分类查看提及、回复、私信和系统通知，按标题关键词监控新帖 |
 | `resources` | `island/resources.dll` | CPU、GPU、内存、磁盘可独立开关，全关后停止采样 |
 | `privacy` | 无 | 用 FFI 聚合传感器来源。隐藏应用名的设置也适用于预览 |
 | `timer` | 无 | 用 FFI 计时。到期后「再来一次」和关闭是两个动作 |
