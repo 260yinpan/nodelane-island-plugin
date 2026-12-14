@@ -403,7 +403,7 @@ fn previews_use_no_credentials_and_logout_ignores_late_callbacks() {
     }
     step(&host, "idle");
     let s = host.router().open_preferences("nodeseek").unwrap().unwrap();
-    assert!(s.action(account(&s, "独立浏览器", 0), None));
+    assert!(s.action(account(&s, "Edge WebView2", 0), None));
     account(&s, "完成登录", 1);
     step(&host, "opened login");
     step(&host, "timer 60000");
@@ -576,7 +576,7 @@ fn native_modules_load_and_reload_without_a_login_or_connection() {
     let wait_until_ready = |host: &PluginHost| {
         // 首次加载三个 DLL 不计入宿主的 300 ms 预览预算。
         let page = host.router().open_preferences("nodeseek").unwrap().unwrap();
-        account(&page, "独立浏览器", 0);
+        account(&page, "Edge WebView2", 0);
     };
     wait_until_ready(&host);
     preview::check(&host, "nodeseek", "inbox", "未读");

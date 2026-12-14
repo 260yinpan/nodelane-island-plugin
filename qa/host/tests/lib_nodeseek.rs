@@ -26,6 +26,8 @@ fn dll_validates_targets_and_releases_the_worker_on_close_and_unload() {
         assert(not ns.is_open())
         assert(not ns.open("../", "login"))
         assert(not ns.open(id, "login") and not ns.open(id, "verify"))
+        assert(not ns.request(id, "profile", function() end))
+        id = "v2:" .. id
         assert(not ns.authorization())
         assert(ns.retry_after("123") == 123000 and not ns.retry_after("a\nb"))
         assert(not ns.request(id, "posts", function() end))

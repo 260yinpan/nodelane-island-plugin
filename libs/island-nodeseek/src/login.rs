@@ -246,7 +246,7 @@ pub(super) struct Page {
 
 impl Page {
     pub(super) fn open(id: &str, url: &str, bridge: &Bridge) -> WinResult<Self> {
-        if !id.starts_with("v2:") || !bridge.opening() || !navigation(url) {
+        if !bridge.opening() || !navigation(url) {
             return Err(E_ACCESSDENIED.into());
         }
         CLOSED_WINDOW.set(false);

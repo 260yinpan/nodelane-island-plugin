@@ -24,7 +24,9 @@ const FILE: &str = "authorization";
 const REPARSE: u32 = 0x400;
 
 pub fn valid(id: &str) -> bool {
-    let id = id.strip_prefix("v2:").unwrap_or(id);
+    let Some(id) = id.strip_prefix("v2:") else {
+        return false;
+    };
     id.len() == 36
         && id.bytes().enumerate().all(|(i, ch)| {
             if matches!(i, 8 | 13 | 18 | 23) {
@@ -43,26 +45,19 @@ fn local(path: &Path) -> bool {
 enum Access {
     Existing,
     Create,
-    Clear,
 }
 
 fn directory(id: &str, access: Access) -> Result<PathBuf> {
     if !valid(id) {
         return Err(UNAVAILABLE);
     }
-    let leaf = if id.starts_with("v2:") {
-        let mut hash = [0u8; 32];
-        // SAFETY: 系统提供 SHA-256 伪句柄，输入和摘要均在调用期间有效。
-        unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, id.as_bytes(), &mut hash) }
-            .ok()
-            .map_err(|_| UNAVAILABLE)?;
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        URL_SAFE_NO_PAD.encode(hash)
-    } else if matches!(access, Access::Clear) {
-        id.to_owned()
-    } else {
-        return Err("unauthorized");
-    };
+    let mut hash = [0u8; 32];
+    // SAFETY: 系统提供 SHA-256 伪句柄，输入和摘要均在调用期间有效。
+    unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, id.as_bytes(), &mut hash) }
+        .ok()
+        .map_err(|_| UNAVAILABLE)?;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let leaf = URL_SAFE_NO_PAD.encode(hash);
     let create = matches!(access, Access::Create);
     let mut path = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -165,7 +160,7 @@ impl Grant {
 }
 
 fn protect(id: &str, bytes: &[u8], seal: bool) -> Result<Vec<u8>> {
-    if !id.starts_with("v2:") || !valid(id) || bytes.is_empty() || bytes.len() > MAX_BLOB {
+    if !valid(id) || bytes.is_empty() || bytes.len() > MAX_BLOB {
         return Err(UNAVAILABLE);
     }
     let input = |s: &[u8]| CRYPT_INTEGER_BLOB {
@@ -279,10 +274,8 @@ fn remove(path: &Path) -> Result<()> {
 }
 
 pub fn clear(id: &str) -> Result<()> {
-    let dir = directory(id, Access::Clear)?;
-    if id.starts_with("v2:") {
-        remove(&dir.join(FILE))?;
-    }
+    let dir = directory(id, Access::Existing)?;
+    remove(&dir.join(FILE))?;
     // 仅删除用户指定的专属目录，不枚举其他配置和浏览器。
     match fs::remove_dir_all(dir) {
         Ok(()) => Ok(()),
@@ -298,8 +291,8 @@ pub(crate) mod tests {
     pub(crate) fn check_storage(id: &str) {
         assert!(!local(Path::new(r"\\example.invalid\share")));
         let guid = id.strip_prefix("v2:").unwrap();
-        assert_eq!(directory(guid, Access::Existing), Err("unauthorized"));
-        assert_eq!(directory(guid, Access::Create), Err("unauthorized"));
+        assert!(directory(guid, Access::Create).is_err());
+        assert!(clear(guid).is_err());
         let dir = directory(id, Access::Create).unwrap();
         assert!(!dir.to_string_lossy().contains(id));
         let file = dir.join(FILE);

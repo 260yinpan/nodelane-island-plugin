@@ -3,11 +3,11 @@
 @id          nodeseek
 @name        NodeSeek
 @description 在专属网页登录，接收提及、回复、私信、系统通知和标题命中关键词的新帖
-@version     0.1.3
+@version     0.1.4
 @author      Island
 @api         1
 @min_host    0.2.0
-@icon        Bell
+@icon        nodeseek.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==
@@ -580,9 +580,10 @@ local function logout(ctx)
     end
     clearing, notice = true, "正在清除专用会话和网页资料…"
     show_page()
-    request("logout", function(ok)
+    request("logout", function(ok, err)
         ns.close()
-        if not ok then
+        -- 无效标识没有可访问的会话目录，只移除用户明确要求清除的凭据槽。
+        if not ok and err ~= "invalid" then
             clearing = "retry"
             notice = marked and "清除未完成，请重试退出并清除" or "清除失败，关闭或重载可能恢复原会话，请先重试"
             return show_page()
@@ -605,7 +606,7 @@ island.preferences { mount = function(ctx)
         local clear = profile and prefs.action { label = "退出并清除", style = "destructive", loading = clearing == true,
             on_click = function() logout(ctx) end } or nil
         local info = notice or (state and "已登录，正在通过 HTTP 同步。"
-            or "使用独立浏览器登录 NodeSeek。点「完成登录并允许同步」后，插件才会同步消息和新帖。")
+            or "使用独立的 Edge WebView2 窗口登录 NodeSeek。点「完成登录并允许同步」后，插件才会同步消息和新帖。")
         return prefs.page { tabs = {{ id = "account", title = "社区消息", children = {
             prefs.section { title = state and state.name or "NodeSeek", description = info,
                 actions = clearing and { clear } or { login_action, clear }, children = {

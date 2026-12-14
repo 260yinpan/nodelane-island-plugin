@@ -66,10 +66,7 @@ fn run(id: &str) {
         job
     };
 
-    let (w, rx) = worker(id);
-    assert_eq!(call(&w, &rx, "profile"), Err(("unauthorized", None)));
-    assert_eq!(call(&w, &rx, "logout"), Ok("{}".into()));
-    w.stop();
+    assert!(!session::valid(id));
     let profile = format!("v2:{id}");
     session::tests::check_storage(&profile);
     let (w, rx) = worker(&profile);
@@ -213,7 +210,7 @@ fn run(id: &str) {
 fn native_sync_and_cleanup_spawn_no_browser() {
     const TEST: &str = "ISLAND_NODESEEK_HTTP_TEST";
     if let Ok(id) = std::env::var(TEST) {
-        assert!(session::valid(&id));
+        assert!(session::valid(&format!("v2:{id}")));
         assert_eq!(
             std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap(),
             std::env::temp_dir().join(&id)
@@ -229,7 +226,7 @@ fn native_sync_and_cleanup_spawn_no_browser() {
         .env("LOCALAPPDATA", &dir)
         .status()
         .unwrap();
-    assert!(session::valid(&id) && dir.parent() == Some(std::env::temp_dir().as_path()));
+    assert_eq!(dir.parent(), Some(std::env::temp_dir().as_path()));
     std::fs::remove_dir_all(dir).unwrap();
     assert!(status.success());
 }
