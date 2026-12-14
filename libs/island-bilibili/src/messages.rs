@@ -49,11 +49,14 @@ fn text<'a>(fields: &[&'a Value]) -> &'a str {
         .unwrap_or("")
 }
 
-pub(super) fn profile(lua: Lua, user: &Value) {
-    let face = text(&[&user["avatar"], &user["face"]]);
+fn avatar(lua: Lua, face: &str) {
     if !face.is_empty() && face.len() <= 512 && !face.contains(char::is_control) {
         field(lua, c"face", face);
     }
+}
+
+pub(super) fn profile(lua: Lua, user: &Value) {
+    avatar(lua, text(&[&user["avatar"], &user["face"]]));
     // 导航、名片与消息的会员字段不同。仅凭会员类型不能判断是否仍在有效期内。
     let vip = &user["vip"];
     let number = |values: &[&Value]| values.iter().find_map(|v| v.as_u64());
@@ -110,6 +113,20 @@ fn message(lua: Lua, source: &str, v: &Value) -> Option<()> {
             let seq = id(&v["max_seqno"]).or_else(|| id(&v["last_msg"]["msg_seqno"]))?;
             field(lua, c"mid", &mid);
             field(lua, c"seq", &seq);
+            // 类型 0 是普通用户。系统会话即使资料暂缺，也不能把对端 ID 当作普通 UID 查名片。
+            let account = &v["account_info"];
+            if v["system_msg_type"]
+                .as_u64()
+                .map_or(account.is_object(), |kind| kind != 0)
+            {
+                lua.table(2);
+                let name = clean(text(&[&account["name"]]), 50);
+                if !name.is_empty() {
+                    field(lua, c"author", &name);
+                }
+                avatar(lua, text(&[&account["pic_url"]]));
+                lua.set(c"account");
+            }
             if let Some(url) = super::links::target(source, v) {
                 field(lua, c"target", &url);
             }

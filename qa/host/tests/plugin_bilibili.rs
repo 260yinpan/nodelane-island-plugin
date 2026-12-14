@@ -82,7 +82,8 @@ island.on("step", function(input)
 end)
 return { request_async = function(req, callback)
     local id = req.url:match("^[^?]+"):match("[^/]+$")
-    if id == "generate" or id == "poll" or req.url:find("hdslb", 1, true) then
+    if id == "generate" or id == "poll" or req.url:match("^https://i%d+%.hdslb%.com/bfs/")
+        or req.url:match("^https://message%.biliimg%.com/bfs/im/") then
         assert(not req.headers.Cookie)
     else
         assert(not req.url:find("update_cursor") and not req.url:find("update_ack"))
@@ -505,7 +506,11 @@ fn sender_photos_vip_and_links_recover_without_losing_a_delayed_dm() {
         &step(&host, "opened https://www.bilibili.com/video/BV123#reply85"),
         "6 条未读消息",
     );
-    let changed = SESSION.replace("0993", "0994");
+    // 普通会话仍以用户名片为准，忽略误带的系统会话字段。
+    let changed = SESSION.replace("0993", "0994").replace(
+        r#""last_msg""#,
+        r#""system_msg_type":0,"account_info":{"name":"误带的名称"},"last_msg""#,
+    );
     step(&host, "tick 60");
     lists(&host, &[&mention, &changed]);
     step(&host, "absent cards");
@@ -539,6 +544,97 @@ fn sender_photos_vip_and_links_recover_without_losing_a_delayed_dm() {
         &host,
         "opened https://message.bilibili.com/#/whisper/mid123",
     );
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+#[test]
+fn system_dm_uses_session_profile_and_repairs_saved_rows_without_replaying() {
+    let f = signed_in();
+    let mut host = f.start();
+    step(&host, NAV);
+    step(&host, FEED);
+    step(
+        &host,
+        &DM.replace("unfollow_unread\":2", "unfollow_unread\":1"),
+    );
+    lists(
+        &host,
+        &[&SESSION.replace("unread_count\":0", "unread_count\":2")],
+    );
+    step(
+        &host,
+        r#"fetch_session_msgs {"code":0,"data":{"messages":[
+        {"sender_uid":123,"timestamp":1699999999,"msg_seqno":9007199254740993,"content":{"title":"社区公告"}},
+        {"sender_uid":123,"timestamp":1699999998,"msg_seqno":9007199254740992,"content":{"title":"社区活动"}}
+    ]}}"#,
+    );
+    // 旧版可能按同号 UID 查到普通用户的名片；系统会话缺字段时不能沿用这份资料。
+    step(
+        &host,
+        r#"cards {"code":0,"data":{"123":{"name":"同号用户","face":"//i0.hdslb.com/bfs/face/user.png","vip":true}}}"#,
+    );
+    let old = snapshot(&step(&host, "user.png@128w_128h_1c.jpg png"), "•  同号用户");
+    assert!(photo(&old, 1) && has(&old, "大会员"));
+    click(&host, &old, "whisper");
+    let first = snapshot(&step(&host, "absent unread"), "同号用户");
+    assert!(has(&first, "社区公告") && has(&first, "私信 · 1 条未读"));
+    click(&host, &first, "back");
+    step(&host, "tick 60");
+    let missing = SESSION.replace(r#""last_msg""#, r#""system_msg_type":5,"last_msg""#);
+    let fallback = snapshot(&lists(&host, &[&missing]), "•  UID 123");
+    assert!(!photo(&fallback, 1) && !has(&fallback, "大会员"));
+    step(&host, "tick 60");
+
+    // 会话序号没变，单凭会话资料修复一条已读和一条未读，不重拉正文、不重复提醒。
+    let community = r#"get_sessions {"code":0,"data":{"session_list":[{
+        "talker_id":123,"session_type":1,"system_msg_type":5,"unread_count":0,"max_seqno":9007199254740993,
+        "account_info":{"name":"社区中心","pic_url":"//i0.hdslb.com/bfs/im/community.png"}
+    }]}}"#;
+    let repair = lists(&host, &[community]);
+    step(&host, "absent fetch_session_msgs");
+    step(&host, "absent cards");
+    assert!(!repair.iter().any(|c| matches!(c, HostCommand::Alert(_))));
+    let home = snapshot(&repair, "4 条未读消息");
+    assert!(has(&home, "社区中心") && has(&home, "•  社区中心"));
+    let avatar = "community.png@128w_128h_1c.jpg png";
+    assert!(photo(&snapshot(&step(&host, avatar), "社区中心"), 1));
+    step(&host, "tick 60");
+    let untrusted = community.replace("i0.hdslb.com", "message.biliimg.com.example.invalid");
+    assert!(lists(&host, &[&untrusted]).is_empty());
+    step(&host, "absent community.png@128w_128h_1c.jpg");
+
+    // 重新登录后即使会话不在首屏，也能从本机存档还原资料。
+    relogin(&mut host);
+    step(&host, NAV);
+    step(&host, FEED);
+    step(
+        &host,
+        r#"single_unread {"code":0,"data":{"follow_unread":0,"unfollow_unread":0}}"#,
+    );
+    lists(&host, &[]);
+    let restored = snapshot(&step(&host, avatar), "4 条未读消息");
+    assert!(has(&restored, "社区中心") && has(&restored, "•  社区中心"));
+
+    step(&host, "tick 60");
+    let new = community.replace("0993", "0994").replace(
+        "//i0.hdslb.com/bfs/im/community.png",
+        "http://message.biliimg.com/bfs/im/new.png",
+    );
+    lists(&host, &[&new]);
+    let added = step(
+        &host,
+        r#"fetch_session_msgs {"code":0,"data":{"messages":[
+        {"sender_uid":123,"timestamp":1700000240,"msg_seqno":9007199254740994,"content":{"title":"新活动"}}
+    ]}}"#,
+    );
+    step(&host, "absent cards");
+    let (_, view) = alert(&added, "whisper");
+    assert!(has(&view, "社区中心") && has(&view, "新活动") && !has(&view, "大会员"));
+    let loaded = step(&host, "new.png@128w_128h_1c.jpg png");
+    assert!(photo(&alert(&loaded, "whisper").1, 1));
+    click(&host, &snapshot(&loaded, "5 条未读消息"), "whisper");
+    let detail = snapshot(&step(&host, "absent cards"), "社区中心");
+    assert!(photo(&detail, 1) && has(&detail, "进入会话"));
     assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
 }
 

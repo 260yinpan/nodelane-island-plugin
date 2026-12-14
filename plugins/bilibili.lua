@@ -3,7 +3,7 @@
 @id          bilibili
 @name        哔哩哔哩
 @description 扫码登录 B 站，查看通知详情、本机未读与每日签到
-@version     0.1.3
+@version     0.1.4
 @author      Island
 @api         1
 @icon        Mail
@@ -57,8 +57,11 @@ local small, large = avatar(noface, 22, "avatar"), avatar(noface, 56, "avatar")
 
 local function image_url(face)
     -- 只加载 B 站图片域；协议相对地址和旧 HTTP 地址均强制使用 HTTPS。
-    local path = face and face:gsub("^https?:", ""):match("^//(i%d+%.hdslb%.com/bfs/[%w/_.%-]+)$")
-    if path and not path:find("/member/noface.jpg", 1, true) then
+    if not face then return end
+    local url = face:gsub("^https?:", "")
+    local path = url:match("^//(i%d+%.hdslb%.com/bfs/[%w/_.%-]+)$")
+        or url:match("^//(message%.biliimg%.com/bfs/im/[%w_.%-]+)$")
+    if path and not path:find("..", 1, true) and not path:find("/member/noface.jpg", 1, true) then
         return "https://" .. path .. "@128w_128h_1c.jpg"
     end
 end
@@ -716,6 +719,16 @@ local function merge(item, rows, fresh)
         if old.unread then box.extra = box.extra + 1 end
         if s.current == old then s.focus, s.current = nil, nil end
     end
+    -- 系统私信按会话补齐新旧记录。序号未变也能修复历史，不重发提醒或改动已读状态。
+    if box.accounts then
+        for _, row in ipairs(box) do
+            local account = box.accounts[row.mid]
+            if account and (row.author ~= account.author or row.face ~= account.face or row.vip == 1) then
+                row.author, row.face, row.vip = account.author, account.face, 0
+                changed = true
+            end
+        end
+    end
     if #incoming > 0 or (initial and base > 0) then box.saved = now; return true end
     return changed
 end
@@ -723,11 +736,18 @@ end
 -- 会话首屏只给最后一条。用每个对端的序列号取回两次同步之间的私信，不发已读回执。
 local function private_messages(list, done)
     local box, tasks, rows = s.boxes.whisper, {}, {}
-    local prev, seq = box.seq, {}
+    local prev, seq, accounts = box.seq, {}, {}
     local failed = false
     for _, chat in ipairs(list) do
         local mid = chat.mid
         seq[mid] = chat.seq
+        if chat.account then
+            -- 旧存档可能混入同号用户的名片，缺字段时只复用上一轮确认过的系统资料。
+            local account, prior = chat.account, box.accounts and box.accounts[mid]
+            account.author = account.author or (prior and prior.author) or "UID " .. mid
+            if not image_url(account.face) then account.face = prior and prior.face end
+            accounts[mid] = account
+        end
         -- 已成功的游标是十进制串，启动回填失败则暂存待补条数，不能把重试当成新私信。
         local last = prev and prev[mid]
         local pending = type(last) == "number" and last or 0
@@ -759,17 +779,18 @@ local function private_messages(list, done)
             end }
         elseif last then seq[mid] = last end
     end
-    batch(tasks, function() done(rows, failed, seq) end)
+    batch(tasks, function() done(rows, failed, seq, accounts) end)
 end
 
--- 提及和回复可能只带部分资料，私信只有 UID。同一发送者在各类通知中共用一次名片查询。
-local function profiles(results, done)
+-- 普通用户共用名片查询。系统会话的对端 ID 不代表同号用户，不能混用昵称、头像和会员状态。
+local function profiles(results, accounts, done)
     local ids, waiting = {}, {}
     for _, key in ipairs({ "whisper", "at", "reply" }) do
         local box = s.boxes[key]
         for _, row in ipairs(results[key] or {}) do
             local mid = row.mid
-            if mid and (not image_url(row.face) or row.vip == nil) and not (box.head and box.head[row.id])
+            if mid and not (key == "whisper" and accounts[mid])
+                and (not image_url(row.face) or row.vip == nil) and not (box.head and box.head[row.id])
                 and (box.seen or box.unknown or (s.base[key] or 0) > 0 or timestamp(row) >= box.since) then
                 if not waiting[mid] and #ids < 100 then ids[#ids + 1], waiting[mid] = mid, {} end
                 if waiting[mid] then table.insert(waiting[mid], row) end
@@ -860,11 +881,11 @@ function sync(manual)
         end
     end
     batch(tasks, function()
-        local function complete(rows, partial, seq)
+        local function complete(rows, partial, seq, accounts)
             results.whisper = rows
-            profiles(results, function()
+            profiles(results, accounts, function()
                 -- 名片请求可能被设置变更取消，直到正文交给 merge 才推进会话游标。
-                if seq then s.boxes.whisper.seq = seq end
+                if seq then s.boxes.whisper.seq, s.boxes.whisper.accounts = seq, accounts end
                 finish(partial)
             end)
         end

@@ -26,6 +26,7 @@
 ---@field time integer # 最新消息时间，缺失为 0。
 ---@field unread integer # 仅在启动时用于取回历史消息，最多 100。
 ---@field target string # 私信会话地址。
+---@field account? { author?: string, face?: string } # 系统会话专属资料；存在时不按普通用户查名片。
 
 ---@class IslandBilibiliReply: IslandBilibiliProfile
 ---@field code integer # API 状态。非零时没有其他字段。
