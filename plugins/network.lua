@@ -3,7 +3,7 @@
 @id          network
 @name        网络速度
 @description 主接口网速、出口 IP 与国家或地区、近 24 小时和累计流量
-@version     0.2.1
+@version     0.2.2
 @author      Island
 @api         1
 @min_host    0.4.0

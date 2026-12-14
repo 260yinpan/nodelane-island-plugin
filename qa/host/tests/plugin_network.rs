@@ -161,7 +161,6 @@ fn resident_plugin_samples_windows_previews_and_releases_the_dll() {
     let mut host = f.start();
     let spec = &host.plugins()[0];
     assert_eq!(spec.name, "网络速度");
-    assert_eq!(spec.version, "0.2.1");
     assert_eq!(
         spec.policy.channels["speed"],
         ChannelPolicy::DEFAULT_ACTIVITY

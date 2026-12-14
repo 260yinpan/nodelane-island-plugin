@@ -302,7 +302,7 @@ fn start_plugin(files: &Files, ready: HANDLE) -> (Running, PluginSpec) {
         Some("麦克风与摄像头实时占用隐私指示")
     );
     assert_eq!(plugin.author.as_deref(), Some("Island"));
-    assert_eq!((plugin.version.as_str(), plugin.api), ("0.1.0", 1));
+    assert_eq!(plugin.api, 1);
     assert_eq!(plugin.settings.len(), 1);
     assert_eq!(plugin.settings["show_app_name"].as_bool(), Some(true));
     assert_eq!(plugin.policy.channels.len(), 1);

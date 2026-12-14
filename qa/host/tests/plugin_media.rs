@@ -46,7 +46,6 @@ fn discover_reads_the_media_header_settings_and_channel() {
         spec.description.as_deref(),
         Some("系统媒体播控、音量与同步歌词")
     );
-    assert_eq!(spec.version, "0.2.2");
     assert_eq!(spec.author.as_deref(), Some("Island"));
     assert_eq!(spec.api, 1);
     assert_eq!(

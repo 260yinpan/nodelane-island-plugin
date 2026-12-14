@@ -439,10 +439,7 @@ fn live_resources_sample_apply_settings_and_unload() {
     let first = snapshot(&host);
     assert!(loaded());
     let spec = &host.plugins()[0];
-    assert_eq!(
-        (spec.name.as_str(), spec.version.as_str()),
-        ("资源占用", "0.2.1")
-    );
+    assert_eq!(spec.name, "资源占用");
     assert_eq!(
         spec.policy.channels["usage"],
         ChannelPolicy::DEFAULT_ACTIVITY

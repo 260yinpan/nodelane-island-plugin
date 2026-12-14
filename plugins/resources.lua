@@ -3,7 +3,7 @@
 @id          resources
 @name        资源占用
 @description 查看 CPU、GPU、内存和磁盘负载、各逻辑处理器频率及高占用进程
-@version     0.2.1
+@version     0.2.2
 @author      Island
 @api         1
 @icon        

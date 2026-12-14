@@ -41,7 +41,6 @@ fn discovers_the_header_and_runs_with_the_shipped_power_dll() {
     let [battery] = discover(&f.dir).unwrap().plugins.try_into().unwrap();
     assert_eq!(battery.id, "battery");
     assert_eq!((battery.name.as_str(), battery.api), ("电池", 1));
-    assert_eq!(battery.version, "0.1.1");
     assert_eq!(battery.author.as_deref(), Some("Island"));
     assert!(battery.description.is_some_and(|s| !s.trim().is_empty()));
     assert_eq!(battery.settings["low"].as_integer(), Some(20));

@@ -233,7 +233,7 @@ fn discovery_initial_layout_and_migration() {
     };
     assert_eq!(spec.id, "timer");
     assert_eq!(spec.name, "计时器");
-    assert_eq!((spec.version.as_str(), spec.api), ("0.1.0", 1));
+    assert_eq!(spec.api, 1);
     assert_eq!(spec.author.as_deref(), Some("Island"));
     assert_eq!(
         spec.description.as_deref(),

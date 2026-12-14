@@ -91,6 +91,26 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
             format!("{}-{}.island", r.id, r.version)
         );
         assert_eq!(package::incompatibility(r.api, r.min_host.as_deref()), None);
+        // 用本地原图核对线上取回并签入包的字节，防止误用其他插件或旧版本的截图。
+        let store = source.join(format!("{}.store", r.id));
+        assert_eq!(
+            r.store.icon.as_ref().unwrap().sha256,
+            package::sha256(&fs::read(store.join("icon.png"))?)
+        );
+        let [shot] = r.store.screenshots.as_slice() else {
+            panic!("{} 缺少展开截图或数量不符", r.id);
+        };
+        assert_eq!(
+            shot.url,
+            format!(
+                "https://island.nodelane.net/store/{}/{}/expanded.png",
+                r.id, r.version
+            )
+        );
+        assert_eq!(
+            shot.sha256,
+            package::sha256(&fs::read(store.join("expanded.png"))?)
+        );
         let release = managed::Release {
             id: r.id.clone(),
             version: r.version.clone(),

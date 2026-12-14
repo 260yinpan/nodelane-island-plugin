@@ -1,12 +1,14 @@
 ﻿#Requires -Version 5.1
 param(
-    [Parameter(Mandatory)][string]$Key,
+    [string]$Key,
+    [string[]]$Only,
     [string]$Cli = "$PSScriptRoot\..\..\island\target\release\island-cli.exe"
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$Key = (Get-Item -LiteralPath $Key).FullName
+$sign = @()
+if ($Key) { $sign = '--key', (Get-Item -LiteralPath $Key).FullName }
 $Cli = (Get-Item -LiteralPath $Cli).FullName
 $root = (Get-Item "$PSScriptRoot\..").FullName
 $target = Join-Path $root 'target'
@@ -27,6 +29,11 @@ $modules = [ordered]@{
     weather = @('http', 'json')
 }
 
+# 分批沿用原签名身份，避免更新后无法读取已保存的插件凭据。
+if (!$Only) { $Only = $modules.Keys }
+foreach ($id in $Only) {
+    if ($id -cnotin $modules.Keys) { throw "未知插件：$id" }
+}
 $flags = $env:CARGO_ENCODED_RUSTFLAGS
 $link = $env:_LINK_
 Push-Location -LiteralPath $root
@@ -37,16 +44,18 @@ try {
     cargo build --workspace --release --locked --target-dir $target --target x86_64-pc-windows-msvc
     if ($LASTEXITCODE) { throw '原生模块构建失败' }
     [void][IO.Directory]::CreateDirectory($output)
-    foreach ($id in $modules.Keys) {
+    foreach ($id in $Only) {
         $dir = Join-Path $stage $id
         [void][IO.Directory]::CreateDirectory($dir)
         Copy-Item -LiteralPath "plugins\$id.lua" -Destination "$dir\init.lua"
+        # CLI 从入口目录的同级读取商店资料，不能把图片放入运行时 ZIP。
+        Copy-Item -LiteralPath "plugins\$id.store" -Destination "$dir.store" -Recurse
         foreach ($name in $modules[$id]) {
             [void][IO.Directory]::CreateDirectory("$dir\island")
             Copy-Item -LiteralPath "$target\x86_64-pc-windows-msvc\release\island_$name.dll" -Destination "$dir\island\$name.dll"
         }
         $file = "$stage\$id.island"
-        & $Cli pack $dir --key $Key --output $file
+        & $Cli pack $dir @sign --output $file
         if ($LASTEXITCODE) { throw "$id 打包失败" }
         $filename = & $Cli verify $file
         if ($LASTEXITCODE -or $filename -notmatch "^$id-\d+\.\d+\.\d+\.island$") { throw "$id 校验失败" }

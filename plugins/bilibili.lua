@@ -3,7 +3,7 @@
 @id          bilibili
 @name        哔哩哔哩
 @description 扫码登录 B 站，查看通知详情、本机未读与每日签到
-@version     0.1.4
+@version     0.1.5
 @author      Island
 @api         1
 @icon        Mail

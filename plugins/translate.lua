@@ -3,7 +3,7 @@
 @id          translate
 @name        划词翻译
 @description 选中文字后点击光标旁的「译」，将选区发送给所选翻译服务
-@version     0.1.2
+@version     0.1.3
 @author      Island
 @api         1
 @min_host    0.3.0

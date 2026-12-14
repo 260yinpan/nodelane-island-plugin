@@ -3,7 +3,7 @@
 @id          timer
 @name        计时器
 @description 常驻倒计时、预设切换、快捷加时与到期提醒
-@version     0.1.0
+@version     0.1.1
 @author      Island
 @api         1
 @icon        Timer

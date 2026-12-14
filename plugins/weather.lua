@@ -3,7 +3,7 @@
 @id          weather
 @name        天气
 @description 切换关注的城市，查看天气、体感、逐时气温与降水预报
-@version     0.1.2
+@version     0.1.3
 @author      Island
 @api         1
 @min_host    0.3.0

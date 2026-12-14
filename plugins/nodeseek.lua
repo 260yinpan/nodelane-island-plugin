@@ -3,7 +3,7 @@
 @id          nodeseek
 @name        NodeSeek
 @description 在专属网页登录，接收提及、回复、私信、系统通知和标题命中关键词的新帖
-@version     0.1.2
+@version     0.1.3
 @author      Island
 @api         1
 @min_host    0.2.0

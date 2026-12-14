@@ -3,7 +3,7 @@
 @id          devices
 @name        设备连接
 @description 蓝牙与音频外设连接、断开提示
-@version     0.1.1
+@version     0.1.2
 @author      Island
 @api         1
 @icon        Headphones

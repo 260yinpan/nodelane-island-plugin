@@ -3,7 +3,7 @@
 @id          battery
 @name        电池
 @description 电量按需指示与充电、低电量、电量告急分级提醒
-@version     0.1.1
+@version     0.1.2
 @author      Island
 @api         1
 @icon        Battery
