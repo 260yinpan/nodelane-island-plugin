@@ -26,8 +26,13 @@ Copy-Item .\target\release\island_media.dll "$entry\island\media.dll"
 
 - `island.utf8` 提供 Lua 5.3 的 `charpattern`、`char`、`codes`、`codepoint`、`len` 和 `offset`。位置从第一个字节起按 1 计数，负数从末尾倒数。区间按字符的起始字节选取。`len` 遇到非法编码时返回 `nil, 首个出错字节的位置`。
 - `island.http.request { url=..., method=..., headers=..., body=..., timeout_ms=... }` 同步访问 HTTP 或 HTTPS。默认方法为 `GET`，整次请求（含响应体读取）的默认超时为 10000 ms。`get(url, opts?)` 和 `post(url, body?, opts?)` 接受相同的请求头和超时选项。请求体和响应体均为字节串。收到响应即返回 `{ status, body, headers }`，包括 4xx、5xx。响应头以小写名称索引，同名取最后一个值。网络失败返回 `nil, err`，参数类型错误触发 Lua 错误。
+  - **所有 HTTP 接口都不自动跟随重定向**，包括同源跳转。3xx 原样返回，目标地址见 `reply.headers.location`。需要继续时由调用方校验目标协议、主机和端口，再创建新请求。不要向其他来源复制 `Authorization`、`X-Api-Key`、`Cookie` 或含凭据的请求体。
+- `island.http.request_async(opts, callback)` 接受与 `request` 相同的参数，立即返回 `cancel` 函数。完成后由原插件线程调用一次 `callback(reply, nil)` 或 `callback(nil, err)`；超时错误为 `"timeout"`。缺少宿主事件或计时器能力、工作线程启动失败或本模块已有 8 个待处理请求时返回 `nil, err`，不回调。单个异步响应体上限为 8 MiB，超限按失败回调。
+  - `cancel()` 可重复调用，会中止 WinHTTP 请求并丢弃尚未分发的结果。偏好页在 `close` 中调用它，重试前也要取消上一项，见[测试连接](examples.md#在偏好页测试连接)。插件卸载时模块自动取消并回收线程。取消不能撤回服务端已收到的操作。
+  - `island.http.ready` 是模块内部的空唤醒事件，不含 URL、请求头、响应或凭据。只有回调收到结果。回调出错时只报告固定摘要；插件也不要把敏感内容写入日志或页面。
+  - 工作线程只尝试投递一次就退出。投递可能被拒绝，已入队的事件也可能被淘汰。为避免结果占住槽位，有待处理请求时本模块共用一个 `island.after(500, ...)` 计时器，每秒至多额外检查两次。正常唤醒立即处理；全部完成、取消或卸载时撤销计时器，空闲时不唤醒。
 - `island.process.run(cmd, opts?)` 启动进程时不创建控制台。传入 `{ prog, arg1, ... }` 时每项作为一个原样参数。传入字符串时按 Windows 命令行解析。需要 shell 内置命令时显式运行 `cmd.exe`。可设置 `cwd`、覆盖继承环境的 `env`、字节串 `stdin` 与 `timeout_ms`（默认 10000）。结果为 `{ ok, code, stdout, stderr }`，后两项保留原始字节，`ok` 表示退出码为零。超时终止本次调用的进程树并返回 `nil, "timeout"`，其他启动或 I/O 错误返回 `nil, err`。
-- `island.process.spawn(cmd, opts?)` 接受相同的命令、工作目录、环境和标准输入。创建子进程后即返回 `{ pid = ... }`，启动失败返回 `nil, err`。`http` 和 `process.run` 在插件线程上成对调用 ABI 2 的 `busy_begin` / `busy_end`，覆盖等待期间的成功与失败路径。
+- `island.process.spawn(cmd, opts?)` 接受相同的命令、工作目录、环境和标准输入。创建子进程后即返回 `{ pid = ... }`，启动失败返回 `nil, err`。同步 HTTP 请求和 `process.run` 在插件线程上成对调用 ABI 2 的 `busy_begin` / `busy_end`，覆盖等待期间的成功与失败路径。
 
 ## 系统状态与订阅
 
@@ -63,7 +68,7 @@ island.on("unload", function() watch:cancel() end)
 
 | 模块 | 分组 | 来源 | 备注 |
 |---|---|---|---|
-| `island.http` | 通用 | WinHTTP | 同步请求，默认超时 10 s，阻塞期间调用 `busy_begin/end` 暂停看门狗 |
+| `island.http` | 通用 | WinHTTP | 同步请求与可取消的异步请求，默认超时 10 s；仅同步等待暂停看门狗 |
 | `island.process` | 通用 | `CreateProcessW` | 无控制台窗口，代替 `os.execute` |
 | `island.utf8` | 通用 | Rust `str` / `char` | LuaJIT 无内置 `utf8` |
 | `island.media` | 系统状态 | GSMTC、Core Audio、Windows.Web.Http | 曲目、封面、进度、播控、系统主音量、输出电平、在线歌词 |

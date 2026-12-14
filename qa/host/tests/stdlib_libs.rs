@@ -1,4 +1,6 @@
 //! 按插件的实际调用方式，通过 LuaJIT 的 C 加载器加载模块。
+#[path = "stdlib_libs/http_async.rs"]
+mod http_async;
 #[path = "common/modules.rs"]
 mod modules;
 #[path = "common/native.rs"]
@@ -12,10 +14,11 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    os::windows::io::{BorrowedHandle, OwnedHandle},
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -42,6 +45,7 @@ struct IslandApi {
 struct Host {
     begin: AtomicUsize,
     end: AtomicUsize,
+    rejected: OnceLock<mpsc::Sender<OwnedHandle>>,
     events: mpsc::Sender<(String, Option<Vec<u8>>)>,
 }
 
@@ -52,6 +56,16 @@ fn host<'a>(plugin: u64) -> &'a Host {
 }
 
 extern "C" fn post(plugin: u64, event: *const c_char, payload: *const c_char, len: usize) -> c_int {
+    if let Some(rejected) = host(plugin).rejected.get() {
+        // SAFETY: 在调用线程内复制当前线程伪句柄，供测试在分发任何回调前验证线程已退出。
+        let thread = unsafe {
+            BorrowedHandle::borrow_raw(windows::Win32::System::Threading::GetCurrentThread().0)
+        };
+        if let Ok(handle) = thread.try_clone_to_owned() {
+            let _ = rejected.send(handle);
+        }
+        return -1;
+    }
     // SAFETY: island.h requires a terminated event and len readable bytes for a non-null payload.
     let (event, payload) = unsafe {
         let event = CStr::from_ptr(event).to_string_lossy().into_owned();
@@ -102,6 +116,7 @@ impl Fixture {
         let host = Arc::new(Host {
             begin: 0.into(),
             end: 0.into(),
+            rejected: OnceLock::new(),
             events: tx,
         });
         let handle = Arc::as_ptr(&host) as usize;
@@ -501,6 +516,8 @@ fn standalone_modules_and_short_host_tables() -> Result {
         p = require "island.process"
         local r, err = http.get("file:///unused")
         assert(r == nil and type(err) == "string")
+        local cancel, reason = http.request_async({url="http://unused"}, function() end)
+        assert(cancel == nil and reason == "missing Island native API")
         local child = assert(p.run {"cmd.exe", "/d", "/c", "exit 17"})
         assert(child.code == 17 and not child.ok)
         island = saved

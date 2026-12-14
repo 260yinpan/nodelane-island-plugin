@@ -1,6 +1,7 @@
-//! Synchronous WinHTTP requests on the calling plugin thread.
+//! 同步与可取消的异步请求共用 WinHTTP 传输和 Lua 编解码。
 
 mod lua;
+mod worker;
 
 use lua::{Argument, BusyGuard, Lua, TABLE};
 use std::{
@@ -13,7 +14,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, ERROR_INSUFFICIENT_BUFFER, HANDLE},
+        Foundation::{E_FAIL, E_INVALIDARG, ERROR_INSUFFICIENT_BUFFER, HANDLE},
         Networking::WinHttp::*,
         System::Threading::{CreateEventW, INFINITE, WaitForSingleObject},
     },
@@ -164,7 +165,23 @@ impl Session {
     }
 }
 
-type Completion = Result<u32, u32>;
+enum Signal {
+    Completed(Result<u32, u32>),
+    Cancel,
+}
+
+struct Signals {
+    tx: mpsc::SyncSender<Signal>,
+    rx: mpsc::Receiver<Signal>,
+}
+
+impl Signals {
+    fn new() -> Self {
+        // 串行发起 WinHTTP 操作，最多一个完成通知和一次取消同时在途。
+        let (tx, rx) = mpsc::sync_channel(2);
+        Self { tx, rx }
+    }
+}
 
 unsafe extern "system" fn completed(
     _: *mut c_void,
@@ -186,9 +203,9 @@ unsafe extern "system" fn completed(
         | WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => Ok(0),
         _ => return,
     };
-    // SAFETY: SendRequest supplied this Sync sender as context. It outlives the session drain.
-    let sender = unsafe { &*(context as *const mpsc::Sender<Completion>) };
-    let _ = sender.send(result);
+    // SAFETY: SendRequest 传入的发送端一直存活到会话的最后一个回调退出。
+    let sender = unsafe { &*(context as *const mpsc::SyncSender<Signal>) };
+    let _ = sender.try_send(Signal::Completed(result));
 }
 
 fn response_headers(request: &Internet) -> WinResult<String> {
@@ -224,7 +241,7 @@ fn response_headers(request: &Internet) -> WinResult<String> {
     Ok(String::from_utf16_lossy(&buf[..bytes as usize / 2]))
 }
 
-fn send(req: Request) -> WinResult<Response> {
+fn send(req: Request, signals: &Signals, body_limit: usize) -> WinResult<Response> {
     let deadline = Instant::now() + Duration::from_millis(req.timeout as u64);
     // Fragments are local to the client. WinHttpCrackUrl splits host, port, path and query.
     let url: Vec<_> = req
@@ -272,18 +289,22 @@ fn send(req: Request) -> WinResult<Response> {
     let headers: Vec<_> = req.headers.encode_utf16().collect();
     let body_len =
         u32::try_from(req.body.len()).map_err(|_| Error::new(E_INVALIDARG, "body too large"))?;
-    // The sender, upload bytes and read buffer must outlive even the cancellation callback.
-    let (sender, events) = mpsc::channel::<Completion>();
+    // 取消也要等系统回调结束后才能释放上传和读取缓冲区。
     let mut chunk = [0u8; 16 * 1024];
+    let cancelled = || Error::from(HRESULT::from_win32(ERROR_WINHTTP_OPERATION_CANCELLED));
     let wait = || -> WinResult<u32> {
         let timeout = || Error::from(HRESULT::from_win32(ERROR_WINHTTP_TIMEOUT));
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(timeout)?;
-        events
-            .recv_timeout(remaining)
-            .map_err(|_| timeout())?
-            .map_err(|code| Error::from(HRESULT::from_win32(code)))
+        match signals.rx.recv_timeout(remaining) {
+            Ok(Signal::Completed(result)) => {
+                result.map_err(|code| Error::from(HRESULT::from_win32(code)))
+            }
+            // 直接退出，由拥有句柄的线程关闭请求并等待 WinHTTP 放行 DLL。
+            Ok(Signal::Cancel) => Err(cancelled()),
+            Err(_) => Err(timeout()),
+        }
     };
     let session = Session::open()?;
     // SAFETY: All strings are terminated where required. Each request operation completes
@@ -305,6 +326,12 @@ fn send(req: Request) -> WinResult<Response> {
             ptr::null(),
             flags,
         ))?;
+        // 自动跳转可能把插件自定义凭据头转发到其他来源。同步和异步都把 3xx 交给调用方。
+        WinHttpSetOption(
+            Some(request.0),
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            Some(&WINHTTP_OPTION_REDIRECT_POLICY_NEVER.to_ne_bytes()),
+        )?;
         let previous = WinHttpSetStatusCallback(
             request.0,
             Some(completed),
@@ -317,13 +344,17 @@ fn send(req: Request) -> WinResult<Response> {
         if previous.is_some_and(|f| f as usize == usize::MAX) {
             return Err(Error::from_thread());
         }
+        // 工作线程首次得到调度前，页面可能已经关闭。
+        if let Ok(Signal::Cancel) = signals.rx.try_recv() {
+            return Err(cancelled());
+        }
         WinHttpSendRequest(
             request.0,
             (!headers.is_empty()).then_some(headers.as_slice()),
             (!req.body.is_empty()).then_some(req.body.as_ptr().cast()),
             body_len,
             body_len,
-            (&raw const sender) as usize,
+            (&raw const signals.tx) as usize,
         )?;
         wait()?;
         WinHttpReceiveResponse(request.0, ptr::null_mut())?;
@@ -351,6 +382,9 @@ fn send(req: Request) -> WinResult<Response> {
             if read == 0 {
                 break;
             }
+            if body.len() + read as usize > body_limit {
+                return Err(Error::new(E_FAIL, "HTTP response too large"));
+            }
             body.extend_from_slice(&chunk[..read as usize]);
         }
         Ok(Response {
@@ -365,15 +399,19 @@ fn perform(lua: Lua, call: Call) -> Argument<c_int> {
     let request = Request::parse(lua, call)?;
     let result = {
         let _busy = BusyGuard::enter(lua);
-        send(request)
+        send(request, &Signals::new(), usize::MAX)
     };
+    Ok(push_result(lua, result))
+}
+
+fn push_result(lua: Lua, result: WinResult<Response>) -> c_int {
     let response = match result {
         Ok(response) => response,
         Err(error) => {
             if error.code() == HRESULT::from_win32(ERROR_WINHTTP_TIMEOUT) {
-                return Ok(lua.failure("timeout"));
+                return lua.failure("timeout");
             }
-            return Ok(lua.failure(&error.to_string()));
+            return lua.failure(&error.to_string());
         }
     };
     lua.table(3);
@@ -391,7 +429,7 @@ fn perform(lua: Lua, call: Call) -> Argument<c_int> {
         }
     }
     lua.set(c"headers");
-    Ok(1)
+    1
 }
 
 extern "C-unwind" fn request(lua: Lua) -> c_int {
@@ -406,5 +444,11 @@ extern "C-unwind" fn post(lua: Lua) -> c_int {
 
 #[unsafe(no_mangle)]
 extern "C-unwind" fn luaopen_island_http(lua: Lua) -> c_int {
-    lua.module(&[(c"request", request), (c"get", get), (c"post", post)])
+    lua.module(&[
+        (c"request", request),
+        (c"get", get),
+        (c"post", post),
+        (c"request_async", worker::start),
+    ]);
+    worker::install(lua)
 }

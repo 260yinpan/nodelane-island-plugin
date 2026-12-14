@@ -192,6 +192,14 @@ impl Lua {
         1
     }
 
+    pub fn host(self) -> Option<(IslandApi, u64)> {
+        // SAFETY: module 已校验 ABI 2；只从当前闭包的两个上值复制本代能力。
+        unsafe {
+            let ptr = lua_touserdata(self, GLOBALS - 1).cast::<IslandApi>();
+            Some((*ptr.as_ref()?, lua_tonumber(self, GLOBALS - 2) as u64))
+        }
+    }
+
     pub fn failure(self, message: &str) -> c_int {
         // SAFETY: There is room for both return values on the callback stack.
         unsafe { lua_pushnil(self) };
@@ -266,10 +274,11 @@ pub(crate) type Post = extern "C" fn(u64, *const c_char, *const c_char, usize) -
 
 // Mirrors sdk/include/island.h. Read the fixed header before accessing the ABI 2 tail.
 #[repr(C)]
-struct IslandApi {
+#[derive(Clone, Copy)]
+pub(crate) struct IslandApi {
     abi_version: u32,
     size: u32,
-    post: Option<Post>,
+    pub(crate) post: Option<Post>,
     log: Option<extern "C" fn(u64, c_int, *const c_char)>,
     busy_begin: Option<extern "C" fn(u64)>,
     busy_end: Option<extern "C" fn(u64)>,
@@ -282,12 +291,7 @@ pub(crate) struct BusyGuard {
 
 impl BusyGuard {
     pub fn enter(lua: Lua) -> Option<Self> {
-        // Lua 5.1 defines lua_upvalueindex(i) as LUA_GLOBALSINDEX - i.
-        // SAFETY: module() initialized both C upvalues. The host table lives for this VM.
-        let (api, plugin) = unsafe {
-            let ptr = lua_touserdata(lua, GLOBALS - 1).cast::<IslandApi>();
-            (ptr.as_ref()?, lua_tonumber(lua, GLOBALS - 2) as u64)
-        };
+        let (api, plugin) = lua.host()?;
         let (begin, end) = (api.busy_begin?, api.busy_end?);
         begin(plugin);
         Some(Self { plugin, end })
