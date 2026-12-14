@@ -60,6 +60,7 @@ local png = string.char(137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,
 island.on("step", function(input)
     local id, data = input:match("^(%S+)%s*(.*)$")
     if id == "tick" then now = now + tonumber(data); pending.tick()
+    elseif id == "rescheduled" then assert(late.tick and pending.tick)
     elseif id == "opened" then assert(opened == data); opened = nil
     elseif id == "idle" then assert(not next(pending))
     elseif id == "absent" then assert(not pending[data])
@@ -519,7 +520,7 @@ fn sender_photos_vip_and_links_recover_without_losing_a_delayed_dm() {
             &host,
             r#"fetch_session_msgs {"code":0,"data":{"messages":[]}}"#,
         ),
-        "同步失败 · 保留本机记录",
+        "私信 · 正文待同步",
     );
     step(&host, "tick 60");
     lists(&host, &[&mention, &changed]);
@@ -732,7 +733,7 @@ fn restarting_with_an_empty_dm_response_does_not_count_the_saved_message_twice()
                 &host,
                 r#"fetch_session_msgs {"code":0,"data":{"messages":[]}}"#,
             );
-            snapshot(&failed, "同步失败 · 保留本机记录");
+            snapshot(&failed, "私信 · 正文待同步");
             step(&host, "tick 60");
             lists(&host, &[&session]);
         }
@@ -852,13 +853,40 @@ fn startup_backfill_does_not_repeat_overflow_or_discard_early_reads() {
 }
 
 #[test]
+fn manual_refresh_restarts_poll_and_transient_errors_retry_only_the_affected_list() {
+    let f = signed_in();
+    let mut host = f.start();
+    step(&host, NAV);
+    step(&host, FEED);
+    step(&host, DM);
+    let home = snapshot(&lists(&host, &[]), "6 条未读消息");
+    click(&host, &home, "refresh");
+    snapshot(&step(&host, "rescheduled"), "正在同步…");
+    snapshot(&lists(&host, &[]), "6 条未读消息");
+    step(&host, "tick 60");
+    assert!(lists(&host, &["at timeout"]).is_empty());
+    step(&host, "absent reply");
+    let recovered = step(&host, AT);
+    snapshot(&recovered, "7 条未读消息");
+    alert(&recovered, "at");
+    step(&host, "tick 60");
+    let denied = r#"query_user_notify {"code":-412,"message":"private"}"#;
+    snapshot(&lists(&host, &[AT, denied]), "系统 · 错误码 -412");
+    step(&host, "absent query_user_notify");
+    step(&host, "tick 60");
+    snapshot(&lists(&host, &[AT]), "7 条未读消息");
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+#[test]
 fn recent_inbox_keeps_delayed_and_long_messages_separate_from_the_baseline() {
     let f = signed_in();
     let mut host = f.start();
     step(&host, NAV);
     step(&host, FEED);
     step(&host, DM);
-    snapshot(&lists(&host, &["at timeout"]), "同步失败 · 保留本机记录");
+    lists(&host, &["at timeout"]);
+    snapshot(&step(&host, "at timeout"), "@我的 · 请求超时");
     step(&host, "tick 60");
     let long = "中文🌊".repeat(340);
     let two = AT.replace("小林", "新消息").replace("彩蛋在哪？", &long).replace(
@@ -955,10 +983,8 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
     snapshot(&step(&host, "absent unread"), "5 条未读消息");
     step(&host, "tick 60");
     click(&host, &full, "refresh");
-    snapshot(
-        &lists(&host, &[AT, LIKE, "get_sessions timeout"]),
-        "同步失败 · 保留本机记录",
-    );
+    lists(&host, &[AT, LIKE, "get_sessions timeout"]);
+    snapshot(&step(&host, "get_sessions timeout"), "私信 · 请求超时");
     step(&host, "tick 60");
     step(&host, "absent nav");
     let next = SESSION.replace("0993", "0997");

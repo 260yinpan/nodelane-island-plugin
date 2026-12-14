@@ -387,15 +387,31 @@ fn navigation(uri: &str) -> bool {
 }
 
 fn resource(uri: &str) -> bool {
-    navigation(uri) || uri.starts_with("https://challenges.cloudflare.com/")
+    // Turnstile 用空白子框架、内联文档和验证子域；顶层导航和授权仍只认 NodeSeek。
+    navigation(uri)
+        || matches!(uri, "about:blank" | "about:srcdoc")
+        || uri.starts_with("https://challenges.cloudflare.com/")
+        || uri.starts_with("https://brunhild.challenges.cloudflare.com/")
 }
 
 #[test]
 fn only_official_pages_can_request_authorization() {
     assert!(navigation(ORIGIN));
     for uri in [
+        "about:blank",
+        "about:srcdoc",
+        "https://challenges.cloudflare.com/turnstile/v0/api.js",
+        "https://brunhild.challenges.cloudflare.com/",
+    ] {
+        assert!(resource(uri));
+        assert!(!navigation(uri));
+    }
+    for uri in [
         "https://www.nodeseek.com.other.invalid/",
         "https://www.nodeseek.com@other.invalid/",
+        "https://brunhild.challenges.cloudflare.com.other.invalid/",
+        "https://challenges.cloudflare.com@other.invalid/",
+        "about:blank#unexpected",
         "https://other.invalid/",
         "file:///local",
         "http://www.nodeseek.com/",
@@ -404,7 +420,6 @@ fn only_official_pages_can_request_authorization() {
         assert!(!navigation(uri));
         assert!(!resource(uri));
     }
-    assert!(!navigation("https://challenges.cloudflare.com/"));
 }
 
 fn restrict(env: &ICoreWebView2Environment, web: &ICoreWebView2) -> WinResult<()> {

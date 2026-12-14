@@ -116,15 +116,13 @@ local function load_history(uid)
     if data == "" then return end
     -- 旧文件不可读时只在内存接收，防止下一轮覆盖原件。
     if not data or data:sub(1, 3) ~= "v1\n" then s.damaged = true; return end
-    local box, legacy
+    local box
     for line in data:sub(4):gmatch("[^\n]+") do
-        local key, extra, saved = line:match("^([%a_]+)\t(%d+)\t?(%d*)$")
+        local key, extra, saved = line:match("^([%a_]+)\t(%d+)\t(%d+)$")
         if key and s.boxes[key] then
-            box, legacy = s.boxes[key], saved == ""
+            box = s.boxes[key]
             box.extra, box.saved = tonumber(extra), tonumber(saved)
         else
-            -- 早期 v1 记录只有七列，下一次保存时一起补齐跳转、头像和会员字段。
-            if legacy then line = line .. "\t\t\t0" end
             local id, flag, time, mid, author, text, quote, target, face, vip = line:match(
                 "^([%d:]+)\t([01])\t([^\t]*)\t(%d*)\t([^\t]+)\t([^\t]+)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([01])$")
             if not box or not id or #box >= 100 then s.damaged = true; return end
@@ -331,17 +329,17 @@ local function inbox(state)
     end
     local summary = (state.open_failed and "无法打开浏览器") or state.error
         or ((state.damaged or state.unsaved) and "本机记录暂时无法保存")
-        or (state.offline and "同步失败 · 保留本机记录")
+        or (state.syncing and "正在同步…") or state.sync_issue
         or (state.muted and "消息提醒已关闭")
         or (state.uncertain and ("启动读数不全 · 本机未读 " .. total))
-        or (state.syncing and "正在同步…") or (total > 0 and total .. " 条未读消息" or "暂无未读消息")
+        or (total > 0 and total .. " 条未读消息" or "暂无未读消息")
     local face = state.small or small
     local mark = state.signed and ui.text("已签到", { style = "subtitle", color = "#53DDB2" })
         or ui.button(ui.text("签到", { color = pink }), sign, { key = "sign", frame = { w = 44, h = 36 },
             accessible_name = "今日签到", loading = state.signing, accent = pink })
     return {
         compact = { leading = ui.hstack { spacing = 6, face, ui.text("哔哩哔哩", { key = "name", color = pink }) },
-            trailing = total > 0 and badge(total, "summary") or ui.symbol(state.offline and "Warning" or "Mail",
+            trailing = total > 0 and badge(total, "summary") or ui.symbol(state.sync_issue and "Warning" or "Mail",
                 { key = "summary", size = 16, color = muted }) },
         minimal = ui.zstack { align = "end", face, total > 0 and ui.canvas(9, 9, function(g)
             g:rect(0, 0, 9, 9, { color = "#000000", corner = 4.5 })
@@ -487,7 +485,7 @@ local function request(id, url, done, source)
     local auth = id ~= "login" and not image
     if auth then headers.Cookie = "SESSDATA=" .. token end
     jobs[id] = job
-    local function receive(reply)
+    local function receive(reply, err)
         if jobs[id] ~= job then return end
         jobs[id] = nil
         local body = reply and reply.status == 200 and reply.body
@@ -504,7 +502,7 @@ local function request(id, url, done, source)
                 result.session = line:match("^SESSDATA=([^;]*)") or result.session
             end
         end
-        done(result, reply and reply.status)
+        done(result, reply and reply.status, err == "timeout")
     end
     job.stop = http.request_async({ url = url, headers = headers, timeout_ms = source == "cards" and 3000 or 8000 }, receive)
     if not job.stop then receive() end
@@ -564,11 +562,19 @@ local function today()
 end
 
 -- 主站每日登录由导航请求触发；任务状态可能延迟，只有当日回执明确确认才亮勾。
+local function problem(r, status, timeout)
+    -- 只展示数值状态，不转发可能含账号或凭据的响应正文、网络错误。
+    if not status then return timeout and "请求超时" or "网络异常" end
+    if status ~= 200 then return "HTTP " .. status end
+    if r.code and r.code ~= 0 then return "错误码 " .. r.code end
+    return "响应异常"
+end
+
 local function profile(check)
     if check then s.signing = true end
     if jobs.nav or jobs.reward then return end
     local day = today()
-    request("nav", "https://api.bilibili.com/x/web-interface/nav", function(nav)
+    request("nav", "https://api.bilibili.com/x/web-interface/nav", function(nav, status, timeout)
         if nav.name and nav.uid then
             if s.uid and nav.uid ~= s.uid then
                 stop()
@@ -586,7 +592,7 @@ local function profile(check)
                 s.face, s.large, s.small = nil, nil, nil
             end
             load_face()
-        elseif not s.uid then s.offline, s.syncing = true, false end
+        elseif not s.uid then s.sync_issue, s.syncing = "账号 · " .. problem(nav, status, timeout), false end
         local function finish(result)
             if s.signing then
                 s.signing = false
@@ -620,11 +626,18 @@ local function batch(tasks, done)
         index = index + 1
         local task = tasks[index]
         if not task or not token then return end
-        request("sync:" .. index, task[1], function(result)
-            task[3](result)
+        local id, retried = "sync:" .. index, false
+        local function receive(result, status, timeout)
+            -- 只补一次暂时断线或网关故障的消息读取，不重放整批，也不重试限流和业务拒绝。
+            if task[2] and not retried and (not status or status == 502 or status == 503 or status == 504) then
+                retried = true
+                return request(id, task[1], receive, task[2])
+            end
+            task[3](result, status, timeout)
             remaining = remaining - 1
             if remaining == 0 then done() else run() end
-        end, task[2])
+        end
+        request(id, task[1], receive, task[2])
     end
     for _ = 1, math.min(4, remaining) do run() end
 end
@@ -670,7 +683,7 @@ local function merge(item, rows, fresh)
             end
             local history = initial and (pos <= base or box.unknown) or backfill
             if old then
-                -- 老版本的回复可能只有昵称；补齐资料不改变原来的已读状态。
+                -- 补齐后到的名片，不改变原来的已读状态。
                 local face, vip = image_url(row.face) and row.face or old.face, row.vip or old.vip
                 if face ~= old.face or vip ~= old.vip or (row.mid and not old.mid) then
                     old.mid, old.face, old.vip = row.mid or old.mid, face, vip
@@ -737,12 +750,12 @@ end
 local function private_messages(list, done)
     local box, tasks, rows = s.boxes.whisper, {}, {}
     local prev, seq, accounts = box.seq, {}, {}
-    local failed = false
+    local issue
     for _, chat in ipairs(list) do
         local mid = chat.mid
         seq[mid] = chat.seq
         if chat.account then
-            -- 旧存档可能混入同号用户的名片，缺字段时只复用上一轮确认过的系统资料。
+            -- 缺字段时只复用已确认的系统资料，不能混用同号用户的名片。
             local account, prior = chat.account, box.accounts and box.accounts[mid]
             account.author = account.author or (prior and prior.author) or "UID " .. mid
             if not image_url(account.face) then account.face = prior and prior.face end
@@ -757,14 +770,16 @@ local function private_messages(list, done)
         if initial or (prev and (not last or greater(chat.seq, last))) or (not prev and chat.time >= box.since) then
             local url = im .. "svr_sync/v1/svr_sync/fetch_session_msgs?session_type=1&talker_id=" .. mid
                 .. "&size=" .. (initial and chat.unread or 100) .. (last and "&begin_seqno=" .. last or "") .. web
-            tasks[#tasks + 1] = { url, "messages", function(r)
+            tasks[#tasks + 1] = { url, "messages", function(r, status, timeout)
                 -- 单个会话失败只回退它的游标；下一轮从原序号重试。
                 if not r.items or not r.last then
-                    failed, seq[mid] = true, initial and chat.unread or (prev and prev[mid])
+                    issue = not r.items and problem(r, status, timeout) or issue or "正文待同步"
+                    seq[mid] = initial and chat.unread or (prev and prev[mid])
                     return
                 end
                 if greater(chat.seq, r.last) then
-                    failed, seq[mid] = true, last and greater(last, r.last) and last or r.last
+                    issue = issue or "正文待同步"
+                    seq[mid] = last and greater(last, r.last) and last or r.last
                 end
                 for _, msg in ipairs(r.items) do
                     local recent = last and greater(msg.seq, last) or not last and timestamp(msg) >= box.since
@@ -779,7 +794,7 @@ local function private_messages(list, done)
             end }
         elseif last then seq[mid] = last end
     end
-    batch(tasks, function() done(rows, failed, seq, accounts) end)
+    batch(tasks, function() done(rows, issue, seq, accounts) end)
 end
 
 -- 普通用户共用名片查询。系统会话的对端 ID 不代表同号用户，不能混用昵称、头像和会员状态。
@@ -845,8 +860,8 @@ function sync(manual)
     local tasks, results, failed = {}, {}, {}
     local function add(key, url)
         if not cfg[key] then return end
-        tasks[#tasks + 1] = { url, key, function(r)
-            if not r.items then failed[key] = true; return end
+        tasks[#tasks + 1] = { url, key, function(r, status, timeout)
+            if not r.items then failed[key] = problem(r, status, timeout); return end
             results[key] = results[key] or {}
             for _, row in ipairs(r.items) do table.insert(results[key], row) end
         end }
@@ -857,16 +872,20 @@ function sync(manual)
         add("sys_msg", "https://message.bilibili.com/x/sys-msg/query_" .. kind .. "_notify?page_size=20" .. web)
     end
     s.muted = #tasks == 0
-    local function finish(partial)
-        local fresh, changed = {}, false
+    local function finish(dm_issue)
+        local fresh, changed, issue = {}, false, nil
         for _, item in ipairs(categories) do
-            local key = item[1]
+            local key, label = item[1], item[2]
             if results[key] and not failed[key] then changed = merge(item, results[key], fresh) or changed end
+            local reason = failed[key] or (key == "whisper" and dm_issue)
+            if reason then
+                issue = issue and "部分消息待同步" or (label .. " · " .. reason)
+            end
         end
-        local offline = next(failed) ~= nil or partial == true
+        if not next(results) and issue then issue = "同步失败 · 保留本机记录" end
         s.fetching = false
-        if changed or s.syncing or s.unsaved or s.offline ~= offline then
-            s.offline, s.syncing = offline, false
+        if changed or s.syncing or s.unsaved or s.sync_issue ~= issue then
+            s.sync_issue, s.syncing = issue, false
             recount()
             if changed or s.unsaved then save_history() end
             publish()
@@ -893,12 +912,6 @@ function sync(manual)
     end)
 end
 
-function refresh()
-    s.error, s.open_failed = nil, false
-    sync(true)
-    if token and (not s.uid or s.muted) then profile(false) end
-end
-
 local function poll()
     if s.signed and s.signed ~= today() then s.signed, s.error = nil, nil; publish() end
     local due = cfg.auto_sign and not s.signed and os.time() >= (s.retry or 0)
@@ -911,10 +924,24 @@ local function poll()
     sync(false)
 end
 
+local function restart_timer()
+    -- 手动刷新后重新计时，避免旧周期紧接着再请求一次全部分类。
+    if tick then tick:cancel() end
+    tick = island.every(60000, poll)
+end
+
+function refresh()
+    if not token then return end
+    restart_timer()
+    s.error, s.open_failed = nil, false
+    sync(true)
+    if not s.uid or s.muted then profile(false) end
+end
+
 local function start(value)
     token, notice = value, nil
     s.syncing, s.started = true, os.time()
-    tick = island.every(60000, poll)
+    restart_timer()
     poll()
 end
 
@@ -957,7 +984,7 @@ island.on("settings", function(settings)
         end
     end
     if s.boxes then recount() end
-    s.focus, s.current, s.offline = nil, nil, false
+    s.focus, s.current, s.sync_issue = nil, nil, nil
     poll()
     publish()
 end)
