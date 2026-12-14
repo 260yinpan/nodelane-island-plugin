@@ -1,6 +1,6 @@
 -- 代替选区、凭据、剪贴板和网络，只记录阶段名，故意允许已取消的回执迟到。
 local watch, token, read, late_read, pending, late, key, failure
-local cursor, expected, copied, revoked
+local cursor, copied, revoked
 local sample = "雪 +\n🚀&%?\""
 local function trace(event)
   local file = assert(io.open(island.native("events"), "ab"))
@@ -32,7 +32,7 @@ package.loaded["island.http"] = {
     assert(not pending and req.method == "POST")
     local headers = req.headers
     assert(not headers.Cookie)
-    local target = expected or island.settings.target
+    local target = island.settings.target
     if island.settings.provider == "google" then
       assert(req.url == "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&dj=1")
       assert(not headers.Authorization and headers["Content-Type"]:match("^application/x%-www%-form%-urlencoded"))
@@ -64,11 +64,10 @@ island.on("step", function(input)
   local op, arg = input:match("^(%S+)%s?(.*)$")
   if op == "select" then
     token = arg ~= "" and arg or nil
-    expected, cursor, revoked = nil, nil, false
+    cursor, revoked = nil, false
     watch(token)
   elseif op == "key" then key = arg
   elseif op == "fail" then failure = arg
-  elseif op == "target" then expected = arg
   elseif op == "sample" then sample = arg
   elseif op == "copied" then assert(copied == arg)
   elseif op == "revoke" then revoked = true

@@ -10,7 +10,7 @@ mod support;
 use island_core::{
     activity::{ActivitySnapshot, ExpandedSize, HostCommand},
     arbiter::Owner,
-    layout::{self, Identity, Layout, Monospace, NodeId, Paint},
+    layout::{self, Identity, Layout, Monospace, NodeId, Paint, Slot},
     prefs::{PluginIcon, SettingType},
     stage::StageEvent,
     view::ViewKind,
@@ -157,7 +157,7 @@ fn google_reads_and_copies_only_on_explicit_actions() {
         assert_eq!(body(&result), "蓝色的风筝🚀");
     }
     step(&host, "fail none");
-    let source = click(&host, &result, "show-source");
+    let source = click(&host, &result, "toggle");
     check(&click(&host, &source, "copy"), "已复制");
     step(&host, "copied 蓝色的风筝🚀");
     assert_eq!(host.unload("translate"), UnloadResult::Exited);
@@ -302,30 +302,43 @@ fn body(s: &ActivitySnapshot) -> &str {
 }
 
 #[test]
-fn switching_target_cancels_outstanding_work_and_a_late_translation_cannot_revive_it() {
-    let (f, mut host) = open("");
-    let first = request(&host);
-    step(&host, "target en");
-    let switched = click(&host, &first, "target-en");
-    check(&switched, "英语");
-    assert!(switched.views.expanded.bottom.is_none());
-    assert!(step(&host, "read").is_empty());
-    assert!(step(&host, &GOOGLE.replace("reply", "late")).is_empty());
-    let english = reply(
+fn trailing_toggle_switches_documents_without_interrupting_the_next_request() {
+    let (f, mut host) = open("target='en'");
+    let pending = expand(&host);
+    check(&pending, "英语");
+    assert_eq!(layout(&pending).buttons().count(), 0);
+    step(&host, "sample 蓝色");
+    reply(&host, "more");
+    let first = reply(
         &host,
-        r#"reply {"src":"zh","sentences":[{"trans":"A blue kite."}]}"#,
+        r#"reply {"src":"zh","sentences":[{"trans":"Blue"}]}"#,
     );
-    assert_eq!(body(&english), "A blue kite.");
-    step(&host, "target zh");
-    let reset = click(&host, &english, "target-zh");
-    assert!(reset.views.expanded.bottom.is_none());
+    step(&host, "sample 风筝");
     assert!(step(&host, "read").is_empty());
-    check(&reply(&host, GOOGLE), "蓝色的风筝");
-    assert_eq!(host.unload("translate"), UnloadResult::Exited);
-    assert_eq!(
-        trace(&f),
-        "read\nrequest\ncancel\nread\nrequest\nread\nrequest\nstop\n"
+    let source = click(&host, &first, "toggle");
+    assert_eq!(body(&source), "蓝色");
+    let full = reply(
+        &host,
+        r#"reply {"src":"zh","sentences":[{"trans":" kite"}]}"#,
     );
+    assert_eq!(body(&full), "蓝色风筝");
+    let translated = click(&host, &full, "toggle");
+    assert_eq!(body(&translated), "Blue kite");
+    for (s, label, name) in [
+        (&full, "译文", "显示译文"),
+        (&translated, "原文", "显示原文"),
+    ] {
+        let view = layout(s);
+        let buttons: Vec<_> = view.buttons().collect();
+        assert_eq!(buttons.len(), 2);
+        assert!(buttons.iter().all(|p| p.path.slot == Slot::Trailing));
+        assert!(
+            matches!(&buttons[0].paint, Paint::Button(b) if b.accessible_name.as_deref() == Some(name))
+        );
+        check(s, label);
+    }
+    assert_eq!(host.unload("translate"), UnloadResult::Exited);
+    assert_eq!(trace(&f), "read\nrequest\nread\nrequest\nstop\n");
 }
 
 #[test]
@@ -361,7 +374,7 @@ fn deepl_retries_the_failed_read_or_request_without_resending_finished_blocks() 
         body(&last),
         "\n \r\nA blue kite rises above the trees.\r\n\r\nIt flies.\n\n📖"
     );
-    let source = click(&host, &last, "show-source");
+    let source = click(&host, &last, "toggle");
     assert_eq!(body(&source), format!("\n \r\n{original}第二段。"));
     assert_eq!(trace(&f).matches("request").count(), 4);
     assert_eq!(host.unload("translate"), UnloadResult::Exited);
@@ -412,18 +425,13 @@ fn rate_limit_retains_partial_result_and_manual_resume_completes_over_one_mebiby
             if run.content.as_ref() == expected && run.lines.last() == Some(&expected.len())
                 && run.lines.len() as f32 * run.style.metrics().line_height > p.rect.height)
     }));
-    let source = click(&host, &last, "show-source");
+    let source = click(&host, &last, "toggle");
     assert_eq!(body(&source), start + &part.repeat(85));
     let copy = click(&host, &source, "copy");
     check(&copy, "已复制");
     step(&host, &format!("copied {expected}"));
-    let translation = click(&host, &copy, "show-translation");
+    let translation = click(&host, &copy, "toggle");
     assert_eq!(body(&translation), expected);
     assert_eq!(trace(&f).matches("request").count(), 87);
-    step(&host, "target en");
-    let switching = click(&host, &translation, "target-en");
-    assert_eq!(switching.views.expanded.size, ExpandedSize::Xl);
-    assert_eq!(body(&switching), body(&source));
-    check(&switching, "正在译成英语");
     assert_eq!(host.unload("translate"), UnloadResult::Exited);
 }

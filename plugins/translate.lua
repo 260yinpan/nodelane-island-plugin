@@ -22,7 +22,7 @@ options = [{ value = "google", label = "Google · 免密钥" }, { value = "deepl
 [target]
 type = "select"
 label = "目标语言"
-description = "自动识别原文，点击结果上的语言按钮可临时换目标并重新翻译。"
+description = "翻译服务自动识别原文语言，译成这里选择的语言。"
 default = "zh"
 options = [{ value = "zh", label = "简体中文" }, { value = "en", label = "英语" }]
 
@@ -119,10 +119,8 @@ end
 local function result(job)
   local mark = ui.text("译", { key = "mark", style = "title" })
   local provider = providers[cfg.provider].name
-  local other = job.target == "zh" and "en" or "zh"
-  local switch = ui.button(ui.text(job.target == "zh" and "中" or "英", { style = "title" }),
-    job.switch, { key = "target-" .. other, accessible_name = "翻译成" .. languages[other] })
-  local action, leading, center, body, size
+  local target = languages[cfg.target]
+  local action, center, body, size
   if job.error then
     local hint = job.count > 0 and ("第 " .. (job.count + 1) .. " 段 · 点右侧续译") or provider .. " · 点右侧重试"
     center = p.titles(job.error, hint)
@@ -135,22 +133,16 @@ local function result(job)
     })
   end
   if job.count == 0 then
-    leading = ui.text("译", { key = "mark", style = "kpi", color = p.color.accent })
-    if job.reading then
-      size = "xl"
-      body = ui.scroll_text(job.reading, { key = "source", style = "title" })
-      center = center or p.titles("正在译成" .. languages[job.target] .. "…", provider .. " · 原文")
-    elseif not center then
-      center = p.titles(job.long and "正在翻译第 1 段…" or "正在翻译…", provider .. " · " .. languages[job.target])
-    end
+    center = center or p.titles(job.long and "正在翻译第 1 段…" or "正在翻译…", provider .. " · " .. target)
   else
-    local pair = job.from .. " → " .. languages[job.target]
+    local pair = job.from .. " → " .. target
     size = result_size(job)
     local source = job.show_source
     local text = source and job.original or job.translated
     local next_view = source and "译文" or "原文"
-    leading = ui.button(ui.text(next_view, { color = p.color.accent, padding = { p.gap.controls, 0 } }),
-      job.toggle, { key = source and "show-translation" or "show-source", accessible_name = "显示" .. next_view })
+    local toggle = ui.button(ui.text(next_view, { style = "title", transition = "none" }),
+      job.toggle, { key = "toggle", accessible_name = "显示" .. next_view })
+    action = ui.hstack { spacing = p.gap.controls, toggle, action }
     if not center then
       local status = job.feedback or (not job.done and "已译 " .. job.count .. " 段 · 继续中")
       if size ~= "xl" and not source then
@@ -162,13 +154,13 @@ local function result(job)
         center = p.titles(pair, status or provider .. (job.count > 1 and (" · 共 " .. job.count .. " 段") or ""))
       end
     end
-    body = ui.scroll_text(text, { key = source and "source" or ("translation-" .. job.target), style = "title" })
+    body = ui.scroll_text(text, { key = source and "source" or "translation", style = "title" })
   end
   return {
     compact = { leading = mark }, minimal = mark,
     expanded = {
-      size = size or "s", leading = leading, center = center, bottom = body,
-      trailing = ui.hstack { spacing = p.gap.controls, switch, action },
+      size = size or "s", leading = ui.text("译", { key = "mark", style = "kpi", color = p.color.accent }),
+      center = center, bottom = body, trailing = action,
     },
   }
 end
@@ -179,41 +171,38 @@ island.preview(function(request)
     local zh_text, en_text = "蓝色的风筝越过树梢。", "A blue kite rises."
     local function preview() end
     return { view = result {
-      target = cfg.target, count = 1, done = true, from = en and languages.zh or languages.en,
+      count = 1, done = true, from = en and languages.zh or languages.en,
       original = en and zh_text or en_text, translated = en and en_text or zh_text,
-      switch = preview, copy = preview, toggle = preview,
+      copy = preview, toggle = preview,
     }, accent = p.color.accent }
   end
 end)
 
-local function cancel(session)
-  local job = session.job
-  session.job = nil
-  if job.cancel then job.cancel() end
-  job.key, job.cancel, job.part, job.cursor, job.original, job.translated, job.reading = nil
-end
-
 local function finish(dismiss)
-  local old = active
+  local job = active
   active = nil
-  if not old then return end
-  cancel(old)
-  if dismiss then old.handle:dismiss() end
+  if not job then return end
+  if job.cancel then job.cancel() end
+  job.key, job.cancel, job.part, job.cursor, job.original, job.translated = nil
+  if dismiss then job.handle:dismiss() end
 end
 
-local function new_job(session, target)
+local stop = selection.watch(function(token)
+  if active and active.token == token then return end
+  finish(true)
+  if not token then return end
   local provider = providers[cfg.provider]
-  local job = { target = target, original = "", translated = "", count = 0 }
-  session.job = job
+  local job = { token = token, original = "", translated = "", count = 0 }
+  active = job
 
   local function current()
-    if active ~= session or session.job ~= job then return false end
-    if selection.current(session.token) then return true end
+    if active ~= job then return false end
+    if selection.current(token) then return true end
     finish(true)
     return false
   end
   local function update()
-    session.handle:update { view = result(job) }
+    job.handle:update { view = result(job) }
   end
   function job.toggle()
     if not current() then return end
@@ -226,16 +215,6 @@ local function new_job(session, target)
     job.feedback = ok and written and "已复制" or "复制失败，请重试"
     update()
   end
-  function job.switch()
-    if not current() then return end
-    local reading = job.reading or (job.count > 0 and result_size(job) == "xl" and job.original)
-    cancel(session)
-    local next_job = new_job(session, target == "zh" and "en" or "zh")
-    next_job.reading = reading
-    session.handle:update { view = result(next_job) }
-    next_job.resume()
-  end
-
   function job.resume()
     if not current() or job.cancel or job.done then return end
     if job.error then job.error = nil; update() end
@@ -249,7 +228,6 @@ local function new_job(session, target)
       job.translated = job.translated .. (text or part)
       job.part, job.cancel = nil, nil
       if text then
-        job.reading = nil
         local name = language(source)
         job.from = job.from and job.from ~= name and "多种语言" or name
         job.count = job.count + 1
@@ -290,7 +268,7 @@ local function new_job(session, target)
       local key = job.key
       job.key = nil
       if not job.part:find("%S") then return append() end
-      local request = provider.request(job.part, target, key)
+      local request = provider.request(job.part, cfg.target, key)
       if not request then return fail("选区无效，请重新选择") end
       if not current() then return end
       local ok, stop = pcall(http.request_async, request, received)
@@ -304,32 +282,23 @@ local function new_job(session, target)
       job.key = value
     end
     if job.part then return send() end
-    job.cancel = selection.read(session.token, function(text, err, cursor)
+    job.cancel = selection.read(token, function(text, err, cursor)
       if not current() then return end
       if err or not text then return fail("选区读取失败") end
       job.part, job.cursor, job.cancel = text, cursor, nil
       if cursor and not job.long then
         job.long = true
-        if not job.reading then update() end
+        update()
       end
       send()
     end, job.cursor)
     if not job.cancel then fail("选区读取失败") end
   end
-  return job
-end
 
-local stop = selection.watch(function(token)
-  if active and active.token == token then return end
-  finish(true)
-  if not token then return end
-  local session = { token = token }
-  active = session
-  local job = new_job(session, cfg.target)
-  session.handle = island.transient {
+  job.handle = island.transient {
     view = result(job), accent = p.color.accent,
-    on_expand = function() if active == session then session.job.resume() end end,
-    on_end = function() if active == session then finish(false) end end,
+    on_expand = job.resume,
+    on_end = function() if active == job then finish(false) end end,
   }
 end)
 if not stop then error("无法监听文字选区，请重载插件") end

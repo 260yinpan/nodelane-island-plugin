@@ -4,8 +4,8 @@
 
 ## 阅读和操作
 
-- 短句上方显示原文，下方显示译文。点击左侧「原文」或「译文」可切换完整正文。长文按实际字宽换行，用滚轮或上下拖动阅读，切换后保留各自的阅读位置。
-- 右上角的「中」或「英」表示当前目标语言。点击后取消未完成的工作，改用另一种目标语言从头翻译这份选区，仅在本次展开中生效。已提交的内容可能再次产生费用。
+- 短句上方显示原文，下方显示译文。点击右上角的「原文」查看原文，点击「译文」切回翻译结果。切换只改变显示内容，不会重新请求翻译。
+- 长文按实际字宽换行，用滚轮或上下拖动阅读，切换后保留各自的阅读位置。
 - 长文按顺序分段处理。第一段译好即可阅读，后续段落追加在末尾。处理中显示已译段数，全部结束后才可点击复制按钮。即使当前显示原文，复制的也是完整译文。
 - 出错时保留已完成的段落。选区仍有效时，点击右侧的重试按钮从失败段继续。遇到限流请稍后再试。
 
@@ -32,6 +32,6 @@ Google 只连接 `translate.googleapis.com`，参考社区公开的[网页端点
 
 ## 调试
 
-需使用 Island 0.3.0 或更高版本。按[随包模块](../modules/index.md)装配 `island/selection.dll`、`island/clipboard.dll`、`island/http.dll`、`island/json.dll` 和 `island/utf8.dll`。在插件仓库 `qa/host` 目录运行 `cargo test --locked --test plugin_translate` 可离线回放分段选区、响应、切换语言、续译、复制、取消和卸载。用例使用合成数据与内存剪贴板，无需密钥。
+需使用 Island 0.3.0 或更高版本。按[随包模块](../modules/index.md)装配 `island/selection.dll`、`island/clipboard.dll`、`island/http.dll`、`island/json.dll` 和 `island/utf8.dll`。在插件仓库 `qa/host` 目录运行 `cargo test --locked --test plugin_translate` 可离线回放分段选区、响应、原文与译文切换、续译、复制、取消和卸载。用例使用合成数据与内存剪贴板，无需密钥。
 
 [发行插件](plugins.md) · [HTTP 请求](../modules/http.md)
