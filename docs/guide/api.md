@@ -1,0 +1,44 @@
+# 选择 API
+
+入口是单个 `.lua` 文件，或插件目录下的 `init.lua`。首个块注释写 Header，必填 `@id`、`@name`、`@version` 和 `@api 1`。
+
+## 谁提供接口
+
+| 要做什么 | 入口 |
+| --- | --- |
+| 发布内容、监听事件、读写设置 | 宿主全局表 `island` |
+| 组合桌面内容 | `island.ui` 或 `require "island.presentation"` |
+| 编辑偏好 | `island.prefs` 或 `require "island.forms"` |
+| 请求网络、运行进程、读系统状态 | 插件[随包携带的模块](../modules/index.md)，例如 `island.http` |
+| 从工作线程投递事件 | [原生桥接](../examples/native.md) `IslandApi`，ABI 2 |
+
+宿主内置 LuaJIT 2.1、`island.presentation` 和 `island.forms`。表单子模块和自动生成的动作名是内部实现。
+
+参数与边界条件见《Island 插件 API》（宿主仓库 `docs/plugin-api/index.md`）。用目标构建对应的 `sdk/lua` 做补全，不必把它复制进插件包。
+
+## 发布内容
+
+- 持续状态用 `island.activity`，用 `act:set` 浅合并状态，`:finish()` 结束。
+- 一次提醒用 `island.alert`，同时提供 Compact 和 Expanded 内容。用 `:update()` 更新，`:dismiss()` 撤回。
+- 在 `==Channels==` 声明常驻策略 `resident` 和打扰等级 `level`。省略时 Activity 使用 `default`，Alert 使用 `alert`。
+- 事件更新状态，`view` 只构建视图。同一对象和操作保持 Key，切换目标时换 Key。动效交给宿主。
+- `island.preview(fn)` 复用同一构建函数。请求从入队起限时 300 ms，可能早于偏好页挂载。不要发请求或执行动作，未实现的渠道返回 `nil`。
+
+## 编辑偏好
+
+在 `==Settings==` 为每个持久化键声明 `type`、`label` 和 `default`。读 `island.settings`，不要自行改写 `config.toml`。
+
+简单设置交给宿主管理，停用时也能配置。运行期页面用 `local f = require "island.forms"`，通过 `island.preferences { mount = f.page { tabs = ... } }` 注册。可对照[偏好示例](../examples/index.md)选择：
+
+| 需求 | 接口 |
+| --- | --- |
+| 稍后保存 | `f.form`、`f.wizard` 编辑 `custom` 表；`f.entities`、`f.rules` 编辑 `custom` 数组 |
+| 实时操作 | `f.bind`、`f.devices` 将修改交给 `on_change` |
+| 自定义页面 | 手写 `mount(ctx)`。`session:set` 只刷新页面，`ctx.config.commit` 才提交草稿 |
+| 授权和凭据 | `f.authorization` 处理授权流程。静态项用 `secret_ref`，草稿用 `f.secret`。设置只存槽引用 |
+
+凭据明文不得进入页面、日志、错误或预览。异步操作要能取消，见[测试连接](../modules/http.md)。
+
+监听 `island.on("settings", fn)` 可在当前代应用设置；否则变更会重载插件。`unload` 时取消订阅、计时器与请求，停止并回收自建线程。
+
+[开发指南](../index.md) · [可运行示例](../examples/index.md)

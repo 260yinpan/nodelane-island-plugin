@@ -1,0 +1,34 @@
+# 随包模块
+
+`require "island.http"` 从插件包加载 `island/http.dll`。这里的八个模块按需打包，只带用到的 x64 DLL 和依赖，不带 `lua51.dll`。
+
+| 需要的能力 | 模块 |
+| --- | --- |
+| [HTTP 请求与测试连接](http.md) | `island.http` |
+| [文本与进程](tools.md) | `island.utf8`、`island.process` |
+| [播放、音量与歌词](media.md) | `island.media` |
+| [电源、设备与系统采样](system.md) | `island.power`、`island.devices`、`island.resources`、`island.network` |
+
+## 装配调试目录
+
+模块 `island.<名称>` 的 Cargo 包名是 `island-<名称>`，将编译出的 `island_<名称>.dll` 放为 `island/<名称>.dll`。
+
+先[准备开发宿主](../guide/index.md)。切换开发目录前从托盘退出当前实例。以下命令在插件仓库根目录为[正在播放](../examples/plugins.md)装配 `media.dll`：
+
+```powershell
+cargo build --release --locked -p island-media
+if ($LASTEXITCODE) { throw '编译失败' }
+$entry = '.\target\dev\media'
+New-Item -ItemType Directory -Force "$entry\island" | Out-Null
+Copy-Item .\plugins\media.lua "$entry\init.lua"
+Copy-Item .\target\release\island_media.dll "$entry\island\media.dll"
+& $island --dev-plugins .\target\dev
+```
+
+播放支持 Windows 媒体会话的音频，检查状态和控制动作。已安装同 ID 插件时，先改调试副本的 `@id`。
+
+`package.cpath` 只查当前插件本代的影子目录。修改源码或重新编译后，再复制对应文件即可热重载。`target/` 是调试副本，持久改动写回源文件。
+
+打包时把 `$entry` 作为 `pack` 的输入。各模块类型声明在 `sdk/lua/island/`。
+
+[开发指南](../index.md) · [打包与发布](../guide/publish.md)
