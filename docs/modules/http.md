@@ -42,6 +42,15 @@ end
 
 模块保留结果，`island.http.ready` 仅用于唤醒，不含请求数据。为补收丢失的唤醒，所有待处理请求共用一个 500 ms 计时器；空闲时撤销。回调抛错只报告固定摘要。
 
+## JSON
+
+随包带上 `island/json.dll` 后使用 `local json = require "island.json"`。两个函数都接受最多 1 MiB 的 UTF-8 字节串，失败返回 `nil, err`，错误不包含输入内容。
+
+- `json.quote(text)` 把一段文本转为带双引号的 JSON 字符串，可直接填入固定请求模板。
+- `json.decode(body)` 返回 Lua 值。对象和数组变成表，数组下标从 1 开始。`null` 对应 `nil`，数组中的空位不改变后续下标。有空位的数组按预期下标读取，避免依赖 `#` 和 `ipairs`。数字为双精度，超过精确整数范围的标识符应由服务端以字符串返回。
+
+检查 HTTP 状态、响应类型和字段后再展示数据。勿记录密钥、请求或响应正文。
+
 ## B 站响应与消息入口
 
 [哔哩哔哩](../examples/plugins.md#哔哩哔哩)另外携带 `island/bilibili.dll`。`local bili = require "island.bilibili"`。

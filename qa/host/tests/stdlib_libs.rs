@@ -194,6 +194,37 @@ fn utf8_matches_lua53_byte_positions_and_errors() -> Result {
     Ok(())
 }
 
+#[test]
+fn json_preserves_text_and_array_positions_and_recovers_after_invalid_input() -> Result {
+    let f = Fixture::new()?;
+    f.lua
+        .load(
+            r#"
+        local json = require "island.json"
+        local text = '译文 "}, "secret":true\n\\\0☃'
+        local quoted = assert(json.quote(text))
+        local reply = assert(json.decode('{"text":[' .. quoted .. ',null,-1.5],"ok":false}'))
+        assert(reply.text[1] == text and reply.text[2] == nil and reply.text[3] == -1.5)
+        assert(reply.ok == false and reply.secret == nil)
+        assert(json.decode('{"a\\u0000b":true}')["a\0b"] == true)
+        assert(json.decode("null") == nil and select(2, json.decode("null")) == nil)
+        local nested = string.rep("[", 40) .. "1" .. string.rep("]", 40)
+        local value = assert(json.decode(nested))
+        for i = 1,40 do value = value[1] end
+        assert(value == 1)
+        local deep = string.rep("[", 200) .. "1" .. string.rep("]", 200)
+        for _, body in ipairs({'{"key":', "1e999", deep, "\255", "1"..string.rep(" ", 1024*1024)}) do
+            local bad, err = json.decode(body)
+            assert(bad == nil and type(err) == "string")
+        end
+        assert(not json.quote("\255") and json.decode('"\\u2603"') == "☃")
+        "#,
+        )
+        .exec()?;
+    f.pairs(0);
+    Ok(())
+}
+
 // A wrong DLL, URL or command line should fail the test even if no peer ever connects.
 fn accept_peer(listener: &TcpListener) -> io::Result<TcpStream> {
     listener.set_nonblocking(true)?;
