@@ -16,6 +16,8 @@
 | [`translate`](translate.md) | `island/clipboard.dll`、`island/http.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll` | 划词后点击胶囊，使用免密钥的 Google 网页翻译或 DeepL 官方 API，滚动查看长译文并按需复制全文 |
 | [`weather`](weather.md) | `island/http.dll`、`island/json.dll` | 手动添加和切换城市，查看天气、降雨和风，展开后全幅背景随昼夜和天气变化 |
 
+商店图标保存在 `plugins/<id>.store/icon.png`，均为 256 × 256 PNG。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)。其余九枚由 `gpt-image-2.6-sunburst` 成组生成后分切、调色。
+
 各插件为每个 Channel 提供预览，以下内容分别展示。桌面同时最多有一个展开体。
 
 ![计时、媒体、后台任务与不同打扰等级的电量提醒](plugin-presentation.png)
