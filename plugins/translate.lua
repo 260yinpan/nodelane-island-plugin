@@ -3,11 +3,11 @@
 @id          translate
 @name        划词翻译
 @description 选中文字后点击光标旁的「译」，将选区发送给所选翻译服务
-@version     0.1.3
+@version     0.1.4
 @author      Island
 @api         1
 @min_host    0.3.0
-@icon        Globe
+@icon        translate.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==
@@ -195,11 +195,11 @@ local stop = selection.watch(function(token)
   local job = { token = token, original = "", translated = "", count = 0 }
   active = job
 
-  local function current()
+  local function current(ready)
     if active ~= job then return false end
-    if selection.current(token) then return true end
-    finish(true)
-    return false
+    local valid = selection.current(token, ready)
+    if valid == false then finish(true) end
+    return valid
   end
   local function update()
     job.handle:update { view = result(job) }
@@ -216,7 +216,7 @@ local stop = selection.watch(function(token)
     update()
   end
   function job.resume()
-    if not current() or job.cancel or job.done then return end
+    if job.cancel or job.done or not current(job.resume) then return end
     if job.error then job.error = nil; update() end
     local function fail(message)
       job.key, job.cancel, job.error = nil, nil, message
@@ -226,7 +226,7 @@ local stop = selection.watch(function(token)
       local part = job.part
       job.original = job.original .. part
       job.translated = job.translated .. (text or part)
-      job.part, job.cancel = nil, nil
+      job.part, job.cancel, job.key = nil, nil, nil
       if text then
         local name = language(source)
         job.from = job.from and job.from ~= name and "多种语言" or name
@@ -241,7 +241,7 @@ local stop = selection.watch(function(token)
       if job.cursor then job.resume() end
     end
     local function received(reply, err)
-      if not current() then return end
+      if not current(function() received(reply, err) end) then return end
       if err == "timeout" then return fail("请求超时") end
       if not reply then return fail("连接失败，请检查网络") end
       if reply.status == 429 then return fail("请求受限，请稍后重试") end
@@ -265,12 +265,12 @@ local stop = selection.watch(function(token)
       append(text, source)
     end
     local function send()
-      local key = job.key
-      job.key = nil
+      if active ~= job then return end
       if not job.part:find("%S") then return append() end
-      local request = provider.request(job.part, cfg.target, key)
+      local request = provider.request(job.part, cfg.target, job.key)
       if not request then return fail("选区无效，请重新选择") end
-      if not current() then return end
+      if not current(send) then return end
+      job.key = nil
       local ok, stop = pcall(http.request_async, request, received)
       if not ok or not stop then return fail("请求失败") end
       job.cancel = stop
@@ -283,7 +283,7 @@ local stop = selection.watch(function(token)
     end
     if job.part then return send() end
     job.cancel = selection.read(token, function(text, err, cursor)
-      if not current() then return end
+      if current() == false then return end
       if err or not text then return fail("选区读取失败") end
       job.part, job.cursor, job.cancel = text, cursor, nil
       if cursor and not job.long then

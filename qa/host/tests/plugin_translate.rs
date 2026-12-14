@@ -127,7 +127,7 @@ fn google_reads_and_copies_only_on_explicit_actions() {
     let (f, mut host) = open("");
     let s = select(&host);
     let spec = &host.plugins()[0];
-    assert_eq!(spec.icon, PluginIcon::parse("Globe"));
+    assert_eq!(spec.icon, PluginIcon::parse("translate.store/icon.png"));
     let provider = spec.schema.get("provider").unwrap();
     let SettingType::Select { options, .. } = &provider.kind else {
         panic!("缺少翻译服务选择")
@@ -278,7 +278,7 @@ fn errors_do_not_retry_forward_or_disclose_raw_responses() {
     assert!(!trace(&f).contains("secret"));
 }
 
-fn click(host: &PluginHost, s: &ActivitySnapshot, key: &str) -> Box<ActivitySnapshot> {
+fn press(host: &PluginHost, s: &ActivitySnapshot, key: &str) {
     let view = layout(s);
     let button = view
         .buttons()
@@ -290,7 +290,36 @@ fn click(host: &PluginHost, s: &ActivitySnapshot, key: &str) -> Box<ActivitySnap
         path: button.path.clone(),
         toggle: None,
     }));
+}
+
+fn click(host: &PluginHost, s: &ActivitySnapshot, key: &str) -> Box<ActivitySnapshot> {
+    press(host, s, key);
     updated(next(host))
+}
+
+#[test]
+fn retry_waits_for_the_same_selection_and_never_republishes_or_sends_after_revocation() {
+    let (f, mut host) = open("");
+    let s = request(&host);
+    let error = reply(&host, "status 429");
+    step(&host, "checking");
+    press(&host, &error, "resume");
+    assert!(step(&host, "checking").is_empty());
+    assert_eq!(trace(&f), "read\nrequest\n");
+    assert_eq!(reply(&host, "select A").id, s.id);
+    assert!(step(&host, "select A").is_empty());
+    assert_eq!(trace(&f), "read\nrequest\nrequest\n");
+    let error = reply(&host, "error timeout");
+    step(&host, "checking");
+    press(&host, &error, "resume");
+    assert_eq!(step(&host, "select"), [HostCommand::End(s.id)]);
+    let closed = expand(&host);
+    step(&host, "checking");
+    assert!(step(&host, "read").is_empty());
+    assert!(host.route(StageEvent::TransientEnded(closed.id)));
+    assert!(step(&host, "verified").is_empty());
+    assert_eq!(host.unload("translate"), UnloadResult::Exited);
+    assert_eq!(trace(&f), "read\nrequest\nrequest\nread\nstop\n");
 }
 
 fn body(s: &ActivitySnapshot) -> &str {
@@ -351,6 +380,7 @@ fn deepl_retries_the_failed_read_or_request_without_resending_finished_blocks() 
     let original = "e\u{301} ✨\u{2028}第一段。\r\n\r\n";
     step(&host, &format!("sample {original}"));
     assert!(step(&host, "more").is_empty());
+    assert!(step(&host, "select A").is_empty());
     for (status, message) in [
         ("status 403", "检查偏好中的密钥"),
         ("status 456", "翻译额度"),

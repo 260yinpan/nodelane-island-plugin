@@ -1,6 +1,6 @@
 -- 代替选区、凭据、剪贴板和网络，只记录阶段名，故意允许已取消的回执迟到。
 local watch, token, read, late_read, pending, late, key, failure
-local cursor, copied, revoked
+local cursor, copied, revoked, checking, resume
 local sample = "雪 +\n🚀&%?\""
 local function trace(event)
   local file = assert(io.open(island.native("events"), "ab"))
@@ -62,10 +62,20 @@ package.loaded["island.http"] = {
 
 island.on("step", function(input)
   local op, arg = input:match("^(%S+)%s?(.*)$")
-  if op == "select" then
-    token = arg ~= "" and arg or nil
-    cursor, revoked = nil, false
-    watch(token)
+  if op == "select" or op == "verified" then
+    checking = false
+    if op == "select" then
+      local next_token = arg ~= "" and arg or nil
+      if token ~= next_token or revoked then cursor, resume = nil, nil end
+      token, revoked = next_token, false
+      watch(token)
+    end
+    if resume then
+      local ready = resume
+      resume = nil
+      ready()
+    end
+  elseif op == "checking" then checking = true
   elseif op == "key" then key = arg
   elseif op == "fail" then failure = arg
   elseif op == "sample" then sample = arg
@@ -99,7 +109,11 @@ return {
     watch = fn
     return function() trace("stop") end
   end,
-  current = function(id) return id == token and not revoked end,
+  current = function(id, ready)
+    if id ~= token or revoked then return false end
+    if not checking then return true end
+    if ready then resume = ready end
+  end,
   read = function(id, cb, position)
     assert(token and id == token and not read)
     if not position then cursor = nil end
