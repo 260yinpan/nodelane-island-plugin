@@ -488,12 +488,12 @@ function logout(ctx)
     clearing, notice = true, "正在清除专属网页的登录资料…"
     show_page()
     request("logout", function(ok)
+        ns.close()
         if not ok then
             clearing = "retry"
             notice = marked and "清除未完成，请重试退出并清除" or "清除失败，关闭或重载可能恢复原会话，请先重试"
             return show_page()
         end
-        ns.close()
         profile, clearing = nil, false
         local saved = ctx.session:is_open() and pcall(ctx.config.commit,
             { settings = { account = {} }, secrets = { [slot] = false } })
