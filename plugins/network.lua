@@ -3,7 +3,7 @@
 @id          network
 @name        网络速度
 @description 主接口网速、出口 IP 与国家或地区、近 24 小时和累计流量
-@version     0.2.0
+@version     0.2.1
 @author      Island
 @api         1
 @icon        Globe
@@ -31,7 +31,8 @@ local ui, color, gap = island.ui, p.color, p.gap
 -- 同为 API 1 的旧宿主会拒绝 none，加载时只探测一次。
 local instant = pcall(ui.text, "0", { transition = "none" }) and "none" or nil
 local blue, mint = "#50AEFF", "#44E3AB"
-local act, expanded, pending
+local act, pending
+local expanded = false
 local online, serial = island.settings.online_ip, 0
 
 local function cancel()
@@ -283,7 +284,7 @@ local function connection(s)
     }
 end
 
-local function view(s)
+local function view(s, preview)
     local up = speed("Upload", s.row and blue or color.tertiary, s.up)
     local down = speed("Download", s.row and mint or color.tertiary, s.down)
     return {
@@ -294,7 +295,9 @@ local function view(s)
             leading = globe,
             center = identity(s),
             trailing = ui.vstack { spacing = gap.controls, up, down },
-            bottom = ui.pager { key = "pages", overview(s.traffic), cumulative(s.traffic),
+            -- 首行保留速率迁移；四页图表只在展开和预览时构建。
+            bottom = (expanded or preview) and ui.pager {
+                key = "pages", overview(s.traffic), cumulative(s.traffic),
                 ui.vstack { key = "rates", spacing = gap.columns, align = "start",
                     ui.hstack { spacing = 24,
                         trend("Upload", "上传峰值", blue, s.uploads),
@@ -303,7 +306,7 @@ local function view(s)
                     text("最近 30 次采样 · 上传与下载分别按峰值缩放", "caption", color.secondary),
                 },
                 connection(s),
-            },
+            } or nil,
         },
     }
 end
@@ -354,12 +357,12 @@ island.preview(function(request)
             durations[i] = 1
         end
         uploads[30], downloads[30] = 680000, 8400000
-        return { accent = color.accent, view = view {
+        return { accent = color.accent, view = view({
             row = { name = "以太网", ip = "192.0.2.18", link = 1000000000 },
             wan = { ip = "203.0.113.42", country = "新加坡" },
             up = 680000, down = 8400000, traffic = t,
             uploads = uploads, downloads = downloads, durations = durations,
-        } }
+        }, true) }
     end
 end)
 
@@ -372,11 +375,11 @@ act = island.activity {
 -- 即使暂时不可见也按秒计量，避免把隐藏期间的切网误算成流量。
 local tick = island.every(1000, sample)
 island.on("presentation", function(id, mode)
-    if id ~= "speed" then return end
+    if id ~= "speed" or expanded == (mode == "expanded") then return end
     expanded = mode == "expanded"
     local s = act.state
-    local wan = query(s.row, s.wan)
-    if wan ~= s.wan then act:set { wan = wan } end
+    -- 即使外网信息命中缓存，也要立即用最新采样补齐或撤下分页。
+    act:set { wan = query(s.row, s.wan) }
 end)
 island.on("settings", function(cfg)
     online = cfg.online_ip

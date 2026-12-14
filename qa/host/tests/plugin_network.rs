@@ -159,7 +159,7 @@ fn resident_plugin_samples_windows_previews_and_releases_the_dll() {
     let mut host = f.start();
     let spec = &host.plugins()[0];
     assert_eq!(spec.name, "网络速度");
-    assert_eq!(spec.version, "0.2.0");
+    assert_eq!(spec.version, "0.2.1");
     assert_eq!(
         spec.policy.channels["speed"],
         ChannelPolicy::DEFAULT_ACTIVITY
@@ -168,10 +168,10 @@ fn resident_plugin_samples_windows_previews_and_releases_the_dll() {
     let view = expanded(&snapshot(&host));
     assert!(loaded());
     preview::check(&host, "network", "speed", "203.0.113.42");
+    preview::check(&host, "network", "speed", "近 24 小时");
     if !has(&view, "未连接网络") {
-        // 只读本地路由，不展开、不联网；确认下一秒仍有真实定时器驱动采样。
-        assert_eq!(addresses(&view), 1);
-        snapshot(&host);
+        // 不展开、不联网；确认真实定时器仍驱动采样，但不发布分页。
+        assert!(snapshot(&host).views.expanded.bottom.is_none());
     }
     assert_eq!(host.unload("network"), UnloadResult::Exited);
     assert!(!loaded());
@@ -305,9 +305,17 @@ fn check(s: &ActivitySnapshot, rates: [&str; 2], totals: [&str; 2]) -> Layout {
 #[test]
 fn counters_use_elapsed_time_and_rebase_across_resets_switches_and_outages() {
     let f = simulated();
+    fs::write(
+        f.dir.join("config.toml"),
+        "[plugins.network.settings]\nonline_ip = false\n",
+    )
+    .unwrap();
     let mut host = f.start();
     let idle = ["0 B/s"; 2];
+    assert!(snapshot(&host).views.expanded.bottom.is_none());
+    present(&host, Presentation::Expanded);
     let initial = check(&snapshot(&host), idle, ["8.0 KB", "800 MB"]);
+    assert_eq!(addresses(&initial), 1);
     assert!(has(&initial, "近 24 小时") && has(&initial, "总流量"));
     assert!(has(&initial, "2.0 KB") && has(&initial, "6.0 KB"));
     assert!(has(&initial, "75%"));
@@ -321,7 +329,12 @@ fn counters_use_elapsed_time_and_rebase_across_resets_switches_and_outages() {
     assert_eq!(reading(&initial, "received", Some(1)), "600 MB");
     assert_eq!(reading(&initial, "utilization", Some(3)), "—");
     assert_eq!(reading(&initial, "Download:mean", Some(3)), "—");
+    present(&host, Presentation::Compact);
+    assert!(snapshot(&host).views.expanded.bottom.is_none());
     send(&host, "sample", "2 A 192.0.2.8 4003000 51000000");
+    assert!(snapshot(&host).views.expanded.bottom.is_none());
+    // 收起期间照常计量，重新展开不必等待下一个采样节拍。
+    present(&host, Presentation::Expanded);
     let view = check(
         &snapshot(&host),
         ["1.5 KB/s", "21 MB/s"],
@@ -398,6 +411,8 @@ fn connection_window_includes_idle_samples_and_retires_the_oldest_rate() {
     let f = simulated();
     let host = f.start();
     snapshot(&host);
+    present(&host, Presentation::Expanded);
+    snapshot(&host);
     let sample = |at| {
         send(
             &host,
@@ -443,7 +458,9 @@ fn expanded_only_lookup_handles_failure_manual_refresh_cache_settings_and_late_r
     assert_eq!(reading(&ready, "day", Some(0)), "11 KB");
     assert_eq!(reading(&ready, "total", Some(0)), "800 MB");
     present(&host, Presentation::Compact);
+    assert!(snapshot(&host).views.expanded.bottom.is_none());
     present(&host, Presentation::Expanded);
+    assert_eq!(reading(&next(), "lan", Some(3)), "192.0.2.8");
     send(&host, "sample", "299 A 192.0.2.8 4003000 9000000");
     assert!(has(&next(), "加拿大"));
     send(&host, "sample", "302 A 192.0.2.8 4003000 9000000");
