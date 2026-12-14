@@ -3,10 +3,10 @@
 @id          timer
 @name        计时器
 @description 常驻倒计时、预设切换、快捷加时与到期提醒
-@version     0.1.1
+@version     0.1.2
 @author      Island
 @api         1
-@icon        Timer
+@icon        timer.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==
@@ -210,7 +210,7 @@ local function timer_view(s)
       leading = p.dial(icon, cfg.accent, progress, 48, 20),
       center = ui.vstack { spacing = p.gap.title, align = "start",
         ui.text(time, { key = "left", style = "kpi", transition = "numeric" }),
-        ui.text(caption, { key = "sub", style = "caption", transition = "blur" }),
+        ui.text(caption, { key = "sub", style = "caption" }),
       },
       trailing = ui.button(ui.hstack { spacing = 4, align = "center",
         ui.symbol("Clock", { size = 14, color = color.secondary }),

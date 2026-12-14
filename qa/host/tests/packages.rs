@@ -126,6 +126,8 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
             |dest| {
                 fs::create_dir(dest)?;
                 package::extract(&bytes, &verified, dest).map_err(io::Error::other)?;
+                let icon = dest.join(r.icon.as_ref().unwrap());
+                assert_eq!(fs::read(icon)?, fs::read(store.join("icon.png"))?);
                 assert_eq!(
                     fs::read(dest.join("init.lua"))?,
                     fs::read(source.join(format!("{}.lua", r.id)))?
@@ -180,6 +182,11 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
     };
     for plugin in &plugins {
         let spec = &plugin.spec;
+        assert!(
+            spec.decode_icon(32.)?.is_some(),
+            "无法解码图标：{}",
+            spec.id
+        );
         for (name, policy) in &spec.policy.channels {
             let channel = name.to_string();
             let request = match policy {

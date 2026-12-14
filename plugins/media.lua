@@ -3,10 +3,10 @@
 @id          media
 @name        正在播放
 @description 系统媒体播控、音量与同步歌词
-@version     0.2.3
+@version     0.2.4
 @author      Island
 @api         1
-@icon        Music
+@icon        media.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==
@@ -165,7 +165,7 @@ local function lyrics_page(s, xl)
     if not lines or #lines == 0 then
         local message = not cfg.online_lyrics and "已关闭联网歌词"
             or (not lines and can_lookup(s) and "正在匹配歌词…" or "暂无同步歌词")
-        page[1] = ui.text(message, { style = "subtitle", color = color.tertiary, transition = "blur" })
+        page[1] = ui.text(message, { style = "subtitle", color = color.tertiary })
     else
         -- 首尾留空位，当前句始终在同一高度，第一句到第二句也随整页上移。
         local count, height = xl and 5 or 2, xl and 28 or 20
@@ -298,7 +298,7 @@ local function view(s)
         compact = {
             leading = ui.hstack { spacing = p.gap.inline,
                 s.images.compact or ui.symbol("Music", { key = "cover_icon", color = cfg.accent }),
-                ui.text(title, { key = "title", color = color.primary, transition = "blur" }),
+                ui.text(title, { key = "title", color = color.primary }),
             },
             trailing = waveform(s, false),
         },

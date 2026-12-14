@@ -3,10 +3,10 @@
 @id          battery
 @name        电池
 @description 电量按需指示与充电、低电量、电量告急分级提醒
-@version     0.1.2
+@version     0.1.3
 @author      Island
 @api         1
-@icon        Battery
+@icon        battery.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==
@@ -70,7 +70,7 @@ local function percentage(pct, style, color, key)
 end
 
 local function caption(text)
-  return ui.text(text, { style = "caption", transition = "blur" })
+  return ui.text(text, { style = "caption" })
 end
 
 local function remaining_time(seconds)

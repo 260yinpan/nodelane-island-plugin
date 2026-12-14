@@ -46,9 +46,10 @@ try {
     [void][IO.Directory]::CreateDirectory($output)
     foreach ($id in $Only) {
         $dir = Join-Path $stage $id
-        [void][IO.Directory]::CreateDirectory($dir)
+        # 源码和安装目录共用 @icon 相对路径，运行包只带图标，不带展示截图。
+        [void][IO.Directory]::CreateDirectory("$dir\$id.store")
         Copy-Item -LiteralPath "plugins\$id.lua" -Destination "$dir\init.lua"
-        # CLI 从入口目录的同级读取商店资料，不能把图片放入运行时 ZIP。
+        Copy-Item -LiteralPath "plugins\$id.store\icon.png" -Destination "$dir\$id.store"
         Copy-Item -LiteralPath "plugins\$id.store" -Destination "$dir.store" -Recurse
         foreach ($name in $modules[$id]) {
             [void][IO.Directory]::CreateDirectory("$dir\island")

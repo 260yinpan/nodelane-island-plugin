@@ -3,10 +3,10 @@
 @id          devices
 @name        设备连接
 @description 蓝牙与音频外设连接、断开提示
-@version     0.1.2
+@version     0.1.3
 @author      Island
 @api         1
-@icon        Headphones
+@icon        devices.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==

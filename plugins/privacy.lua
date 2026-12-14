@@ -3,10 +3,10 @@
 @id          privacy
 @name        隐私指示
 @description 麦克风与摄像头实时占用隐私指示
-@version     0.1.1
+@version     0.1.2
 @author      Island
 @api         1
-@icon        Mic
+@icon        privacy.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==
@@ -170,7 +170,7 @@ local function symbol(sensor, size)
 end
 
 local function changing_text(value, key, style, color)
-  return ui.text(value, { key = key, style = style, color = color, transition = "blur" })
+  return ui.text(value, { key = key, style = style, color = color })
 end
 
 local function source(sensor, key, value)

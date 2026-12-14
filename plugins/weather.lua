@@ -3,11 +3,11 @@
 @id          weather
 @name        天气
 @description 切换关注的城市，查看天气、体感、逐时和未来 6 天的气温与降水预报
-@version     0.1.3
+@version     0.1.4
 @author      Island
 @api         1
 @min_host    0.3.0
-@icon        Cloud
+@icon        weather.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==

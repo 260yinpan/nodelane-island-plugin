@@ -45,7 +45,7 @@ local function task_view(s)
   local value, amount = progress(e.items)
   local status = value and e.show_percent
     and ui.text(string.format("%.0f%%", value * 100), { key = "percent", style = "metric", transition = "numeric" })
-    or ui.text(e.phase, { key = "phase", transition = "blur" })
+    or ui.text(e.phase, { key = "phase" })
   local bottom = p.actions(e.actions)
   if value then
     bottom = ui.vstack { spacing = p.gap.controls, align = "start",
@@ -62,7 +62,7 @@ local function task_view(s)
 end
 
 local function alert(batch, channel, icon, color, label, detail)
-  local status = ui.text(label, { key = "result", color = color, transition = "blur" })
+  local status = ui.text(label, { key = "result", color = color, transition = "fade" })
   return island.alert {
     id = batch.id .. ":" .. channel, channel = channel, accent = color,
     view = p.alert {

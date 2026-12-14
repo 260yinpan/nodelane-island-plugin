@@ -3,10 +3,11 @@
 @id          resources
 @name        资源占用
 @description 查看 CPU、GPU、内存和磁盘负载、各逻辑处理器频率及高占用进程
-@version     0.2.2
+@version     0.2.3
 @author      Island
 @api         1
-@icon        
+@min_host    0.4.0
+@icon        resources.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==
@@ -53,8 +54,6 @@ resident = "always"
 local resources = require "island.resources"
 local p = require "island.presentation"
 local ui, cfg, color = island.ui, island.settings, p.color
--- 同为 API 1 的旧宿主会拒绝 none，加载时只探测一次。
-local instant = pcall(ui.text, "0", { transition = "none" }) and "none" or nil
 local act, sampler, tick
 local expanded, idle_pages = false, nil
 local order = { "cpu", "gpu", "memory", "disk" }
@@ -78,7 +77,7 @@ local function tint(v)
 end
 
 local function text(value, style, tint, key, width)
-    return ui.text(value or "—", { style = style, key = key, transition = instant,
+    return ui.text(value or "—", { style = style, key = key, transition = "none",
         frame = width and { w = width }, color = value and (tint or color.primary) or color.tertiary })
 end
 
