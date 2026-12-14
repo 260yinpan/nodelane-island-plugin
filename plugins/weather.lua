@@ -21,7 +21,8 @@ forecast = { kind = "activity", label = "天气与降水", resident = "always" }
 local ui, p = island.ui, require "island.presentation"
 local color, gap = p.color, p.gap
 local sky_blue, gold, ice = "#85D9FF", "#FFD479", "#D9F2FF"
-local act, refresh, switch
+local act, refresh, activate
+local cache = {}
 local conditions = {
     [0] = "晴", [1] = "晴间少云", [2] = "多云", [3] = "阴", [45] = "雾", [48] = "雾凇",
     [51] = "毛毛雨", [53] = "毛毛雨", [55] = "毛毛雨", [56] = "冻毛毛雨", [57] = "冻毛毛雨",
@@ -218,16 +219,20 @@ local function decode(data)
     local function today(column)
         if same_day and type(column) == "table" then return column[1] end
     end
+    local low, high = today(daily.temperature_2m_min), today(daily.temperature_2m_max)
     local s = {
         at = time, day = c.is_day == 1, kind = scene(c.weather_code),
         weather = conditions[c.weather_code] or "天气未知", temperature = temperature,
-        feels = degrees(c.apparent_temperature) or "—", high = degrees(today(daily.temperature_2m_max)) or "—",
-        low = degrees(today(daily.temperature_2m_min)) or "—", sunrise = clock(today(daily.sunrise)),
-        sunset = clock(today(daily.sunset)), uv = number(c.uv_index, 0, 100),
-        wind = speed == 0 and "静风" or direction and winds[math.floor(direction / 45 + 0.5) % 8 + 1] or "风向",
+        feels = degrees(c.apparent_temperature) or "—", high = degrees(high), low = degrees(low),
+        sunrise = clock(today(daily.sunrise)), sunset = clock(today(daily.sunset)), uv = number(c.uv_index, 0, 100),
+        wind = speed == 0 and "静风" or direction and winds[math.floor(direction / 45 + 0.5) % 8 + 1],
         speed = speed, gust = number(c.wind_gusts_10m, 0, 200), humidity = number(c.relative_humidity_2m, 0, 100),
         visibility = number(c.visibility, 0, 1000000), hours = {},
     }
+    -- 实况与日预报可能来自不同轮次；用原始温度定位，超界贴边，缺测或等温时不画温标。
+    if s.low and s.high and high > low then
+        s.position = math.max(0, math.min(1, (c.temperature_2m - low) / (high - low)))
+    end
     local h = type(data.hourly) == "table" and data.hourly or {}
     -- 气温取当地整点，雨量取此前一小时。缺测保持原始列，不用 # 或 ipairs 截断稀疏数组。
     for i = 2, 7 do
@@ -243,22 +248,45 @@ local function decode(data)
     return s
 end
 
-local function caption(value)
-    return ui.text(value, { style = "caption", color = color.primary })
+local function location(place)
+    return place and ("latitude=%.5f&longitude=%.5f"):format(place.latitude, place.longitude)
+end
+
+local function caption(value, tint)
+    return ui.text(value, { style = "caption", color = tint or ice })
 end
 
 local function metric(value, tint)
     return ui.text(value, { style = "metric", color = tint or color.primary, transition = "numeric" })
 end
 
+local function reading(label, value, tint, align)
+    return ui.vstack { align = align, frame = { w = "fill" }, spacing = gap.inline,
+        caption(label, tint), metric(value or "—") }
+end
+
+local function temperature_range(d)
+    return ui.vstack { spacing = gap.inline, frame = { w = 88 },
+        ui.hstack { reading("最低", d.low, sky_blue, "start"), reading("最高", d.high, gold, "end") },
+        d.position and ui.canvas(88, 8, function(g)
+            g:rect(0, 2, 88, 4, { corner = 2, color = g:linear_gradient(0, 0, 88, 0,
+                {{0, sky_blue}, {0.5, ice}, {1, gold}}) })
+            local x = 4 + 80 * d.position
+            disc(g, x, 4, 4, "#10243F")
+            disc(g, x, 4, 2.75, color.primary)
+        end, { key = "range" }) or nil,
+    }
+end
+
 local function chart(hours)
-    local cols = { ui.vstack { spacing = 4, align = "start", frame = { w = 56 },
-        caption("当地时间"), ui.text("天气", { style = "caption", color = color.primary, frame = { h = 20 } }),
-        metric("气温"), metric("降水概率", sky_blue), caption("雨量 mm") } }
+    local cols = { frame = { w = "fill" }, padding = { x = 10 },
+        ui.vstack { spacing = 5, frame = { w = 52 },
+            caption("当地时间"), ui.text("天气", { style = "caption", color = ice, frame = { h = 22 } }),
+            metric("气温"), metric("降水概率", sky_blue), caption("雨量 mm") } }
     for i, hour in ipairs(hours) do
-        local sky = hour.kind ~= "unknown" and icon(hour.kind, hour.day, 20, "hour:" .. i)
-            or ui.text("—", { frame = { h = 20 } })
-        cols[i + 1] = ui.vstack { spacing = 4, frame = { w = "fill" },
+        local sky = hour.kind ~= "unknown" and icon(hour.kind, hour.day, 22, "hour:" .. i)
+            or ui.text("—", { frame = { h = 22 } })
+        cols[i + 1] = ui.vstack { spacing = 5, frame = { w = "fill" },
             caption(hour.at), sky, metric(hour.temperature),
             metric(hour.chance and ("%.0f%%"):format(hour.chance) or "—", sky_blue),
             caption(hour.rain and ("%.1f"):format(hour.rain) or "—") }
@@ -275,53 +303,82 @@ local function source()
     end
 end
 
-local function details(s)
-    local d = s.data
-    local function reading(label, value)
-        return ui.vstack { frame = { w = "fill" }, spacing = gap.inline, caption(label), metric(value or "—") }
-    end
+local function details(d)
     local function speed(value) return value and ("%.1f m/s"):format(value) end
-    return ui.vstack { spacing = gap.columns, frame = { w = "fill" },
+    return ui.vstack { spacing = 16, frame = { w = "fill" },
         ui.hstack {
-            reading(d.wind, speed(d.speed)), reading("阵风", speed(d.gust)),
-            reading("相对湿度", d.humidity and ("%.0f%%"):format(d.humidity)),
-            reading("紫外线指数", d.uv and ("%.1f"):format(d.uv)) },
+            reading("风向", d.wind), reading("风速", speed(d.speed)), reading("阵风", speed(d.gust)),
+            reading("相对湿度", d.humidity and ("%.0f%%"):format(d.humidity)) },
         ui.hstack {
+            reading("紫外线指数", d.uv and ("%.1f"):format(d.uv)),
             reading("能见度", d.visibility and ("%.1f km"):format(d.visibility / 1000)),
-            reading("日出", d.sunrise), reading("日落", d.sunset),
-            ui.button(ui.vstack { spacing = gap.inline, caption("数据来源"), caption(s.source_error and "见插件偏好" or "Open-Meteo") },
-                source, { key = "source", accessible_name = "打开天气数据来源 Open-Meteo", accent = "#FFFFFF30",
-                    frame = { w = "fill", h = p.size.control } }) },
+            reading("日出", d.sunrise), reading("日落", d.sunset) },
     }
 end
 
-local function toolbar(s, warning)
-    local count, d = #s.cities, s.data
-    local function arrow(offset, symbol, label)
-        return ui.button(ui.symbol(symbol, { size = p.size.icon }), function() switch(offset) end, {
-            key = symbol, accessible_name = label,
-            frame = { w = p.size.control, h = p.size.control } })
-    end
-    local cities = count > 1 and ui.hstack { spacing = gap.inline, shrink = false,
-        arrow(-1, "ChevronLeft", "上一个城市"), metric(s.index .. "/" .. count),
-        arrow(1, "ChevronRight", "下一个城市") }
-    local status = d and caption(d.at .. " 更新") or warning
-    if d and warning then
-        status = ui.vstack { spacing = gap.title, align = "start", shrink = false,
-            ui.hstack { spacing = gap.title, warning, caption("更新失败") }, caption("上次 " .. d.at) }
-    end
-    return ui.hstack { spacing = gap.inline,
-        cities or ui.text(s.details and "天气详情" or "逐时预报", { style = "title" }),
-        status, ui.spacer(0),
-        d and ui.button(ui.text(s.details and "逐时" or "详情"), function()
-            act:set { details = not act.state.details }
-        end, { key = s.details and "forecast" or "details",
-            accessible_name = s.details and "查看逐时预报" or "查看天气详情",
-            frame = { w = 52, h = p.size.control } }) or nil,
-        ui.button(ui.symbol("Refresh", { size = p.size.icon }), function() refresh(true) end, {
-            key = "refresh:" .. (s.revision or 0), accessible_name = "刷新天气",
-            frame = { w = p.size.control, h = p.size.control }, loading = s.loading }),
+local function city_page(s, first)
+    local last = math.min(first + 2, #s.cities)
+    -- 首页留给预报，其余七页每页三城。相邻两组的交界页共用 Key，换组后停在相接的那一端。
+    local edge = first == s.group_start + 18
+    local jump
+    if edge and last < #s.cities then jump = last + 1
+    elseif first == s.group_start and first > 1 then jump = first - 21 end
+    local rows = { key = "cities:" .. (edge and first + 3 or first), spacing = gap.title, frame = { w = "fill" },
+        ui.hstack { spacing = gap.controls, padding = { x = gap.columns }, frame = { h = 24 },
+            caption("切换城市"), ui.spacer(), caption(("%d–%d / %d"):format(first, last, #s.cities)),
+            jump and ui.button(caption(edge and "下一组" or "上一组"), function() act:set { group_start = jump } end,
+                { key = "group:" .. jump, frame = { w = 56, h = 24 }, accent = "#FFFFFF55" }) or nil },
     }
+    for i = first, last do
+        local city, current = s.cities[i], i == s.index
+        local last_report = cache[location(city)]
+        local d = last_report and last_report.data
+        local row = ui.hstack { spacing = gap.controls, padding = { x = 12 }, frame = { w = "fill" },
+            ui.symbol(current and "Check" or "Location", { size = 14, color = current and sky_blue or ice }),
+            ui.text(city.name, { style = "title", layout_priority = 1 }),
+            ui.text(city.region or "", { style = "caption", color = ice, frame = { w = "fill" } }),
+            current and caption("当前", sky_blue) or d and caption("上次 " .. d.at .. " · " .. d.temperature) or nil }
+        rows[#rows + 1] = ui.button(row, function() activate(s.cities, i) end, {
+            key = "city:" .. city.id, accessible_name = "查看" .. city.name .. (city.region or "") .. "天气",
+            frame = { w = "fill", h = p.size.control }, accent = current and "#85D9FF80" or "#FFFFFF40" })
+    end
+    return ui.vstack(rows)
+end
+
+local function footnote(symbol, text, action, opts)
+    opts.frame, opts.accent = { h = 26 }, "#FFFFFF38"
+    return ui.button(ui.hstack { spacing = gap.inline, padding = { x = gap.controls },
+        ui.symbol(symbol, { size = 12, color = ice }), caption(text) }, action, opts)
+end
+
+local function pages(s)
+    local d, revision = s.data, ":" .. (s.revision or 0)
+    -- 透明底只让读数响应点按；刷新与署名单独命中，纵向拖动由宿主接管。
+    local body = d and ui.button(s.details and details(d) or chart(d.hours), function()
+        act:set { details = not act.state.details }
+    end, { key = (s.details and "forecast" or "details") .. revision,
+        accessible_name = s.details and "查看逐时预报" or "查看天气详情",
+        frame = { w = "fill", h = 112 }, accent = "#FFFFFF00" })
+        or ui.zstack { frame = { w = "fill", h = 112 },
+            ui.text(s.failed and "暂时无法获取天气，请重试" or "正在获取天气…") }
+    local stamp = d and (s.failed and "上次 " .. d.at or d.at .. " 更新") or "重试"
+    local update = footnote("Refresh", stamp, function() refresh(true) end,
+        { key = "refresh" .. revision, accessible_name = "刷新天气", loading = s.loading, shrink = false })
+    local note
+    if d and s.details then
+        note = footnote("Globe", s.source_error and "见插件偏好" or "Open-Meteo", source,
+            { key = "source", accessible_name = "打开天气数据来源 Open-Meteo" })
+    elseif #s.cities > 1 then note = caption(d and "点按预报看详情 · 滚动选城" or "滚动选城")
+    elseif d then note = caption("点按预报看详情") end
+    local home = ui.vstack { key = "overview", spacing = gap.title, frame = { w = "fill" }, body,
+        ui.hstack { spacing = gap.inline, update, ui.spacer(), note } }
+    if #s.cities == 1 then return home end
+    -- 翻页只切换宿主预排的视图，不触发网络请求。点选城市再换分页器 Key，回首页并同步整片天空。
+    local list = { key = "weather" .. revision, home }
+    for i = s.group_start, math.min(s.group_start + 18, #s.cities), 3 do
+        list[#list + 1] = city_page(s, i)
+    end
+    return ui.pager(list)
 end
 
 local function view(s)
@@ -337,14 +394,7 @@ local function view(s)
             break
         end
     end
-    local warning = s.failed and ui.symbol("Warning", { key = "stale", size = p.size.icon, color = color.warning }) or nil
-    local bottom
-    if s.expanded then
-        local body = d and (s.details and details(s) or chart(d.hours))
-            or ui.text(s.failed and "暂时无法获取天气，请重试" or "正在获取天气…")
-        bottom = ui.vstack { spacing = gap.controls, frame = { w = "fill" }, toolbar(s, warning),
-            ui.zstack { frame = { w = "fill", h = 96 }, body } }
-    end
+    local warning = s.failed and ui.symbol("Warning", { key = "stale", size = 14, color = color.warning }) or nil
     local function sky(size)
         return d and icon(d.kind, d.day, size) or ui.symbol("Cloud", { key = "sky", size = size, color = sky_blue })
     end
@@ -357,16 +407,17 @@ local function view(s)
     if warning then reading = ui.hstack { spacing = gap.inline, reading, warning } end
     return {
         compact = { leading = small, trailing = reading }, minimal = small,
-        expanded = { size = "xl", leading = sky(58), bottom = bottom,
-            background = s.expanded and d and backdrop(d.kind, d.day) or nil,
-            center = ui.hstack { spacing = gap.columns,
-                ui.vstack { spacing = gap.title, align = "start", frame = { w = "fill" },
+        expanded = { size = "xl", leading = sky(56), bottom = s.expanded and pages(s) or nil,
+            background = s.expanded and backdrop(d and d.kind or "unknown", d and d.day) or nil,
+            center = ui.vstack { spacing = gap.title, align = "start",
+                ui.hstack { spacing = gap.columns,
                     ui.text(title, { key = "title", style = "title" }),
-                    ui.text(d and d.weather or fallback,
-                        { key = not d and "temperature" or nil, style = "subtitle", color = color.primary }) },
-                d and temperature("kpi") or nil },
-            trailing = d and ui.vstack { align = "end", spacing = gap.title,
-                metric("体感 " .. d.feels), metric("最高 " .. d.high), metric("最低 " .. d.low) } or nil },
+                    d and temperature("kpi") or nil },
+                ui.hstack { spacing = gap.controls,
+                    d and ui.text(d.weather, { style = "subtitle" }) or temperature("subtitle"),
+                    d and metric("体感 " .. d.feels, ice) or nil },
+                warning and ui.hstack { spacing = gap.inline, warning, caption("更新失败", gold) } or nil },
+            trailing = d and temperature_range(d) or nil },
     }
 end
 
@@ -411,10 +462,6 @@ local function city(value)
     return false
 end
 
-local function location(place)
-    return place and ("latitude=%.5f&longitude=%.5f"):format(place.latitude, place.longitude)
-end
-
 local function cities(value)
     local list, indices, by_id = {}, {}, {}
     if type(value) ~= "table" then return list, indices, by_id end
@@ -431,7 +478,6 @@ local function cities(value)
 end
 
 local visible, pending, timer
-local cache = {}
 local forecast = "https://api.open-meteo.com/v1/forecast?%s"
     .. "&current=temperature_2m,weather_code,is_day,wind_speed_10m,wind_direction_10m,"
     .. "apparent_temperature,relative_humidity_2m,uv_index,visibility,wind_gusts_10m"
@@ -466,10 +512,10 @@ refresh = function(force)
     end)
 end
 
-local function activate(list, index)
+activate = function(list, index)
     local s = act.state
     local key = location(list[index])
-    local next_state = { cities = list, index = index, revision = s.revision + 1 }
+    local next_state = { cities = list, index = index, revision = s.revision + 1, group_start = 1 }
     if key ~= location(s.cities[s.index]) then
         stop()
         local last = cache[key]
@@ -478,11 +524,6 @@ local function activate(list, index)
     end
     act:set(next_state)
     refresh()
-end
-
-switch = function(delta)
-    local s = act.state
-    if #s.cities > 1 then activate(s.cities, (s.index - 1 + delta) % #s.cities + 1) end
 end
 
 local function apply(value)
@@ -494,7 +535,7 @@ end
 
 act = island.activity {
     id = "forecast", channel = "forecast", accent = sky_blue, view = view,
-    state = { cities = cities(island.settings.cities), index = 1, revision = 0, expanded = false },
+    state = { cities = cities(island.settings.cities), index = 1, revision = 0, group_start = 1, expanded = false },
 }
 island.on("settings", function(settings) apply(settings.cities) end)
 island.on("presentation", function(id, mode)
@@ -503,7 +544,7 @@ island.on("presentation", function(id, mode)
     if not visible then stop() end
     if act.state.expanded ~= (mode == "expanded") or not visible and act.state.loading then
         act:set { expanded = mode == "expanded", loading = visible and act.state.loading or false,
-            details = mode == "expanded" and act.state.details or false }
+            details = mode == "expanded" and act.state.details or false, group_start = 1 }
     end
     refresh()
 end)

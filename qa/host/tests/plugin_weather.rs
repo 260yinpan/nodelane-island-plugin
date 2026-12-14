@@ -10,10 +10,11 @@ mod support;
 use island_core::{
     activity::{ActivityId, ActivitySnapshot, HostCommand, Presentation},
     arbiter::Owner,
+    geometry::Contour,
     layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
     prefs::{Action, PrefsNode, SettingValue},
     stage::StageEvent,
-    view::{Rect, Size},
+    view::{CanvasOp, CanvasScroll, Rect, Size},
 };
 use island_script::{
     PluginEvent, PluginHost, PluginRouter, PrefsSession, PrefsUpdate, SettingsUpdate, UnloadResult,
@@ -151,14 +152,44 @@ fn compact(s: &ActivitySnapshot, expanded: Option<&Layout>) -> Layout {
 }
 
 fn text_rect(view: &Layout, value: &str) -> Option<Rect> {
+    // 城市列表也有地名和缓存读数，预报只查固定槽和首页。
     view.primitives.iter().find_map(|p| match &p.paint {
-        Paint::Text(t) if t.text.content.as_ref() == value => Some(p.rect),
+        Paint::Text(t) if p.page.unwrap_or(0) == 0 && t.text.content.as_ref() == value => {
+            Some(p.rect)
+        }
         _ => None,
     })
 }
 
 fn has(view: &Layout, value: &str) -> bool {
     text_rect(view, value).is_some()
+}
+
+#[track_caller]
+fn readings(view: &Layout, values: &[&str]) {
+    for value in values {
+        assert!(has(view, value), "缺少 {value}");
+    }
+}
+
+fn marker(view: &Layout) -> Option<f32> {
+    view.primitives.iter().find_map(|p| match &p.paint {
+        Paint::Canvas(c) if p.path.slot == Slot::Trailing => match c.ops.last()? {
+            CanvasOp::Rect { rect, .. } => Some(rect.center().0 / c.width),
+            _ => None,
+        },
+        _ => None,
+    })
+}
+
+fn movement(view: &Layout) -> Option<CanvasScroll> {
+    view.primitives
+        .iter()
+        .filter_map(|p| match &p.paint {
+            Paint::Canvas(c) => c.scroll,
+            _ => None,
+        })
+        .min_by_key(|s| s.period_ms)
 }
 
 fn button<'a>(view: &'a Layout, label: &str) -> &'a Primitive {
@@ -192,7 +223,11 @@ fn live_forecast_and_unload_during_refresh() {
         let view = expanded(&s);
         assert!(!has(&view, "暂时无法获取天气，请重试"));
         if has(&view, "降水概率") {
-            assert!(has(&view, "杭州") && has(&view, "气温") && !has(&view, "最高 —"));
+            readings(&view, &["杭州", "气温", "最高", "最低"]);
+            assert!(
+                !view.primitives.iter().any(|p| p.path.slot == Slot::Trailing
+                    && matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == "—"))
+            );
             click(&host, &view, "刷新天气");
             let HostCommand::Upsert(loading) = next(&host) else {
                 panic!("刷新失败")
@@ -233,18 +268,18 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
                 .count(),
             6
         );
-        assert!(has(view, "22:00") && has(view, "03:00") && has(view, "9%"));
+        readings(view, &["22:00", "03:00", "9%"]);
+        assert!((0.6..0.7).contains(&marker(view).unwrap()));
+        let body = button(view, "查看天气详情");
+        let hit = Contour::new(body.rect, body.radius, 2.);
+        for label in ["当地时间", "03:00", "雨量 mm", "0.2"] {
+            assert!(
+                hit.sdf(text_rect(view, label).unwrap().midpoint()) <= 0.,
+                "{label}"
+            );
+        }
+        assert!(button(view, "刷新天气").rect.y >= body.rect.bottom());
     }
-    let movement = |layout: &Layout| {
-        layout
-            .primitives
-            .iter()
-            .filter_map(|p| match &p.paint {
-                Paint::Canvas(c) => c.scroll,
-                _ => None,
-            })
-            .min_by_key(|s| s.period_ms)
-    };
     assert_eq!(movement(&small), None);
     let rain = movement(&full).unwrap();
     assert!(rain.vertical);
@@ -257,22 +292,9 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
     ] {
         assert_eq!(y(name), y(value));
     }
-    for value in [
-        "阵雨",
-        "体感 15°",
-        "最高 21°",
-        "最低 10°",
-        "-2°",
-        "0°",
-        "3°",
-        "00:00",
-        "—",
-        "0%",
-        "0.0",
-        "0.2",
-    ] {
-        assert!(has(&full, value), "缺少 {value}");
-    }
+    readings(&full, &["阵雨", "体感 15°", "最低", "10°", "最高", "21°"]);
+    readings(&full, &["00:00", "-2°", "0°", "3°"]);
+    readings(&full, &["—", "0%", "0.0", "0.2"]);
     assert!(!has(&full, "98%") && !has(&full, "44.0") && !has(&full, "42°"));
     assert!(!has(&full, "Open-Meteo"));
     click(&host, &full, "查看天气详情");
@@ -281,21 +303,12 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
         button(&full, "刷新天气").rect,
         button(&detail, "刷新天气").rect
     );
-    for value in [
-        "北风",
-        "3.6 m/s",
-        "6.3 m/s",
-        "79%",
-        "紫外线指数",
-        "0.0",
-        "13.8 km",
-        "05:22",
-        "18:34",
-        "Open-Meteo",
-    ] {
-        assert!(has(&detail, value), "详情缺少 {value}");
-    }
-    assert!(button(&detail, "打开天气数据来源 Open-Meteo").rect.height >= 36.);
+    readings(&detail, &["北风", "3.6 m/s", "6.3 m/s", "79%"]);
+    readings(&detail, &["紫外线指数", "0.0", "13.8 km"]);
+    readings(&detail, &["05:22", "18:34", "Open-Meteo"]);
+    let attribution = button(&detail, "打开天气数据来源 Open-Meteo").rect;
+    assert!(attribution.y >= button(&detail, "查看逐时预报").rect.bottom());
+    assert_eq!(movement(&detail), Some(rain));
     click(&host, &detail, "查看逐时预报");
     assert!(has(&view_after(&host, "count 1"), "当地时间"));
     step(&host, "timer");
@@ -303,7 +316,7 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
     let failed = expanded(&stale);
     assert!(has(&failed, "18°"));
     let narrow = layout::expanded(&stale.views, stale.views.expanded.size, 384., &Monospace);
-    for value in ["1/3", "更新失败", "上次 21:45"] {
+    for value in ["更新失败", "上次 21:45"] {
         let width = |view| text_rect(view, value).unwrap().width;
         assert_eq!(width(&narrow), width(&failed), "窄屏截断了 {value}");
     }
@@ -312,16 +325,45 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
     let snow = REPORT.replace("80,", "73,").replace("17.5", "-4.2");
     let back = view_after(&host, &snow);
     assert!(has(&back, "中雪") && has(&back, "-4°") && !has(&back, "更新失败"));
+    assert!((0.0..0.1).contains(&marker(&back).unwrap()));
     assert!(movement(&back).unwrap().period_ms > rain.period_ms);
     click(&host, &back, "刷新天气");
     let clear = REPORT
         .replace("80,", "0,")
-        .replace("\"is_day\":0", "\"is_day\":1");
+        .replace("\"is_day\":0", "\"is_day\":1")
+        .replace("21.2", "9.8");
     let sun = view_after(&host, &clear);
     assert!(has(&sun, "晴") && !movement(&sun).unwrap().vertical);
+    assert_eq!(marker(&sun), None);
     present(&host, None);
     step(&host, "idle");
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
+fn city_pages_cover_all_groups_without_fetching_until_selection() {
+    let cities: String = (1..=23)
+        .map(|i| format!("{{id='c{i}',name='城市{i}',latitude={i}.0,longitude=120.0}},"))
+        .collect();
+    let f = files(
+        &format!("[plugins.weather.settings]\ncities=[{cities}]"),
+        false,
+    );
+    let host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let mut view = view_after(&host, REPORT);
+    assert_eq!(button(&view, "查看天气详情").page, Some(0));
+    for i in 1..=23 {
+        if i == 22 {
+            click(&host, &view, "下一组");
+            view = view_after(&host, "count 1");
+            assert_eq!(button(&view, "上一组").page, Some(1));
+        }
+        let city = button(&view, &format!("查看城市{i}天气"));
+        assert_eq!(city.page, Some((i - 1) % 21 / 3 + 1));
+    }
+    click(&host, &view, "查看城市23天气");
+    assert!(has(&view_after(&host, "url latitude=23.00000"), "城市23"));
 }
 
 #[test]
@@ -330,17 +372,19 @@ fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
     let mut host = f.start();
     present(&host, Some(Presentation::Expanded));
     let first = view_after(&host, REPORT);
-    assert!(has(&first, "杭州") && has(&first, "1/3"));
-    click(&host, &first, "上一个城市");
+    assert!(has(&first, "杭州") && !has(&first, "哈尔滨"));
+    assert_eq!(button(&first, "查看哈尔滨天气").page, Some(1));
+    click(&host, &first, "查看哈尔滨天气");
     let loading = view_after(&host, "url latitude=45.75000&longitude=126.65000");
-    assert!(has(&loading, "哈尔滨") && has(&loading, "3/3") && !has(&loading, "18°"));
-    click(&host, &loading, "下一个城市");
+    assert!(has(&loading, "哈尔滨") && !has(&loading, "18°"));
+    assert!(!movement(&loading).unwrap().vertical);
+    click(&host, &loading, "查看杭州天气");
     let again = view_after(&host, "count 2");
     assert!(has(&again, "杭州") && has(&again, "18°"));
     let late = format!("!{REPORT}");
     assert!(step(&host, &late).is_none());
 
-    click(&host, &again, "上一个城市");
+    click(&host, &again, "查看哈尔滨天气");
     let invalid = step(&host, "forecast invalid").unwrap();
     let failed = expanded(&invalid);
     assert!(!compact(&invalid, Some(&failed)).has_elements());
@@ -358,10 +402,10 @@ fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
     present(&host, Some(Presentation::Expanded));
     let reopened = view_after(&host, "count 4");
     assert!(has(&reopened, "哈尔滨"));
-    click(&host, &reopened, "下一个城市");
+    click(&host, &reopened, "查看杭州天气");
     let cached = view_after(&host, "count 4");
     assert!(has(&cached, "18°"));
-    click(&host, &cached, "上一个城市");
+    click(&host, &cached, "查看哈尔滨天气");
     assert!(has(&view_after(&host, "count 4"), "-8°"));
     step(&host, "timer");
     step(&host, "url latitude=45.75000&longitude=126.65000");
@@ -387,6 +431,7 @@ fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
     );
     let switched = view_after(&host, "url latitude=29.88000&longitude=121.55000");
     assert!(has(&switched, "宁波") && step(&host, &late).is_none());
+    assert!(switched.primitives.iter().all(|p| p.page.is_none()));
     present(&host, None);
     step(&host, "idle");
     assert!(step(&host, &late).is_none());
