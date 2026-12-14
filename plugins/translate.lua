@@ -7,17 +7,17 @@
 @author      Island
 @api         1
 @min_host    0.2.0
-@icon        译
+@icon        Globe
 ==/IslandPlugin==
 
 ==Settings==
 [provider]
 type = "select"
 label = "翻译服务"
-description = "点击「译」才发送选中文字。Google 网页翻译使用非官方接口，可能受限。"
+description = "点击「译」才发送选中文字。Google 网页翻译无需密钥，非官方接口可能受限。"
 default = "google"
 style = "dropdown"
-options = [{ value = "google", label = "Google 网页翻译 · 免密钥" }, { value = "deepl", label = "DeepL API" }]
+options = [{ value = "google", label = "Google · 免密钥" }, { value = "deepl", label = "DeepL API" }]
 
 [target]
 type = "select"

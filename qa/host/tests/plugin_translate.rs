@@ -11,6 +11,7 @@ use island_core::{
     activity::{ActivitySnapshot, ExpandedSize, HostCommand},
     arbiter::Owner,
     layout::{self, Identity, Layout, Monospace, NodeId, Paint},
+    prefs::{PluginIcon, SettingType},
     stage::StageEvent,
     view::ViewKind,
 };
@@ -125,6 +126,14 @@ fn reply(host: &PluginHost, input: &str) -> Box<ActivitySnapshot> {
 fn google_waits_for_expansion_and_sends_only_the_selection_in_a_post_body() {
     let (f, mut host) = open("");
     let s = select(&host, "A");
+    let spec = &host.plugins()[0];
+    assert_eq!(spec.icon, PluginIcon::parse("Globe"));
+    let provider = spec.schema.get("provider").unwrap();
+    let SettingType::Select { options, .. } = &provider.kind else {
+        panic!("缺少翻译服务选择")
+    };
+    assert_eq!(options[0].label, "Google · 免密钥");
+    assert!(provider.description.as_ref().unwrap().contains("非官方"));
     preview::check(&host, "translate", "default", "蓝色的风筝");
     let ViewKind::Text(mark) = &s.views.compact_leading.as_ref().unwrap().kind else {
         panic!("缺少文字入口")
