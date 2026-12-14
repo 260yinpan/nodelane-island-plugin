@@ -19,6 +19,7 @@
 ## 发布内容
 
 - 持续状态用 `island.activity`，用 `act:set` 浅合并状态，`:finish()` 结束。
+- [划词翻译](../examples/translate.md)等需要在指针附近显示的临时内容用 `island.transient`（宿主 0.2.0 起）。沿用 Activity 渠道和预览，同时提供 Compact 和 Expanded。在 `on_expand` 中处理点击，`:update()` 就地更新，`:dismiss()` 撤回。
 - 一次提醒用 `island.alert`，同时提供 Compact 和 Expanded 内容。用 `:update()` 更新，`:dismiss()` 撤回。
 - 在 `==Channels==` 声明常驻策略 `resident` 和打扰等级 `level`。省略时 Activity 使用 `default`，Alert 使用 `alert`。
 - 事件更新状态，`view` 只构建视图。同一对象和操作保持 Key，切换目标时换 Key。动效交给宿主。
