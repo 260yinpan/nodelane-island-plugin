@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          resources
 @name        资源占用
-@description 查看 CPU、GPU、内存和磁盘负载，以及运行时间和功耗
-@version     0.1.0
+@description 查看 CPU、GPU、内存和磁盘负载、各逻辑处理器频率及高占用进程
+@version     0.2.0
 @author      Island
 @api         1
 @icon        
@@ -53,10 +53,14 @@ resident = "always"
 local resources = require "island.resources"
 local p = require "island.presentation"
 local ui, cfg, color = island.ui, island.settings, p.color
+-- 同为 API 1 的旧宿主会拒绝 none，加载时只探测一次。
+local instant = pcall(ui.text, "0", { transition = "none" }) and "none" or nil
 local act, sampler, tick
+local expanded = false
 local order = { "cpu", "gpu", "memory", "disk" }
 local labels = { cpu = "CPU", gpu = "GPU", memory = "内存", disk = "磁盘" }
 local letters = { cpu = "C", gpu = "G", memory = "M", disk = "D" }
+local palette = { cpu = "#55C9FF", gpu = "#B69AFF", memory = "#FF739B", disk = "#FFB54C" }
 
 local function enabled()
     local items = {}
@@ -73,11 +77,20 @@ local function tint(v)
     return color.positive
 end
 
+local function text(value, style, tint, key, width)
+    return ui.text(value or "—", { style = style, key = key, transition = instant,
+        frame = width and { w = width }, color = value and (tint or color.primary) or color.tertiary })
+end
+
+local function percent(v)
+    return v and math.floor(v * 100 + 0.5) .. "%"
+end
+
 local function ring(id, v)
     local accent = tint(v)
     return ui.ring(v or 0, {
         key = id, color = accent, cap = "round",
-        center = ui.text(letters[id], { style = "caption", color = accent }),
+        center = text(letters[id], "caption", accent),
     })
 end
 
@@ -89,12 +102,9 @@ local function meters(s, first, last, number_gap)
         local v = s.data[id]
         local item = ring(id, v)
         if number_gap then
-            -- 每侧最多两组，2 × (22 + 6 + 34) + 8 = 132 DIP。展开顶行缩小间距，四组共 256 DIP。
+            -- 每侧最多两组，2 × (22 + 6 + 34) + 8 = 132 DIP。
             item = ui.hstack { spacing = number_gap, item,
-                ui.text(v and (math.floor(v * 100 + 0.5) .. "%") or "—", {
-                    key = id .. ":pct", style = "caption", transition = "numeric",
-                    frame = { w = 34 }, color = v and color.primary or color.tertiary,
-                }),
+                text(percent(v), "caption", color.primary, id .. ":pct", 34),
             }
         end
         row[#row + 1] = item
@@ -124,54 +134,213 @@ local function watts(value)
     return value and string.format("%.1f W", value)
 end
 
-local function reading(key, label, value)
-    return ui.hstack { key = key, frame = { w = "fill" }, spacing = p.gap.inline,
-        ui.text(label, { style = "subtitle", color = color.secondary }),
-        ui.spacer(0),
-        ui.text(value or "—", { style = "metric", color = value and color.primary or color.tertiary,
-            transition = "numeric" }),
-    }
+local function frequency(mhz)
+    return mhz and string.format("%.2f GHz", mhz / 1000)
 end
 
-local function details(id, d)
-    if id == "cpu" then
-        local mhz = d.cpu_mhz or d.requested_mhz
-        return reading("freq", d.requested_mhz and "请求频率" or "实际频率", mhz and string.format("%.2f GHz", mhz / 1000)),
-            reading("package", "封装功耗", watts(d.cpu_watts))
-    elseif id == "gpu" then
-        return reading("dedicated", "专用显存", bytes(d.gpu_dedicated)),
-            reading("shared", "共享显存", bytes(d.gpu_shared))
-    elseif id == "memory" then
-        return reading("used", "已用", bytes(d.memory_used)), reading("total", "总量", bytes(d.memory_total))
-    else
-        return reading("read", "读取", bytes(d.disk_read, true)), reading("write", "写入", bytes(d.disk_write, true))
-    end
-end
-
-local function pages(s)
-    local d = s.data
-    local rows = { key = "details", spacing = 16, frame = { w = "fill" } }
+local function summary(s)
+    local rings, row = {}, { spacing = 6, frame = { w = "fill" } }
+    -- 紧凑态用颜色预警，展开后四环由外到内与右侧同色图例一一对应。
     for i, id in ipairs(s.items) do
-        rows[i] = ui.hstack { key = id .. ":row", spacing = 2 * p.gap.columns,
-            ui.text(labels[id], { style = "title", color = color.primary, frame = { w = 42 } }),
-            details(id, d),
+        local side, v = 64 - (i - 1) * 14, s.data[id]
+        local accent = v and palette[id] or color.tertiary
+        rings[i] = ui.ring(v or 0, { key = id, frame = { w = side, h = side }, width = 5,
+            cap = "round", color = accent })
+        row[i] = ui.vstack { spacing = 5, frame = { w = "fill" },
+            text(labels[id], "subtitle", accent),
+            text(percent(v), "title", color.primary, id .. ":pct"),
         }
     end
-    local system = { key = "system", spacing = 16, frame = { w = "fill" },
-        reading("boot", "开机时间", d.boot_time and os.date("%Y-%m-%d %H:%M", d.boot_time)),
+    return ui.zstack(rings), ui.hstack(row)
+end
+
+local function heading(label, accent)
+    return text(label, "title", accent)
+end
+
+local function kpi(value)
+    return text(value, "kpi", color.primary, nil, "fill")
+end
+
+local function top(items, id)
+    local cpu = id == "cpu"
+    local rows = { spacing = 10, align = "start", frame = { w = "fill" },
+        heading(cpu and "CPU 占用最高" or "私有工作集最高", color.secondary) }
+    if not items or #items == 0 then
+        rows[2] = text("暂无进程读数", "subtitle", color.tertiary)
+    else
+        -- 短条表示榜内相对大小，右侧始终给出整机占比或实际字节数。
+        local peak = items[1].usage or items[1].bytes
+        for i, item in ipairs(items) do
+            local value = item.usage or item.bytes
+            rows[i + 1] = ui.vstack { spacing = 4,
+                ui.hstack { spacing = 6,
+                    text(item.name, "subtitle", color.primary, nil, "fill"),
+                    text(cpu and percent(value) or bytes(value), "metric", color.secondary),
+                },
+                ui.progress(peak > 0 and value / peak or 0, { frame = { h = 3 }, color = palette[id] }),
+            }
+        end
+    end
+    return ui.vstack(rows)
+end
+
+local function load_graph(cores)
+    -- 多处理器组按连续区间取峰值；逐项数值在明细里可完整查看。
+    if not cores or #cores == 0 then
+        return text("暂无逻辑处理器读数", "subtitle", color.tertiary)
+    end
+    -- 首次采样可能只有请求频率，缺失的占用率不等于空闲。
+    local measured = false
+    local graph = ui.canvas(200, 36, function(g)
+        local n = math.min(#cores, 40)
+        local stride = 200 / n
+        local fill = g:linear_gradient(0, 36, 0, 0, {{0, "#0A84FF"}, {1, "#64FFDB"}})
+        for i = 1, n do
+            local peak = 0
+            for j = math.floor((i - 1) * #cores / n) + 1, math.floor(i * #cores / n) do
+                local usage = cores[j].usage
+                if usage then measured = true; peak = math.max(peak, usage) end
+            end
+            local x, w = (i - 1) * stride, stride * 0.72
+            g:rect(x, 0, w, 36, { corner = 3, color = color.surface })
+            if peak > 0 then g:rect(x, 36 * (1 - peak), w, 36 * peak, { corner = 3, color = fill }) end
+        end
+    end, { frame = { w = "fill" } })
+    return measured and graph or text("正在采样占用率…", "subtitle", color.secondary)
+end
+
+local function show(group)
+    return function() act:set { group = group } end
+end
+
+local function core_row(core)
+    return ui.hstack { spacing = 6, frame = { w = "fill" },
+        text(core.id, "caption", color.secondary, nil, 40),
+        ui.progress(core.usage or 0, { color = palette.cpu }),
+        text(percent(core.usage), "metric", color.primary, nil, 37),
+        text(frequency(core.mhz or core.requested_mhz), "metric",
+            core.mhz and color.primary or color.warning, nil, 68),
     }
-    if d.processors then system[#system + 1] = reading("cores", "逻辑处理器", tostring(d.processors)) end
-    if d.meter_watts then system[#system + 1] = reading("meter", "硬件功率计", watts(d.meter_watts)) end
-    if d.battery_watts then system[#system + 1] = reading("battery", "电池放电功率", watts(d.battery_watts)) end
-    if not d.meter_watts and not d.battery_watts then
-        system[#system + 1] = reading("power", "功率计与电池放电", "暂无硬件读数")
+end
+
+local function core_details(cores, group)
+    -- 每组两列三行，处理器数变化时夹到最后一组，不改变外层分页器的页码。
+    local count = math.ceil(#cores / 6)
+    group = math.min(group, count)
+    local rows = { key = "cpu:page", spacing = 12, align = "start" }
+    local requested = false
+    for i = (group - 1) * 6 + 1, math.min(group * 6, #cores), 2 do
+        local a, b = cores[i], cores[i + 1]
+        requested = requested or a.requested_mhz or (b and b.requested_mhz)
+        rows[#rows + 1] = ui.hstack { spacing = 24,
+            core_row(a), b and core_row(b) or ui.spacer(0) }
     end
-    -- 140 DIP 最多容纳四行。开关较少时合并为一页，避免只剩一行的详情页。
-    if #rows + #system <= 4 then
-        for _, row in ipairs(system) do rows[#rows + 1] = row end
-        return ui.vstack(rows)
+    rows[#rows + 1] = ui.hstack { spacing = 8,
+        ui.button(ui.symbol("ChevronLeft", { size = 16 }), show(0),
+            { key = "back", accessible_name = "返回 CPU 概览" }),
+        text(requested and "组,编号 · 橙色为请求频率" or "组,编号 · 占用与实际频率", "caption", color.secondary, nil, "fill"),
+        text(group .. " / " .. count, "metric", color.primary),
+        ui.button(ui.symbol("ChevronUp", { size = 16 }), group > 1 and show(group - 1) or nil,
+            { key = "prev", disabled = group == 1, accessible_name = "上一组逻辑处理器" }),
+        ui.button(ui.symbol("ChevronDown", { size = 16 }), group < count and show(group + 1) or nil,
+            { key = "next", disabled = group == count, accessible_name = "下一组逻辑处理器" }),
+    }
+    return ui.vstack(rows)
+end
+
+local function cpu(s)
+    local d = s.data
+    local ready = d.cores and #d.cores > 0
+    if ready and s.group > 0 then return core_details(d.cores, s.group) end
+    local title = d.requested_mhz and "CPU · 请求频率" or "CPU · 实际频率"
+    return ui.hstack { key = "cpu:page", spacing = 28,
+        ui.vstack { align = "start", spacing = 6, frame = { w = "fill" },
+            heading(title, palette.cpu),
+            ui.hstack { spacing = 4, kpi(frequency(d.cpu_mhz or d.requested_mhz)),
+                d.cpu_watts and text(watts(d.cpu_watts), "metric", color.secondary) },
+            load_graph(d.cores),
+            ui.button(ui.hstack { spacing = 6,
+                text(d.processors and d.processors .. " 个逻辑处理器" or "逻辑处理器", "label", color.primary),
+                ui.symbol("ChevronRight", { size = 12 }) }, ready and show(1) or nil,
+                { key = "cores", disabled = not ready, accessible_name = "查看各逻辑处理器频率和占用",
+                    frame = { w = "fill" } }),
+        },
+        top(d.cpu_top, "cpu"),
+    }
+end
+
+local function trend(title, tint, value, history, scale)
+    local samples = {}
+    if history and #history > 1 then
+        local peak = scale or math.max(1, unpack(history))
+        for i, n in ipairs(history) do samples[i] = n / peak end
     end
-    return ui.pager { key = "pages", ui.vstack(rows), ui.vstack(system) }
+    return ui.vstack { spacing = 10, align = "start", frame = { w = "fill" },
+        heading(title, tint), kpi(value),
+        #samples > 0 and ui.sparkline(samples, { frame = { w = "fill", h = 46 }, color = tint })
+            or text(value and "正在采样…" or "暂无读数", "subtitle", color.tertiary),
+    }
+end
+
+local function gpu(s)
+    local d = s.data
+    local a, b = d.gpu_dedicated, d.gpu_shared
+    return ui.hstack { key = "gpu:page", spacing = 28,
+        trend("GPU · 最忙引擎", palette.gpu, percent(d.gpu), s.gpu, 1),
+        ui.vstack { spacing = 12, frame = { w = "fill" }, align = "start",
+            heading("显存构成", color.secondary),
+            ui.progress(a and b and a + b > 0 and a / (a + b) or 0, {
+                color = palette.gpu, track = a and b and a + b > 0 and palette.cpu or color.surface,
+                frame = { h = 10 } }),
+            ui.hstack { text("专用显存", "subtitle", palette.gpu, nil, "fill"), text(bytes(a), "metric") },
+            ui.hstack { text("共享显存", "subtitle", palette.cpu, nil, "fill"), text(bytes(b), "metric") },
+        },
+    }
+end
+
+local function memory(s)
+    local d = s.data
+    local free = d.memory_total and d.memory_used and d.memory_total - d.memory_used
+    return ui.hstack { key = "memory:page", spacing = 28,
+        ui.vstack { spacing = 12, frame = { w = "fill" }, align = "start",
+            heading("内存 · 已用", palette.memory), kpi(bytes(d.memory_used)),
+            ui.progress(d.memory or 0, { color = palette.memory, segments = 20, frame = { h = 14 } }),
+            text(free and "可用 " .. bytes(free) .. "  /  共 " .. bytes(d.memory_total), "subtitle", color.secondary),
+        },
+        top(d.memory_top, "memory"),
+    }
+end
+
+local function disk(s)
+    return ui.hstack { key = "disk:page", spacing = 28,
+        trend("磁盘 · 读取", palette.disk, bytes(s.data.disk_read, true), s.disk_read),
+        trend("磁盘 · 写入", palette.cpu, bytes(s.data.disk_write, true), s.disk_write),
+    }
+end
+
+local function system(d)
+    local function stat(icon, label, value, tint)
+        return ui.vstack { spacing = 8, align = "start", frame = { w = "fill" },
+            ui.symbol(icon, { color = tint, size = 22 }), heading(label, color.secondary), kpi(value) }
+    end
+    return ui.hstack { key = "system", spacing = 18,
+        stat("Clock", "开机时间", d.boot_time and os.date("%m-%d %H:%M", d.boot_time), palette.cpu),
+        stat("BatteryCharging", "硬件功率计", watts(d.meter_watts), palette.disk),
+        d.battery_watts and stat("Battery", "电池放电", watts(d.battery_watts), palette.memory),
+    }
+end
+
+local builders = { cpu = cpu, gpu = gpu, memory = memory, disk = disk }
+local function pages(s)
+    local pages = { key = "pages", open_from = {} }
+    for i, id in ipairs(s.items) do
+        pages[i] = builders[id](s)
+        pages.open_from[id] = id .. ":page"
+        if s.style == "percent" then pages.open_from[id .. ":pct"] = id .. ":page" end
+    end
+    pages[#pages + 1] = system(s.data)
+    return ui.pager(pages)
 end
 
 local function view(s)
@@ -185,21 +354,17 @@ local function view(s)
     for _, id in ipairs(s.items) do
         if (s.data[id] or -1) > (s.data[peak] or -1) then peak = id end
     end
+    local rings, legend = summary(s)
     return {
         compact = { leading = leading, trailing = meters(s, split + 1, count, number_gap) },
         minimal = ring(peak, s.data[peak]),
         expanded = {
             size = "xl",
-            leading = p.badge("\u{f120}", color.accent, "icon"),
-            center = ui.vstack { spacing = p.gap.inline, align = "start",
-                ui.text("资源占用", { key = "title", style = "title", color = color.primary }),
-                meters(s, 1, count, p.gap.title),
-            },
+            leading = rings,
+            center = legend,
             trailing = ui.vstack { spacing = p.gap.inline, align = "end", frame = { w = 88 },
-                ui.text("已运行", { style = "subtitle", color = color.secondary }),
-                ui.text(elapsed(s.data.uptime), {
-                    key = "uptime", style = "metric", color = color.primary, transition = "numeric",
-                }),
+                text("已运行", "subtitle", color.secondary),
+                text(elapsed(s.data.uptime), "metric", color.primary, "uptime"),
             },
             bottom = pages(s),
         },
@@ -213,7 +378,19 @@ end
 
 local function sample()
     -- 缺失的字段必须随整份快照一起移除，避免计数器重置后继续显示旧值。
-    act:set { data = sampler:sample() }
+    local data = sampler:sample(expanded)
+    local state, patch = act.state, { data = data }
+    for _, key in ipairs({ "gpu", "disk_read", "disk_write" }) do
+        local values = state[key] or {}
+        if data[key] then
+            if #values == 30 then table.remove(values, 1) end
+            values[#values + 1] = data[key]
+            patch[key] = values
+        else
+            patch[key] = false
+        end
+    end
+    act:set(patch)
 end
 
 local function configure(settings)
@@ -226,10 +403,12 @@ local function configure(settings)
     stop()
     if #items == 0 then
         if act then act:finish(); act = nil end
+        expanded = false
         return
     end
     sampler = resources.open(cfg)
-    local state = { items = items, style = cfg.style, data = sampler:sample() }
+    local state = { items = items, style = cfg.style, data = sampler:sample(expanded),
+        group = 0, gpu = false, disk_read = false, disk_write = false }
     if act then
         act:set(state)
     else
@@ -241,6 +420,11 @@ local function configure(settings)
     tick = island.every(1000, sample)
 end
 
+island.on("presentation", function(id, mode)
+    if id ~= "usage" or not act then return end
+    expanded = mode == "expanded"
+    if not expanded and act.state.group > 0 then act:set { group = 0 } end
+end)
 island.on("settings", configure)
 island.on("unload", stop)
 -- PDH 冷启动可能超过宿主的预览时限，首帧采集完成后再通知偏好窗口可以预览。
@@ -253,9 +437,18 @@ island.preview(function(request)
         cpu_mhz = 4200, cpu_watts = 56.8, gpu_dedicated = 3.5 * 2^30, gpu_shared = 384 * 2^20,
         memory_used = 20 * 2^30, memory_total = 32 * 2^30, disk_read = 24 * 2^20, disk_write = 5 * 2^20,
         uptime = 31563, boot_time = os.time { year = 2026, month = 8, day = 12, hour = 9, min = 16 },
-        meter_watts = 112.4,
+        meter_watts = 112.4, cores = {},
+        cpu_top = { { name = "剪辑工作室", usage = 0.154 }, { name = "浏览器", usage = 0.082 },
+            { name = "桌面窗口管理器", usage = 0.031 } },
+        memory_top = { { name = "浏览器", bytes = 4.6 * 2^30 }, { name = "剪辑工作室", bytes = 2.8 * 2^30 },
+            { name = "文件资源管理器", bytes = 768 * 2^20 } },
     }
-    if #items > 0 and not cfg.cpu then example.processors = nil end
-    return { view = view { items = #items > 0 and items or order, data = example, style = cfg.style },
+    for i, v in ipairs({ 22, 45, 12, 28, 55, 83, 38, 52, 24, 12, 32, 16, 19, 40, 21, 13 }) do
+        example.cores[i] = { id = "0," .. (i - 1), mhz = 3800 + (i % 5) * 180, usage = v / 100 }
+    end
+    return { view = view { items = #items > 0 and items or order, data = example, style = cfg.style, group = 0,
+        gpu = { .25, .32, .48, .41, .28, .32, .34, .62, .76, .58, .65, .83, .77, .86 },
+        disk_read = { 1, 3, 12, 8, 32, 22, 18, 5, 6, 15, 26, 20, 16, 24 },
+        disk_write = { 8, 6, 14, 7, 6, 9, 2, 3, 4, 2, 9, 8, 6, 5 } },
         accent = color.accent }
 end)

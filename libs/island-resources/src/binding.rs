@@ -15,6 +15,8 @@ unsafe extern "C-unwind" {
     fn lua_toboolean(l: Lua, i: c_int) -> c_int;
     fn lua_pushnumber(l: Lua, n: f64);
     fn lua_pushboolean(l: Lua, b: c_int);
+    fn lua_createtable(l: Lua, array: c_int, fields: c_int);
+    fn lua_rawseti(l: Lua, i: c_int, n: c_int);
     fn lua_pushvalue(l: Lua, i: c_int);
     fn lua_pushcclosure(l: Lua, f: Function, upvalues: c_int);
     fn lua_newuserdata(l: Lua, bytes: usize) -> *mut c_void;
@@ -60,21 +62,71 @@ extern "C-unwind" fn open(lua: Lua) -> c_int {
     1
 }
 
+impl Lua {
+    fn number(self, key: &CStr, value: f64) {
+        // SAFETY: 结果表始终在当前数值的下一层。
+        unsafe { lua_pushnumber(self, value) };
+        self.set(key);
+    }
+
+    fn rows<T>(self, key: &CStr, rows: impl ExactSizeIterator<Item = T>, write: impl Fn(T)) {
+        if rows.len() == 0 {
+            return;
+        }
+        // SAFETY: 逻辑处理器数和榜单长度均在 c_int 范围内；每次只压入一张行表。
+        unsafe {
+            lua_createtable(self, rows.len() as c_int, 0);
+            for (i, row) in rows.enumerate() {
+                write(row);
+                lua_rawseti(self, -2, (i + 1) as c_int);
+            }
+        }
+        self.set(key);
+    }
+}
+
 extern "C-unwind" fn sample(lua: Lua) -> c_int {
-    // SAFETY: 仅在本 VM 的插件线程借用采样器，借用期间不调用 Lua。
+    // SAFETY: 确认首参为本模块的完整 userdata，调用返回前由 Lua 栈持有。
     let slot = unsafe { luaL_checkudata(lua, 1, TYPE.as_ptr()).cast::<Slot>() };
-    let values = {
-        let _busy = BusyGuard::enter(lua);
-        unsafe { (*slot).as_mut() }.map(Sampler::sample)
+    let details = match lua.kind(2) {
+        -1 | 0 => false,
+        // SAFETY: 第二个参数为 LUA_TBOOLEAN。
+        1 => unsafe { lua_toboolean(lua, 2) != 0 },
+        _ => return lua.finish(Err(c"expected a boolean details flag")),
     };
-    let Some(values) = values else {
+    let snapshot = {
+        let _busy = BusyGuard::enter(lua);
+        // SAFETY: 仅在本 VM 的插件线程借用采样器，借用期间不调用 Lua。
+        unsafe { (*slot).as_mut() }.map(|sampler| sampler.sample(details))
+    };
+    let Some(snapshot) = snapshot else {
         return lua.finish(Err(c"resource sampler is closed"));
     };
-    lua.table(values.len() as c_int);
-    for (key, value) in values {
-        // SAFETY: 结果表始终在当前数值的下一层。
-        unsafe { lua_pushnumber(lua, value) };
-        lua.set(key);
+    lua.table(snapshot.values.len() as c_int);
+    for (key, value) in snapshot.values {
+        lua.number(key, value);
+    }
+    lua.rows(c"cores", snapshot.cores.into_values(), |core| {
+        lua.table(3);
+        lua.push_bytes(core.id.as_bytes());
+        lua.set(c"id");
+        if let Some(usage) = core.usage {
+            lua.number(c"usage", usage);
+        }
+        if let Some((key, mhz)) = core.frequency {
+            lua.number(key, mhz);
+        }
+    });
+    for (key, field, rows) in [
+        (c"cpu_top", c"usage", snapshot.cpu_top),
+        (c"memory_top", c"bytes", snapshot.memory_top),
+    ] {
+        lua.rows(key, rows.into_iter(), |(name, value)| {
+            lua.table(2);
+            lua.push_bytes(name.as_bytes());
+            lua.set(c"name");
+            lua.number(field, value);
+        });
     }
     1
 }

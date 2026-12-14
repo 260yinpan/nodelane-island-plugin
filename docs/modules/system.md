@@ -23,16 +23,29 @@ island.on("unload", function() watch:cancel() end)
 
 `island.resources` 对应 `island/resources.dll`。`open(options?)` 创建独立采样器，`cpu`、`gpu`、`memory`、`disk` 默认全开。
 
-- 约每秒调用一次 `:sample()`。预热、关闭或不可用的计数器省略对应字段。`:close()` 释放查询，可重复调用。
+- 约每秒调用一次 `:sample(details?)`。预热、关闭或不可用的计数器省略对应字段。`:close()` 释放查询，可重复调用。
 - `uptime` 为含休眠的开机秒数，`boot_time` 为估算的 Unix 开机时间。占用率 0–1，频率 MHz，功率 W，容量字节，吞吐量字节/秒。
 - GPU 取最忙引擎，磁盘取物理盘平均活动时间。CPU 功率只累计 RAPL Package，硬件功率计取最高单表读数。
 
+仅在展开时传 `true` 采集明细，传 `false` 或省略参数会释放明细查询，保留总览的采样基线。以下数组仅在相应资源已开启且有数据时返回：
+
+- `cores`：按逻辑处理器组号和编号排序。每项含 `id`（如 `"0,3"`），可选 `usage`、`mhz`。实际频率不可用时可返回 `requested_mhz`（系统请求频率）。
+- `cpu_top`、`memory_top`：各取前三个进程实例，含 `name` 和整机 CPU 时间占比 `usage` 或私有工作集字节数 `bytes`。同名进程不合并。CPU 差分需两次有效采样。
+
 ## 主接口与外网查询
 
-`island.network` 对应 `island/network.dll`。`sample()` 只查本机路由。无可用路由返回 `nil`，否则返回主接口 `id`、`name`、本地 `ip`、单调秒数 `at`、累计字节 `sent` / `received` 和可选链路速率 `link`（bit/s）。切网用 `id` 和 `ip` 一起判断，计数可能重置。
+`island.network` 对应 `island/network.dll`。`sample()` 只查本机路由。无可用路由返回 `nil`，否则返回主接口 `id`、`name`、本地 `ip`、单调秒数 `at`、累计字节 `sent` / `received` 和可选下行链路速率 `link`（bit/s）。切网用 `id` 和 `ip` 一起判断，计数可能重置。
 
 `lookup(event)` 异步查询 Cloudflare，4 秒内读取至多 4 KiB HTTPS 响应。启动成功返回 `true`，失败返回 `nil, err`。事件载荷为 `外网 IP\n国家或地区`，查询失败为空串。
 
 新请求替换旧请求。`lookup(nil)` 取消并回收线程。先取消旧事件订阅，避免接收已入队的旧结果。
+
+### 滚动流量
+
+`network.traffic(tx, rx, flush?)` 接受本次上传、下载的**增量字节**（非负整数）。同一接口和地址的连续样本才做差分。首次、重连、计数回退和离线时传 `0, 0`，正常卸载时调用 `network.traffic(0, 0, true)` 补写。
+
+返回 `since`（累计起始 Unix 秒）、`sent` / `received`（跨重启累计）、`day_sent` / `day_received`（含当前分钟的最近 1440 分钟）及 `hours`（从早到晚 24 项，每项含 60 分钟的 `sent` / `received`）。时间窗口按本机时钟移动，停机时段不补算。
+
+同一 Windows 用户共享 `%LOCALAPPDATA%\Island\state\network-traffic.bin`，仅记录版本、时间、时钟回拨序号和收发计数。有增量时跨分钟原子保存。时钟回拨时清除未来分钟的记录，保留累计值。`persistent = false` 表示最近一次读写失败，仍在内存中累计并重试。异常退出或卸载时仍无法写入，可能丢失尚未保存的增量。
 
 [随包模块](index.md) · [资源和网速示例](../examples/plugins.md)

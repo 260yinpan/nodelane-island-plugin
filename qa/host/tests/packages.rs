@@ -1,4 +1,6 @@
 //! 从仓库中的签名包初装，覆盖与开发源码加载不同的影子目录和 DLL 路径。
+#[path = "common/appdata.rs"]
+mod appdata;
 #[path = "common/temp.rs"]
 mod temp;
 
@@ -53,6 +55,9 @@ fn sdk_examples_have_distinct_publishable_headers() -> Result<(), Box<dyn std::e
 #[test]
 fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = temp::TempDir::in_temp("Island packages")?;
+    if !appdata::isolated(&tmp.dir)? {
+        return Ok(());
+    }
     let paths = RuntimePaths {
         config_dir: tmp.dir.join("config"),
         development: None,

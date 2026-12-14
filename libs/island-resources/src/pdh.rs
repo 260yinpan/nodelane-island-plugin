@@ -35,10 +35,12 @@ impl Query {
             .then_some(counter)
     }
 
-    pub fn collect(&mut self) -> bool {
-        // SAFETY: 每次只采一帧。首帧或采集失败后先重建基线，绝不等待下一帧。
+    // 采集失败返回 None；首帧只有瞬时值可用，连续两帧成功后才可读差分。
+    pub fn collect(&mut self) -> Option<bool> {
+        // SAFETY: 查询句柄由当前对象持有，调用期间不关闭。
         let ok = !self.handle.is_invalid() && unsafe { PdhCollectQueryData(*self.handle) } == 0;
-        std::mem::replace(&mut self.primed, ok) && ok
+        let interval = std::mem::replace(&mut self.primed, ok);
+        ok.then_some(interval)
     }
 
     pub fn value(&self, counter: Counter) -> Option<f64> {
@@ -61,11 +63,14 @@ impl Query {
     }
 
     fn read_array(&mut self, counter: PDH_HCOUNTER) -> usize {
+        // windows 未导出 pdh.h 的此标志。进程可用多核，换算整机占比前不能截到 100%。
+        const PDH_FMT_NOCAP100: u32 = 0x8000;
+        let format = PDH_FMT(PDH_FMT_DOUBLE.0 | PDH_FMT_NOCAP100);
         // 进程数变化时，非空缓冲区不足所返回的大小不可靠，必须从零询长。
         let mut count = 0;
         // SAFETY: 首次传空指针询长，第二次传入按条目对齐且包含名称空间的缓冲区。
         let mut read = |bytes: &mut u32, data| unsafe {
-            PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, bytes, &mut count, data)
+            PdhGetFormattedCounterArrayW(counter, format, bytes, &mut count, data)
         };
         let mut bytes = 0;
         if read(&mut bytes, None) != PDH_MORE_DATA || bytes == 0 {

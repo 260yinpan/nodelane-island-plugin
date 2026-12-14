@@ -1,11 +1,13 @@
-//! 资源占用：每个 Lua 采样器独立维护一份本机查询和差分基线。
+//! 资源占用：每个 Lua 采样器独立维护总览查询和按需开启的详情查询。
 
 mod binding;
+mod details;
 mod pdh;
 
+use details::DetailQuery;
 use pdh::{Counter, Query};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     ffi::CStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -31,8 +33,24 @@ struct Options {
     disk: bool,
 }
 
+#[derive(Default)]
+struct Core {
+    id: String,
+    usage: Option<f64>,
+    frequency: Option<(&'static CStr, f64)>,
+}
+
+#[derive(Default)]
+struct Snapshot {
+    values: Vec<(&'static CStr, f64)>,
+    cores: BTreeMap<(u16, u16), Core>,
+    cpu_top: Vec<(String, f64)>,
+    memory_top: Vec<(String, f64)>,
+}
+
 struct Sampler {
     query: Query,
+    details: Option<DetailQuery>,
     processors: u32,
     previous: Option<CpuTime>,
     cpu: Counter,
@@ -67,6 +85,7 @@ impl Sampler {
         };
         Self {
             processors,
+            details: None,
             previous: None,
             cpu: q.add(
                 processors > 64,
@@ -90,7 +109,7 @@ impl Sampler {
         }
     }
 
-    fn sample(&mut self) -> Vec<(&'static CStr, f64)> {
+    fn sample(&mut self, details: bool) -> Snapshot {
         let mut values = Vec::with_capacity(18);
         let mut put = |key: &'static CStr, value: Option<f64>| {
             if let Some(n) = value {
@@ -133,7 +152,7 @@ impl Sampler {
             }
         }
         let q = &mut self.query;
-        if q.collect() {
+        if q.collect() == Some(true) {
             put(c"cpu", q.value(self.cpu).map(fraction));
             let actual = q.value(self.actual).filter(|v| *v > 0.);
             if actual.is_some() {
@@ -182,7 +201,19 @@ impl Sampler {
             put(c"disk_read", q.value(self.read));
             put(c"disk_write", q.value(self.write));
         }
-        values
+        let mut snapshot = Snapshot {
+            values,
+            ..Default::default()
+        };
+        // 详情单独预热；收起时释放通配查询，不影响总占用的差分基线。
+        if details && (self.processors > 0 || self.memory) {
+            self.details
+                .get_or_insert_with(|| DetailQuery::open(self.processors > 0, self.memory))
+                .sample(self.processors, &mut snapshot);
+        } else {
+            self.details = None;
+        }
+        snapshot
     }
 }
 

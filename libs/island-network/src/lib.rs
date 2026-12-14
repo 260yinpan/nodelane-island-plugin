@@ -1,7 +1,8 @@
-//! Windows 主出口接口的本地快照与按需外网查询。
+//! Windows 主出口接口的本地快照、流量统计与按需外网查询。
 
 mod binding;
 mod lookup;
+mod traffic;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use windows::Win32::{

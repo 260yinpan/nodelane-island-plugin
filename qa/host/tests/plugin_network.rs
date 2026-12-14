@@ -10,7 +10,7 @@ mod support;
 use island_core::{
     activity::{ActivityId, ActivitySnapshot, ChannelPolicy, HostCommand, Presentation},
     arbiter::Owner,
-    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Slot},
+    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
     stage::StageEvent,
     view::{ContentTransition, SeriesKind, Size, SymbolId, TextStyle},
 };
@@ -23,7 +23,22 @@ use std::{
 use support::{Fixture, next};
 use windows::{Win32::System::LibraryLoader::GetModuleHandleW, core::HSTRING};
 
-fn plugin() -> Fixture {
+// 近 24 小时与累计各有不同的历史基数，本次运行的增量只进入最后一小时。
+const TRAFFIC: &str = r#"
+    local sent, received = 0, 0
+    local function traffic(tx, rx)
+        sent, received = sent + tx, received + rx
+        local hours = {}
+        for i = 1, 24 do hours[i] = { sent = 0, received = 0 } end
+        hours[1] = { sent = 2000, received = 6000 }
+        hours[24] = { sent = sent, received = received }
+        return { sent = 200000000 + sent, received = 600000000 + received,
+                 day_sent = 2000 + sent, day_received = 6000 + received,
+                 since = 1700000000, persistent = true, hours = hours }
+    end
+"#;
+
+fn plugin(module: &str) -> Fixture {
     let f = Fixture::new();
     fs::create_dir(f.dir.join("plugins/island")).unwrap();
     fs::write(
@@ -31,13 +46,26 @@ fn plugin() -> Fixture {
         include_bytes!("../../../plugins/network.lua"),
     )
     .unwrap();
+    fs::write(
+        f.dir.join("plugins/island/network.lua"),
+        [TRAFFIC, module].concat(),
+    )
+    .unwrap();
     f
 }
 
 fn native() -> Fixture {
-    let f = plugin();
+    // 同一 luaopen_island_network 入口用别名加载，首次采样前替换计量，避免读写用户历史。
+    let f = plugin(
+        r#"
+        local network = require "island_network"
+        assert(type(network.traffic) == "function")
+        network.traffic = traffic
+        return network
+    "#,
+    );
     let dll = cdylib::build(&["network"], false).join("island_network.dll");
-    fs::copy(dll, f.dir.join("plugins/island/network.dll")).unwrap();
+    fs::copy(dll, f.dir.join("plugins/island_network.dll")).unwrap();
     f
 }
 
@@ -51,6 +79,24 @@ fn snapshot(host: &PluginHost) -> ActivitySnapshot {
 
 fn expanded(s: &ActivitySnapshot) -> Layout {
     layout::expanded(&s.views, s.views.expanded.size, 1280., &Monospace)
+}
+
+fn primitive<'a>(view: &'a Layout, key: &str) -> &'a Primitive {
+    let id = NodeId::Stable(Identity::Key(key.into()));
+    view.primitives
+        .iter()
+        .find(|p| p.id == id)
+        .unwrap_or_else(|| panic!("缺少 {key}"))
+}
+
+fn reading<'a>(view: &'a Layout, key: &str, page: Option<u8>) -> &'a str {
+    let p = primitive(view, key);
+    assert_eq!(p.page, page, "{key}");
+    let Paint::Text(t) = &p.paint else {
+        panic!("{key} 应为文本");
+    };
+    assert_eq!(t.text.transition, Some(ContentTransition::Instant), "{key}");
+    &t.text.content
 }
 
 fn has(view: &Layout, value: &str) -> bool {
@@ -86,7 +132,16 @@ fn refresh(host: &PluginHost, view: &Layout) {
         .buttons()
         .find(|p| p.id == NodeId::Stable(Identity::Key("refresh".into())))
         .unwrap();
-    assert_eq!(button.page, Some(0));
+    assert_eq!(button.page, Some(3));
+    assert_eq!(button.rect.width, button.rect.height);
+    assert!(button.rect.width <= 38.);
+    assert!(
+        matches!(&button.paint, Paint::Button(b) if b.accessible_name.as_deref() == Some("刷新外网信息"))
+    );
+    assert!(view.primitives.iter().any(|p| {
+        p.parent_button.as_ref() == Some(&button.id)
+            && matches!(&p.paint, Paint::Symbol(s) if Some(s.id) == SymbolId::parse("Refresh"))
+    }));
     assert!(host.route(StageEvent::Click {
         owner: Owner::Activity(ActivityId::new("network", "speed")),
         node: button.id.clone(),
@@ -98,13 +153,13 @@ fn refresh(host: &PluginHost, view: &Layout) {
 #[test]
 fn resident_plugin_samples_windows_previews_and_releases_the_dll() {
     let f = native();
-    let path = HSTRING::from(f.dir.join("plugins/island/network.dll").as_path());
+    let path = HSTRING::from(f.dir.join("plugins/island_network.dll").as_path());
     // SAFETY: 只查询模块，不增加加载计数。
     let loaded = || unsafe { GetModuleHandleW(&path) }.is_ok();
     let mut host = f.start();
     let spec = &host.plugins()[0];
     assert_eq!(spec.name, "网络速度");
-    assert_eq!(spec.version, "0.1.0");
+    assert_eq!(spec.version, "0.2.0");
     assert_eq!(
         spec.policy.channels["speed"],
         ChannelPolicy::DEFAULT_ACTIVITY
@@ -144,14 +199,12 @@ fn live_lookup_and_unload_during_refresh() {
 
 // 只替换读数和联网边界。用事件触发原定时器回调，模拟延迟采样和乱序回执。
 fn simulated() -> Fixture {
-    let f = plugin();
-    fs::write(
-        f.dir.join("plugins/island/network.lua"),
+    plugin(
         r#"
         local value = "0 A 192.0.2.8 4000000 9000000"
         local active
-        local function record(line)
-            local file = assert(io.open(island.native("events"), "ab"))
+        local function record(name, line)
+            local file = assert(io.open(island.native(name), "ab"))
             assert(file:write(line, "\n"))
             assert(file:close())
         end
@@ -164,19 +217,22 @@ fn simulated() -> Fixture {
                 if value == "offline" then return nil end
                 local at, id, ip, tx, rx = value:match("^(%d+) (%S+) (%S+) (%d+) (%d+)$")
                 return { at = tonumber(at), id = id, name = "网卡 " .. id, ip = ip,
-                         sent = tonumber(tx), received = tonumber(rx), link = 1000000000 }
+                         sent = tonumber(tx), received = tonumber(rx), link = id == "A" and 1000000000 or nil }
+            end,
+            traffic = function(tx, rx, flush)
+                assert(flush == nil or type(flush) == "boolean")
+                record("traffic", tx .. " " .. rx .. (flush and " flush" or ""))
+                return traffic(tx, rx)
             end,
             lookup = function(event)
                 assert((event == nil) == (active ~= nil))
                 active = event
-                record(event or "cancel")
+                record("events", event or "cancel")
                 return true
             end,
         }
     "#,
     )
-    .unwrap();
-    f
 }
 
 fn send(host: &PluginHost, name: &str, message: &str) {
@@ -189,29 +245,23 @@ fn send(host: &PluginHost, name: &str, message: &str) {
     ));
 }
 
-fn check(s: &ActivitySnapshot, rates: [&str; 4], totals: [&str; 2]) -> Layout {
+fn check(s: &ActivitySnapshot, rates: [&str; 2], totals: [&str; 2]) -> Layout {
     let compact = layout::compact(&s.views, 1280., CompactKind::Single, None, &Monospace);
-    for (slot, icon, value) in [
-        (Slot::CompactLeading, "Upload", &rates[..2]),
-        (Slot::CompactTrailing, "Download", &rates[2..]),
-    ] {
-        let mut text = Vec::new();
-        for p in compact.primitives.iter().filter(|p| p.path.slot == slot) {
-            assert!(matches!(p.id, NodeId::Stable(_)));
-            match &p.paint {
-                Paint::Text(t) => {
-                    if t.text.style == TextStyle::Metric {
-                        assert_eq!(t.text.transition, Some(ContentTransition::Numeric));
-                    }
-                    text.push(t.text.content.as_ref());
-                }
-                Paint::Symbol(s) => assert_eq!(Some(s.id), SymbolId::parse(icon)),
-                _ => panic!("意外的紧凑态控件"),
-            }
-        }
-        assert_eq!(text, value);
-    }
     let large = expanded(s);
+    assert_eq!(compact.primitives.len(), 4);
+    for (slot, icon, value) in [
+        (Slot::CompactLeading, "Upload", rates[0]),
+        (Slot::CompactTrailing, "Download", rates[1]),
+    ] {
+        let symbol = primitive(&compact, icon);
+        assert_eq!(symbol.path.slot, slot);
+        assert!(matches!(&symbol.paint, Paint::Symbol(s) if Some(s.id) == SymbolId::parse(icon)));
+        let key = format!("{icon}:rate");
+        assert_eq!(primitive(&compact, &key).path.slot, slot);
+        assert_eq!(primitive(&large, &key).path.slot, Slot::Trailing);
+        assert_eq!(reading(&compact, &key, None), value);
+        assert_eq!(reading(&large, &key, None), value);
+    }
     assert_eq!(large.size, Size::new(480., 260.));
     assert!(
         !layout::compact(
@@ -223,31 +273,31 @@ fn check(s: &ActivitySnapshot, rates: [&str; 4], totals: [&str; 2]) -> Layout {
         )
         .has_elements()
     );
-    assert!(
-        large
-            .primitives
-            .iter()
-            .any(|p| matches!(p.paint, Paint::PageIndicator { count: 2, .. }))
+    assert!(matches!(
+        primitive(&large, "pages").paint,
+        Paint::PageIndicator { count: 4, .. }
+    ));
+    assert_eq!(
+        ["day", "total"].map(|key| reading(&large, key, Some(0))),
+        totals
     );
-    let mut kpis = Vec::new();
     let mut charts = 0;
     for p in large.primitives.iter().filter(|p| p.page.is_some()) {
         assert!(p.rect.y >= 100. && p.rect.bottom() <= 240.);
         match &p.paint {
-            Paint::Text(t) if t.text.style == TextStyle::Kpi => {
-                assert_eq!(p.page, Some(1));
-                kpis.push(t.text.content.as_ref());
+            Paint::Text(t) if matches!(t.text.style, TextStyle::Kpi | TextStyle::Metric) => {
+                assert_eq!(t.text.transition, Some(ContentTransition::Instant));
             }
             Paint::Series(series) => {
+                assert_eq!(p.page, Some(2));
                 assert_eq!(series.kind, SeriesKind::Sparkline);
                 assert_eq!(series.samples.len(), 30);
-                assert_eq!(p.rect.width, (432. - 10.) / 2.);
+                assert_eq!(p.rect.width, (432. - 24.) / 2.);
                 charts += 1;
             }
             _ => {}
         }
     }
-    assert_eq!(kpis, totals);
     assert_eq!(charts, 2);
     large
 }
@@ -256,37 +306,116 @@ fn check(s: &ActivitySnapshot, rates: [&str; 4], totals: [&str; 2]) -> Layout {
 fn counters_use_elapsed_time_and_rebase_across_resets_switches_and_outages() {
     let f = simulated();
     let mut host = f.start();
-    let idle = ["0", "B/s", "0", "B/s"];
-    check(&snapshot(&host), idle, ["0", "0"]);
+    let idle = ["0 B/s"; 2];
+    let initial = check(&snapshot(&host), idle, ["8.0 KB", "800 MB"]);
+    assert!(has(&initial, "近 24 小时") && has(&initial, "总流量"));
+    assert!(has(&initial, "2.0 KB") && has(&initial, "6.0 KB"));
+    assert!(has(&initial, "75%"));
+    assert!(
+        initial
+            .primitives
+            .iter()
+            .any(|p| { p.page == Some(1) && matches!(p.paint, Paint::Ring(r) if r.value == 0.75) })
+    );
+    assert_eq!(reading(&initial, "sent", Some(1)), "200 MB");
+    assert_eq!(reading(&initial, "received", Some(1)), "600 MB");
+    assert_eq!(reading(&initial, "utilization", Some(3)), "—");
+    assert_eq!(reading(&initial, "Download:mean", Some(3)), "—");
     send(&host, "sample", "2 A 192.0.2.8 4003000 51000000");
     let view = check(
         &snapshot(&host),
-        ["1.5", "KB/s", "21", "MB/s"],
-        ["3.0", "42"],
+        ["1.5 KB/s", "21 MB/s"],
+        ["42 MB", "842 MB"],
     );
-    assert!(has(&view, "KB") && has(&view, "MB"));
-    for row in [
-        "3 A 192.0.2.8 0 0",
-        "4 B 192.0.2.8 8000000 8000000",
-        "5 B 192.0.2.9 9000000 9000000",
+    assert_eq!(reading(&view, "received", Some(1)), "642 MB");
+    assert_eq!(reading(&view, "Download:mean", Some(3)), "21 MB/s");
+    // 每小时一个刻度，只有首尾两小时有收发柱。
+    let bars = primitive(&view, "hours");
+    assert_eq!(bars.page, Some(0));
+    assert!(matches!(&bars.paint, Paint::Canvas(c) if c.ops.len() == 24 + 4));
+
+    send(&host, "sample", "3 A 192.0.2.8 4006000 58000000");
+    let totals = ["49 MB", "849 MB"];
+    let view = check(&snapshot(&host), ["3.0 KB/s", "7.0 MB/s"], totals);
+    assert_eq!(reading(&view, "Upload:peak", Some(2)), "3.0 KB/s");
+    assert_eq!(reading(&view, "Download:peak", Some(2)), "21 MB/s");
+    // 前两次间隔分别为 2 秒和 1 秒，均速按 3 秒计算，仪表只取本次下载的位速率。
+    assert_eq!(reading(&view, "Upload:mean", Some(3)), "2.0 KB/s");
+    assert_eq!(reading(&view, "Download:mean", Some(3)), "16 MB/s");
+    assert_eq!(reading(&view, "utilization", Some(3)), "5.6%");
+    assert!(
+        matches!(primitive(&view, "link").paint, Paint::Ring(r) if r.gauge && r.value == 0.056)
+    );
+    let tails: Vec<_> = view
+        .primitives
+        .iter()
+        .filter_map(|p| match &p.paint {
+            Paint::Series(s) => Some([s.samples[28], s.samples[29]]),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tails, [[0.5, 1.], [1., 1. / 3.]]);
+
+    let rebases = [
+        "4 A 192.0.2.8 0 0",
+        "5 B 192.0.2.8 8000000 8000000",
+        "6 B 192.0.2.9 9000000 9000000",
         "offline",
-        "7 B 192.0.2.9 10000000 10000000",
-    ] {
+        "8 B 192.0.2.9 10000000 10000000",
+    ];
+    for row in rebases {
         send(&host, "sample", row);
-        let view = check(&snapshot(&host), idle, ["3.0", "42"]);
+        let view = check(&snapshot(&host), idle, totals);
         if row == "offline" {
-            assert!(has(&view, "未连接网络") && !has(&view, "192.0.2.9"));
+            assert_eq!(reading(&view, "wan", None), "未连接网络");
+            assert_eq!(addresses(&view), 0);
             assert!(view.buttons().next().is_none());
+        } else {
+            assert_eq!(reading(&view, "Upload:mean", Some(3)), "—");
         }
     }
-    send(&host, "sample", "8 B 192.0.2.9 10001000 1010000000");
-    check(
+    send(&host, "sample", "9 B 192.0.2.9 10001000 1010000000");
+    let unknown = check(
         &snapshot(&host),
-        ["1.0", "KB/s", "1.0", "GB/s"],
-        ["4.0", "1.0"],
+        ["1.0 KB/s", "1.0 GB/s"],
+        ["1.0 GB", "1.8 GB"],
     );
+    assert_eq!(reading(&unknown, "utilization", Some(3)), "—");
+    assert_eq!(reading(&unknown, "Upload:mean", Some(3)), "1.0 KB/s");
     assert_eq!(host.unload("network"), UnloadResult::Exited);
     assert!(!f.dir.join("plugins/events").exists());
+    assert_eq!(
+        fs::read_to_string(f.dir.join("plugins/traffic")).unwrap(),
+        format!(
+            "0 0\n3000 42000000\n3000 7000000\n{}1000 1000000000\n0 0 flush\n",
+            "0 0\n".repeat(rebases.len())
+        )
+    );
+}
+
+#[test]
+fn connection_window_includes_idle_samples_and_retires_the_oldest_rate() {
+    let f = simulated();
+    let host = f.start();
+    snapshot(&host);
+    let sample = |at| {
+        send(
+            &host,
+            "sample",
+            &format!("{at} A 192.0.2.8 4030000 9003000"),
+        );
+        expanded(&snapshot(&host))
+    };
+    assert_eq!(reading(&sample(1), "utilization", Some(3)), "<0.1%");
+    for at in 2..30 {
+        sample(at);
+    }
+    let full = sample(30);
+    assert_eq!(reading(&full, "Upload:mean", Some(3)), "1.0 KB/s");
+    assert_eq!(reading(&full, "utilization", Some(3)), "0%");
+    let idle = sample(31);
+    assert_eq!(reading(&idle, "Upload:mean", Some(3)), "0 B/s");
+    assert_eq!(reading(&idle, "Download:peak", Some(2)), "0 B/s");
 }
 
 #[test]
@@ -299,15 +428,20 @@ fn expanded_only_lookup_handles_failure_manual_refresh_cache_settings_and_late_r
     assert!(has(&next(), "查询中…"));
     send(&host, "island.network.1", "");
     let failed = next();
-    assert!(has(&failed, "查询失败") && has(&failed, "192.0.2.8"));
+    assert_eq!(reading(&failed, "wan", None), "查询失败");
+    assert_eq!(reading(&failed, "lan", Some(3)), "192.0.2.8");
     send(&host, "sample", "1 A 192.0.2.8 4003000 9000000");
     let backoff = next();
-    assert!(has(&backoff, "查询失败") && has(&backoff, "3.0"));
+    assert_eq!(reading(&backoff, "wan", None), "查询失败");
+    assert_eq!(reading(&backoff, "Upload:rate", None), "3.0 KB/s");
     refresh(&host, &backoff);
     assert!(has(&next(), "查询中…"));
     send(&host, "island.network.2", "203.0.113.9\n加拿大");
     let ready = next();
-    assert!(has(&ready, "203.0.113.9") && has(&ready, "加拿大"));
+    assert_eq!(reading(&ready, "wan", None), "203.0.113.9");
+    assert_eq!(reading(&ready, "country", None), "加拿大");
+    assert_eq!(reading(&ready, "day", Some(0)), "11 KB");
+    assert_eq!(reading(&ready, "total", Some(0)), "800 MB");
     present(&host, Presentation::Compact);
     present(&host, Presentation::Expanded);
     send(&host, "sample", "299 A 192.0.2.8 4003000 9000000");
@@ -321,7 +455,10 @@ fn expanded_only_lookup_handles_failure_manual_refresh_cache_settings_and_late_r
     send(&host, "island.network.3", "203.0.113.7\n旧地址");
     send(&host, "sample", "303 B 192.0.2.1 0 0");
     let changed = next();
-    assert!(has(&changed, "查询中…") && has(&changed, "192.0.2.1"));
+    assert_eq!(reading(&changed, "wan", None), "查询中…");
+    assert_eq!(reading(&changed, "country", None), "网卡 B");
+    assert_eq!(reading(&changed, "lan", Some(3)), "192.0.2.1");
+    send(&host, "island.network.4", "203.0.113.8\n切网前");
     send(&host, "sample", "309 B 192.0.2.1 3000 6000");
     let lost = next();
     assert!(has(&lost, "查询失败"));
