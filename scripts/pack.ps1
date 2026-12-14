@@ -15,6 +15,7 @@ $stage = Join-Path $target ([guid]::NewGuid().ToString('N'))
 # 插件各自携带直接依赖的模块；其余模块供其他插件自行选用。
 $modules = [ordered]@{
     battery = @('power')
+    bilibili = @('http', 'bilibili')
     devices = @('devices')
     media = @('media')
     network = @('network')

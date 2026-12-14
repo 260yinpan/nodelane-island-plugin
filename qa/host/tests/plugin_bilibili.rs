@@ -1,0 +1,922 @@
+//! 用真实插件、表单和解码 DLL 回放脱敏响应。隔离联网、时钟、浏览器、凭据和账号存档。
+#[path = "common/cdylib.rs"]
+mod cdylib;
+#[path = "common/preview.rs"]
+mod preview;
+#[allow(dead_code, reason = "只使用插件夹具和有界接收")]
+#[path = "runtime/support.rs"]
+mod support;
+
+use island_core::{
+    activity::{
+        ActivityId, AlertEndReason, AlertSnapshot, ChannelPolicy, ExpandedSize, HostCommand,
+        InterruptionLevel,
+    },
+    arbiter::Owner,
+    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint},
+    prefs::{ActionId, PrefsNode},
+    stage::StageEvent,
+    view::{Key, ViewKind},
+};
+use island_script::{
+    PluginEvent, PluginHost, PluginRouter, PrefsSession, PrefsUpdate, UnloadResult, discover,
+};
+use std::{fs, os::windows::io::AsRawHandle, sync::mpsc};
+use support::{Fixture, next};
+use windows::Win32::{
+    Foundation::{HANDLE, WAIT_OBJECT_0},
+    System::Threading::WaitForSingleObject,
+};
+
+const HTTP: &str = r#"
+local bili = require "island.bilibili"
+assert(not bili.open("https://example.invalid") and not bili.decode("bad JSON"))
+assert(not bili.open("whisper", "../") and not bili.archive("../"))
+assert(not bili.decode('{"code":0,"data":{"at":-3,"like":0}}').at)
+assert(not bili.decode('{"code":0,"data":{"follow_unread":3}}').whisper)
+assert(not bili.decode('{"code":0,"data":{"code":0,"url":"https://example.invalid/?SESSDATA=test"}}').session)
+local now, pending, late, opened = 1700000000, {}, {}
+local archive = {}
+bili.archive = function(uid, data)
+    assert(uid == "555" or uid == "666")
+    if uid == "666" then assert(not data); return nil, "damaged" end
+    if data then assert(not data:find("test%%2Csession")); archive[uid] = data end
+    return archive[uid] or ""
+end
+local time = os.time
+os.time = function(date) if date then return time(date) end; return now end
+island.secrets.get = function(slot) assert(slot == "demo"); return "test%2Csession*01" end
+bili.open = function(key, target) opened = target or key; return key ~= "like" end
+local function schedule(id, fn)
+    assert(not pending[id], id)
+    pending[id] = fn
+    return { cancel = function() pending[id] = nil; late[id] = fn end }
+end
+island.after = function(ms, fn) assert(ms == 2000); return schedule("wait", fn) end
+island.every = function(ms, fn) assert(ms == 60000); return schedule("tick", fn) end
+local png = string.char(137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,
+    31,21,196,137,0,0,0,13,73,68,65,84,120,156,99,248,207,192,240,31,0,5,0,1,
+    255,137,153,61,29,0,0,0,0,73,69,78,68,174,66,96,130)
+island.on("step", function(input)
+    local id, data = input:match("^(%S+)%s*(.*)$")
+    if id == "tick" then now = now + tonumber(data); pending.tick()
+    elseif id == "opened" then assert(opened == data); opened = nil
+    elseif id == "idle" then assert(not next(pending))
+    elseif id == "absent" then assert(not pending[data])
+    else
+        local queue = id:sub(1,1) == "!" and late or pending
+        id = id:gsub("^!", "")
+        local done = assert(queue[id], id)
+        queue[id] = nil
+        if id == "wait" then done()
+        elseif data == "timeout" then done(nil, "timeout")
+        else done({ status = 200, body = data == "png" and png or data }) end
+    end
+    island.activity { id = "receipt" }
+end)
+return { request_async = function(req, callback)
+    local id = req.url:match("^[^?]+"):match("[^/]+$")
+    if id == "generate" or id == "poll" or req.url:find("hdslb", 1, true) then
+        assert(not req.headers.Cookie)
+    else
+        assert(not req.url:find("update_cursor") and not req.url:find("update_ack"))
+        if id == "fetch_session_msgs" then
+            assert(req.url:find("talker_id=123"))
+        end
+        assert(req.headers.Cookie == "SESSDATA=test%2Csession*01")
+    end
+    if id == "poll" then assert(req.url:match("qrcode_key=0123456789abcdef0123456789abcdef$")) end
+    local task = schedule(id, callback)
+    return task.cancel
+end }
+"#;
+
+fn files(live: bool) -> Fixture {
+    let f = Fixture::new();
+    let module = f.dir.join("plugins/island");
+    fs::create_dir(&module).unwrap();
+    fs::copy(
+        "../../plugins/bilibili.lua",
+        f.dir.join("plugins/bilibili.lua"),
+    )
+    .unwrap();
+    let dll = cdylib::build(&["bilibili", "http"], false);
+    fs::copy(dll.join("island_bilibili.dll"), module.join("bilibili.dll")).unwrap();
+    if live {
+        fs::copy(dll.join("island_http.dll"), module.join("http.dll")).unwrap();
+    } else {
+        fs::write(module.join("http.lua"), HTTP).unwrap();
+    }
+    f
+}
+
+fn step(host: &PluginHost, input: &str) -> Vec<HostCommand> {
+    assert!(host.send(
+        "bilibili",
+        PluginEvent::Custom {
+            name: "step".into(),
+            payload: Some(input.as_bytes().to_vec()),
+        }
+    ));
+    let mut commands = Vec::new();
+    loop {
+        match next(host) {
+            HostCommand::Upsert(s) if s.id.id.as_ref() == "receipt" => return commands,
+            HostCommand::Alert(a) if a.id.plugin.as_ref() == "host" => {
+                panic!("插件回调失败：{input}")
+            }
+            cmd => commands.push(cmd),
+        }
+    }
+}
+
+fn account(s: &PrefsSession, expected: &str) -> ActionId {
+    loop {
+        // SAFETY: 事件的生命周期由偏好会话持有；不输出包含二维码的页面。
+        let wake = unsafe { WaitForSingleObject(HANDLE(s.wake_handle().as_raw_handle()), 12000) };
+        assert_eq!(wake, WAIT_OBJECT_0, "等待账号状态：{expected}");
+        let Some(PrefsUpdate::Page(page)) = s.try_take() else {
+            panic!("偏好页加载失败")
+        };
+        let PrefsNode::Section {
+            actions,
+            description,
+            children,
+            ..
+        } = page.tabs[0].children[0].content()
+        else {
+            panic!("缺少账号区")
+        };
+        if expected == "二维码" {
+            if !matches!(children.first(), Some(PrefsNode::QrCode(_))) {
+                continue;
+            }
+        } else if !description
+            .as_ref()
+            .is_some_and(|text| text.contains(expected))
+        {
+            continue;
+        }
+        return actions[0].on_click.clone();
+    }
+}
+
+const QR: &str = r#"generate {"code":0,"data":{"url":"https://account.bilibili.com/h5/account-h5/auth/scan-web?navhide=1\u0026qrcode_key=0123456789abcdef0123456789abcdef","qrcode_key":"0123456789abcdef0123456789abcdef"}}"#;
+const CONFIRM: &str = r#"poll {"code":0,"data":{"code":0,"url":"https://passport.biligame.com/crossDomain?foo=0\u0026SESSDATA=test%252Csession*01\u0026bili_jct=ignored","refresh_token":"ignored"}}"#;
+const NAV: &str = r#"nav {"code":0,"data":{"isLogin":true,"mid":555,"uname":"晚风","face":"http://i0.hdslb.com/bfs/face/a.jpg"}}"#;
+const FEED: &str = r#"unread {"code":0,"data":{"at":2,"reply":0,"like":1,"sys_msg":0,"recv_reply":2,"recv_like":1}}"#;
+const DM: &str = r#"single_unread {"code":0,"data":{"follow_unread":1,"unfollow_unread":2}}"#;
+
+#[test]
+fn scan_cancel_expiry_login_and_logout() {
+    let f = files(false);
+    let spec = discover(&f.dir).unwrap().plugins.remove(0);
+    let defaults = spec.settings.clone();
+    let (tx, rx) = mpsc::channel();
+    let mut router = PluginRouter::default();
+    router.set_draft_writer(move |draft| {
+        let mut settings = defaults.clone();
+        settings.extend(draft.settings.clone());
+        tx.send(draft).unwrap();
+        Ok(settings)
+    });
+    let mut host = PluginHost::with_router(router).unwrap();
+    // SAFETY: 只加载本仓库源码与临时目录中的测试模块。
+    unsafe { host.load(spec, None) }.unwrap();
+    preview::check(&host, "bilibili", "inbox", "未读");
+    for (channel, text) in [
+        ("at", "提到"),
+        ("whisper", "私信"),
+        ("reply", "回复"),
+        ("like", "赞"),
+        ("sys_msg", "系统通知"),
+        ("new", "新消息"),
+    ] {
+        preview::check(&host, "bilibili", channel, text);
+    }
+    let open = || host.router().open_preferences("bilibili").unwrap().unwrap();
+    let s = open();
+    assert!(s.action(account(&s, "登录后"), None));
+    account(&s, "正在获取");
+    step(&host, QR);
+    account(&s, "二维码");
+    step(&host, "wait");
+    drop(s);
+    let s = open();
+    let login = account(&s, "登录后");
+    step(&host, &format!("!{CONFIRM}"));
+    assert!(rx.try_recv().is_err());
+    assert!(s.action(login, None));
+    account(&s, "正在获取");
+    step(&host, QR);
+    step(&host, "wait");
+    step(&host, r#"poll {"code":0,"data":{"code":86038}}"#);
+    assert!(s.action(account(&s, "过期"), None));
+    account(&s, "正在获取");
+    step(&host, QR);
+    step(&host, "wait");
+    step(&host, r#"poll {"code":0,"data":{"code":86090}}"#);
+    account(&s, "手机上确认");
+    step(&host, "wait");
+    step(&host, CONFIRM);
+    let logout = account(&s, "已登录");
+    let draft = rx.try_recv().unwrap();
+    let slot = draft.settings["account"]["slot"].as_str().unwrap();
+    assert!(!draft.settings.to_string().contains("session"));
+    assert_eq!(draft.secrets.len(), 1);
+    assert_eq!(
+        draft.secrets[slot].as_deref(),
+        Some(&b"test%2Csession*01"[..])
+    );
+    assert!(s.action(logout, None));
+    let login = account(&s, "登录后");
+    assert_eq!(rx.try_recv().unwrap().secrets[slot], None);
+    step(&host, "idle");
+    assert!(step(&host, &format!("!{NAV}")).is_empty());
+    // 不关闭偏好页，在扫码轮询间隙从外部切换账号。
+    assert!(s.action(login, None));
+    account(&s, "正在获取");
+    step(&host, QR);
+    account(&s, "二维码");
+    let mut cfg = host.plugins()[0].settings.clone();
+    cfg["account"] = toml::Value::Table(toml::toml! {slot = "demo"});
+    // SAFETY: 热更新只切换测试凭据槽，仍使用隔离目录和模拟网络。
+    unsafe { host.update_settings("bilibili", cfg, None) }.unwrap();
+    account(&s, "已登录");
+    step(&host, "!wait");
+    step(&host, "absent poll");
+    assert!(rx.try_recv().is_err());
+    drop(s);
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+fn snapshot(commands: &[HostCommand], expected: &str) -> Layout {
+    let views = commands
+        .iter()
+        .rev()
+        .find_map(|cmd| match cmd {
+            HostCommand::Upsert(s) => Some(&s.views),
+            _ => None,
+        })
+        .expect("缺少未读快照");
+    let full = layout::expanded(views, views.expanded.size, 1280., &Monospace);
+    assert!(has(&full, expected), "缺少 {expected}");
+    full
+}
+
+fn has(layout: &Layout, label: &str) -> bool {
+    layout
+        .primitives
+        .iter()
+        .any(|p| matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == label))
+}
+
+fn click(host: &PluginHost, full: &Layout, key: &str) {
+    press(
+        host,
+        Owner::Activity(ActivityId::new("bilibili", "inbox")),
+        full,
+        key,
+    );
+}
+
+fn press(host: &PluginHost, owner: Owner, full: &Layout, key: &str) {
+    let button = full
+        .buttons()
+        .find(|p| p.id == NodeId::Stable(Identity::Key(key.into())))
+        .unwrap();
+    assert!(host.route(StageEvent::Click {
+        owner,
+        node: button.id.clone(),
+        path: button.path.clone(),
+        toggle: None,
+    }));
+}
+
+fn alert<'a>(commands: &'a [HostCommand], channel: &str) -> (&'a AlertSnapshot, Layout) {
+    let mut alerts = commands.iter().filter_map(|c| match c {
+        HostCommand::Alert(a) => Some(a.as_ref()),
+        _ => None,
+    });
+    let a = alerts.next().expect("未收到提醒");
+    assert!(alerts.next().is_none(), "同一批消息不应连发");
+    assert_eq!(&*a.channel, channel);
+    (
+        a,
+        layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace),
+    )
+}
+
+const AT: &str = r#"at {"code":0,"data":{"items":[{"id":9007199254740993,"at_time":1700000060,"user":{"nickname":"小林"},"item":{"source_content":"@晚风 彩蛋在哪？"}}]}}"#;
+const REPLY: &str = r#"reply {"code":0,"data":{"items":[{"id":34,"reply_time":1700000070,"user":{"nickname":"南风"},"item":{"source_content":"在片尾","target_reply_content":"求时间点"}}]}}"#;
+const LIKE: &str = r#"like {"code":0,"data":{"total":{"items":[{"id":56,"like_time":1700000080,"users":[{"nickname":"年糕"}],"item":{"title":"晚风随拍"}}]}}}"#;
+const SYSTEM: &str = r#"query_user_notify {"code":0,"data":{"system_notify_list":[{"id":78,"time_at":1700000090,"title":"审核通过","content":"投稿成功"}]}}"#;
+const SESSION: &str = r#"get_sessions {"code":0,"data":{"session_list":[{"talker_id":123,"session_type":1,"unread_count":0,"last_msg":{"msg_seqno":9007199254740993}}]}}"#;
+
+fn lists(host: &PluginHost, overrides: &[&str]) -> Vec<HostCommand> {
+    step(host, "absent unread");
+    step(host, "absent single_unread");
+    let mut all = Vec::new();
+    for fallback in [
+        r#"at {"code":0,"data":{"items":[]}}"#,
+        r#"reply {"code":0,"data":{"items":[]}}"#,
+        r#"like {"code":0,"data":{"total":{"items":[]}}}"#,
+        r#"get_sessions {"code":0,"data":{"session_list":null}}"#,
+        r#"query_user_notify {"code":0,"data":{"system_notify_list":[]}}"#,
+        r#"query_unified_notify {"code":0,"data":{"system_notify_list":[]}}"#,
+    ] {
+        let id = fallback.split_once(' ').unwrap().0;
+        let command = overrides
+            .iter()
+            .find(|s| s.split_once(' ').unwrap().0 == id)
+            .copied()
+            .unwrap_or(fallback);
+        if command.ends_with(" skip") {
+            step(host, &format!("absent {id}"));
+        } else {
+            all.extend(step(host, command));
+        }
+    }
+    all
+}
+
+fn signed_in() -> Fixture {
+    let f = files(false);
+    fs::write(
+        f.dir.join("config.toml"),
+        "[plugins.bilibili.settings]\naccount={slot='demo'}\n",
+    )
+    .unwrap();
+    f
+}
+
+fn relogin(host: &mut PluginHost) {
+    let cfg = host.plugins()[0].settings.clone();
+    let mut out = cfg.clone();
+    out["account"] = toml::Value::Table(toml::Table::new());
+    // SAFETY: 在隔离目录中切换模拟凭据，存档由原测试 VM 保留。
+    unsafe { host.update_settings("bilibili", out, None) }.unwrap();
+    step(host, "idle");
+    // SAFETY: 只恢复测试账号，入口与模块未变。
+    unsafe { host.update_settings("bilibili", cfg, None) }.unwrap();
+}
+
+#[test]
+fn details_drive_local_unread_even_when_official_counts_do_not_change() {
+    let f = signed_in();
+    let mut host = f.start();
+    step(&host, NAV);
+    step(&host, "a.jpg@128w_128h_1c.jpg png");
+    step(&host, FEED);
+    step(&host, DM);
+    let initial = lists(&host, &[]);
+    assert!(!initial.iter().any(|c| matches!(c, HostCommand::Alert(_))));
+    snapshot(&initial, "6 条未读消息");
+    let poll = |details: &[&str]| {
+        step(&host, "tick 60");
+        lists(&host, details)
+    };
+    let commands = poll(&[AT]);
+    let (a, view) = alert(&commands, "at");
+    assert_eq!(a.views.expanded.size, ExpandedSize::M);
+    assert!(has(&view, "小林") && has(&view, "@晚风 彩蛋在哪？"));
+    let full = snapshot(&commands, "7 条未读消息");
+    assert!(host.route(StageEvent::AlertEnded(
+        a.id.clone(),
+        a.revision,
+        AlertEndReason::Timeout
+    )));
+    assert!(poll(&[AT]).is_empty());
+    click(&host, &full, "at");
+    let detail = snapshot(&step(&host, "absent unread"), "@晚风 彩蛋在哪？");
+    assert!(has(&detail, "提及 · 2 条未读"));
+    click(&host, &detail, "back");
+    snapshot(&step(&host, "absent unread"), "6 条未读消息");
+    let commands = poll(&[AT, REPLY]);
+    let (a, view) = alert(&commands, "reply");
+    assert_eq!(a.views.expanded.size, ExpandedSize::L);
+    assert!(photo(&view, 180) && has(&view, "在片尾") && has(&view, "原文  求时间点"));
+    press(
+        &host,
+        Owner::Alert(a.id.clone()),
+        &view,
+        "read:34:1700000070",
+    );
+    snapshot(&step(&host, "absent unread"), "6 条未读消息");
+    let commands = poll(&[AT, REPLY, LIKE]);
+    let (a, _) = alert(&commands, "like");
+    assert!(matches!(
+        host.plugins()[0].policy.channels["like"],
+        ChannelPolicy::Alert {
+            level: InterruptionLevel::Peek,
+            enabled: true
+        }
+    ));
+    let compact = layout::compact(&a.views, 1280., CompactKind::Single, None, &Monospace);
+    assert!(has(&compact, "年糕") && has(&compact, "赞了「晚风随拍」"));
+    let commands = poll(&[AT, REPLY, LIKE, SYSTEM]);
+    let (a, view) = alert(&commands, "sys_msg");
+    assert!(has(&view, "审核通过") && has(&view, "投稿成功"));
+    press(&host, Owner::Alert(a.id.clone()), &view, "open:78");
+    snapshot(&step(&host, "opened sys_msg"), "7 条未读消息");
+    // 时间相同且相邻 ID 超过双精度的精确范围；不能误判重复或重新累计旧记录。
+    let at = AT.replace("0993", "0992").replace("小林", "海盐");
+    let reply = REPLY.replace("34,", "35,");
+    let commands = poll(&[&at, &reply, LIKE, SYSTEM]);
+    let (a, view) = alert(&commands, "new");
+    assert!(has(&view, "2 条新消息") && has(&view, "海盐") && has(&view, "在片尾"));
+    press(&host, Owner::Alert(a.id.clone()), &view, "dismiss");
+    assert!(matches!(
+        step(&host, "absent unread").as_slice(),
+        [HostCommand::Dismiss(_)]
+    ));
+    assert!(poll(&[&at, &reply, LIKE, SYSTEM]).is_empty());
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+fn photo(layout: &Layout, side: u32) -> bool {
+    layout
+        .primitives
+        .iter()
+        .any(|p| matches!(&p.paint, Paint::Image(image, _) if image.natural == (side, side)))
+}
+
+#[test]
+fn sender_photos_vip_and_links_recover_without_losing_a_delayed_dm() {
+    let f = signed_in();
+    let mut host = f.start();
+    step(&host, NAV);
+    step(&host, "a.jpg@128w_128h_1c.jpg png");
+    step(&host, FEED);
+    step(&host, DM);
+    lists(&host, &[SESSION]);
+    step(&host, "tick 60");
+    let mention = AT
+        .replace("\"nickname\"", "\"mid\":42,\"nickname\"")
+        .replace(
+            "\"source_content\"",
+            "\"source_id\":85,\"uri\":\"//www.bilibili.com/video/BV123\",\"source_content\"",
+        );
+    lists(&host, &[&mention, SESSION]);
+    let added = step(
+        &host,
+        r#"cards {"code":0,"data":{"42":{"name":"小林","face":"//i1.hdslb.com/bfs/face/b.jpg","vip":{"type":2,"status":1}}}}"#,
+    );
+    let (_, fallback) = alert(&added, "at");
+    // 自己的头像是 1×1 PNG；对方头像到达前必须是哔哩哔哩的空头像。
+    assert!(photo(&fallback, 180) && has(&fallback, "大会员"));
+    let updated = step(&host, "b.jpg@128w_128h_1c.jpg png");
+    let (a, view) = alert(&updated, "at");
+    assert!(photo(&view, 1) && has(&view, "小林"));
+    press(
+        &host,
+        Owner::Alert(a.id.clone()),
+        &view,
+        "open:9007199254740993:85",
+    );
+    snapshot(
+        &step(&host, "opened https://www.bilibili.com/video/BV123#reply85"),
+        "6 条未读消息",
+    );
+    let changed = SESSION.replace("0993", "0994");
+    step(&host, "tick 60");
+    lists(&host, &[&mention, &changed]);
+    step(&host, "absent cards");
+    snapshot(
+        &step(
+            &host,
+            r#"fetch_session_msgs {"code":0,"data":{"messages":[]}}"#,
+        ),
+        "同步失败 · 保留本机记录",
+    );
+    step(&host, "tick 60");
+    lists(&host, &[&mention, &changed]);
+    step(
+        &host,
+        r#"fetch_session_msgs {"code":0,"data":{"messages":[{"sender_uid":123,"timestamp":1700000100,"msg_seqno":9007199254740994,"msg_type":2,"content":"{}"}]}}"#,
+    );
+    let commands = step(
+        &host,
+        r#"cards {"code":0,"data":{"123":{"name":"海盐","face":"https://i2.hdslb.com/bfs/face/c.jpg","vip":{"type":2,"status":0}}}}"#,
+    );
+    let (_, view) = alert(&commands, "whisper");
+    assert!(has(&view, "[图片]") && !has(&view, "大会员") && photo(&view, 180));
+    let updated = step(&host, "c.jpg@128w_128h_1c.jpg png");
+    assert!(photo(&alert(&updated, "whisper").1, 1));
+    let home = snapshot(&updated, "7 条未读消息");
+    click(&host, &home, "whisper");
+    let dm = snapshot(&step(&host, "absent unread"), "进入会话");
+    assert!(photo(&dm, 1) && has(&dm, "海盐"));
+    click(&host, &dm, "web:whisper:123:9007199254740994:1");
+    step(
+        &host,
+        "opened https://message.bilibili.com/#/whisper/mid123",
+    );
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+#[test]
+fn reply_photo_recovers_and_survives_relogin_with_quote_and_comment_link() {
+    let f = signed_in();
+    let mut host = f.start();
+    step(&host, NAV);
+    step(&host, FEED);
+    step(&host, DM);
+    lists(&host, &[]);
+    step(&host, "tick 120");
+    let reply = REPLY.replace(r#""nickname""#, r#""mid":42,"avatar":"http://i1.hdslb.com/bfs/face/r.jpg","vip":{"status":1,"type":2},"nickname""#)
+        .replace(r#""source_content""#, r#""uri":"//www.bilibili.com/video/BV123","source_id":85,"source_content""#);
+    let first = lists(&host, &[&reply]);
+    let (_, view) = alert(&first, "reply");
+    assert!(has(&view, "大会员") && photo(&view, 180));
+    step(&host, "absent cards");
+    step(&host, "r.jpg@128w_128h_1c.jpg timeout");
+    step(&host, "tick 60");
+    assert!(lists(&host, &[&reply]).is_empty());
+    let updated = step(&host, "r.jpg@128w_128h_1c.jpg png");
+    let (a, view) = alert(&updated, "reply");
+    assert!(photo(&view, 1) && has(&view, "原文  求时间点"));
+    let compact = layout::compact(&a.views, 1280., CompactKind::Single, None, &Monospace);
+    assert!(photo(&compact, 1));
+    // 登录用户的头像一直未返回，最近通知中的图片只能来自回复者。
+    assert!(photo(&snapshot(&updated, "7 条未读消息"), 1));
+    relogin(&mut host);
+    step(&host, NAV);
+    step(&host, FEED);
+    step(&host, DM);
+    lists(&host, &[]);
+    let restored = snapshot(&step(&host, "r.jpg@128w_128h_1c.jpg png"), "7 条未读消息");
+    click(&host, &restored, "row:reply:34:85");
+    let detail = snapshot(&step(&host, "absent unread"), "在片尾  ·  原文：求时间点");
+    assert!(has(&detail, "大会员") && has(&detail, "南风") && photo(&detail, 1));
+    click(&host, &detail, "web:reply:34:85:1");
+    step(&host, "opened https://www.bilibili.com/video/BV123#reply85");
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+#[test]
+fn startup_overlap_alerts_only_for_new_rows_and_backfills_late_reply_profiles() {
+    let f = signed_in();
+    let mut host = f.start();
+    step(&host, NAV);
+    step(
+        &host,
+        &FEED.replace("\"at\":2,\"reply\":0", "\"at\":1,\"reply\":1"),
+    );
+    step(&host, DM);
+    let two = AT.replace("1700000060", "1700000000").replace(
+        "}]}}",
+        r#"},{"id":22,"at_time":1699999999,"user":{"nickname":"旧消息"},"item":{"source_content":"旧的提及"}}]}}"#,
+    );
+    let first = lists(&host, &[&two]);
+    assert!(has(&alert(&first, "at").1, "小林"));
+    assert!(has(&snapshot(&first, "7 条未读消息"), "旧的提及"));
+    step(&host, "tick 60");
+    let reply = REPLY
+        .replace("1700000070", "1699999998")
+        .replace("\"nickname\"", "\"mid\":42,\"nickname\"");
+    lists(&host, &[&two, &reply]);
+    let filled = step(
+        &host,
+        r#"cards {"code":0,"data":{"42":{"face":"//i0.hdslb.com/bfs/face/d.jpg","vip":{"type":1,"status":1}}}}"#,
+    );
+    assert!(!filled.iter().any(|c| matches!(c, HostCommand::Alert(_))));
+    let home = snapshot(&step(&host, "d.jpg@128w_128h_1c.jpg png"), "7 条未读消息");
+    click(&host, &home, "reply");
+    let detail = snapshot(&step(&host, "absent unread"), "回复 · 0 条未读");
+    assert!(has(&detail, "南风") && has(&detail, "大会员") && photo(&detail, 1));
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+#[test]
+fn restarting_with_an_empty_dm_response_does_not_count_the_saved_message_twice() {
+    let f = signed_in();
+    let mut host = f.start();
+    let session = SESSION.replace("unread_count\":0", "unread_count\":1");
+    for i in 0..3 {
+        if i != 0 {
+            relogin(&mut host);
+        }
+        step(&host, NAV);
+        step(&host, FEED);
+        step(
+            &host,
+            &DM.replace("unfollow_unread\":2", "unfollow_unread\":0"),
+        );
+        lists(&host, &[&session]);
+        if i == 1 {
+            let failed = step(
+                &host,
+                r#"fetch_session_msgs {"code":0,"data":{"messages":[]}}"#,
+            );
+            snapshot(&failed, "同步失败 · 保留本机记录");
+            step(&host, "tick 60");
+            lists(&host, &[&session]);
+        }
+        step(
+            &host,
+            r#"fetch_session_msgs {"code":0,"data":{"messages":[{"sender_uid":123,"timestamp":1699999999,"msg_seqno":9007199254740993,"msg_type":1,"content":{"content":"旧私信"}}]}}"#,
+        );
+        let data = step(&host, r#"cards {"code":0,"data":{"123":{"name":"海盐"}}}"#);
+        assert!(!data.iter().any(|c| matches!(c, HostCommand::Alert(_))));
+        assert!(has(&snapshot(&data, "4 条未读消息"), "旧私信"));
+    }
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+#[test]
+fn delayed_startup_rows_are_reconciled_by_id_not_by_read_history_length() {
+    let f = signed_in();
+    let mut host = f.start();
+    let account = |host: &PluginHost| {
+        step(host, NAV);
+        step(
+            host,
+            r#"unread {"code":0,"data":{"at":1,"reply":1,"like":0,"sys_msg":0}}"#,
+        );
+        step(
+            host,
+            r#"single_unread {"code":0,"data":{"follow_unread":1,"unfollow_unread":0}}"#,
+        );
+    };
+    let mention = AT.replace("1700000060", "1699999998");
+    let reply = REPLY.replace("1700000070", "1699999999");
+    let session = SESSION.replace("unread_count\":0", "unread_count\":1");
+    let dm = r#"fetch_session_msgs {"code":0,"data":{"messages":[{"sender_uid":123,"timestamp":1699999999,"msg_seqno":9007199254740993,"msg_type":1,"content":{"content":"上次私信"}}]}}"#;
+    let cards = r#"cards {"code":0,"data":{"123":{"name":"海盐"}}}"#;
+    account(&host);
+    lists(&host, &[&mention, &reply, &session]);
+    step(&host, dm);
+    let mut commands = step(&host, cards);
+    for (key, title, count) in [
+        ("at", "小林", 3),
+        ("reply", "南风", 2),
+        ("whisper", "海盐", 1),
+    ] {
+        click(
+            &host,
+            &snapshot(&commands, &format!("{count} 条未读消息")),
+            key,
+        );
+        click(
+            &host,
+            &snapshot(&step(&host, "absent unread"), title),
+            "back",
+        );
+        commands = step(&host, "absent unread");
+    }
+    snapshot(&commands, "暂无未读消息");
+    step(&host, "tick 60");
+    relogin(&mut host);
+    account(&host);
+    let session = session.replace("0993", "0994");
+    lists(&host, &[&session]);
+    step(
+        &host,
+        r#"fetch_session_msgs {"code":0,"data":{"messages":[]}}"#,
+    );
+    step(&host, "tick 60");
+    // 启动时三个分类均缺正文。提及仍是旧 ID，回复和私信则在离线期间换成了新消息。
+    let reply = reply
+        .replace("1699999999", "1700000030")
+        .replace("在片尾", "新的回复");
+    let dm = dm
+        .replace("0993", "0994")
+        .replace("1699999999", "1700000031")
+        .replace("上次私信", "新的私信");
+    lists(&host, &[&mention, &reply, &session]);
+    step(&host, &dm);
+    let filled = step(&host, cards);
+    assert!(!filled.iter().any(|c| matches!(c, HostCommand::Alert(_))));
+    let home = snapshot(&filled, "2 条未读消息");
+    assert!(has(&home, "新的私信") && has(&home, "新的回复"));
+    click(&host, &home, "at");
+    snapshot(&step(&host, "absent unread"), "提及 · 0 条未读");
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+#[test]
+fn startup_backfill_does_not_repeat_overflow_or_discard_early_reads() {
+    let f = signed_in();
+    let mut host = f.start();
+    let feed = FEED.replace("\"at\":2", "\"at\":120");
+    let items = (1..=120).map(|id| format!(r#"{{"id":{id},"at_time":1699999999,"user":{{"nickname":"通知{id}"}},"item":{{"source_content":"正文{id}"}}}}"#)).collect::<Vec<_>>().join(",");
+    let list = format!(r#"at {{"code":0,"data":{{"items":[{items}]}}}}"#);
+    for i in 0..4 {
+        if i > 0 {
+            relogin(&mut host);
+        }
+        step(&host, NAV);
+        step(&host, &feed);
+        let home = snapshot(&step(&host, DM), "正在同步…");
+        if i == 0 {
+            click(&host, &home, "like");
+            let loading = snapshot(&step(&host, "absent unread"), "正在获取消息…");
+            click(&host, &loading, "read:like:empty:1");
+            step(&host, "absent unread");
+            let early = snapshot(&lists(&host, &[LIKE]), "晚风随拍");
+            assert!(has(&early, "点赞 · 0 条未读"));
+            click(&host, &early, "back");
+            snapshot(&step(&host, "absent unread"), "123 条未读消息");
+        } else {
+            let commands = lists(&host, &[&list, LIKE]);
+            assert!(!commands.iter().any(|c| matches!(c, HostCommand::Alert(_))));
+            let home = snapshot(&commands, "123 条未读消息");
+            assert!(has(&home, "正文120"));
+        }
+    }
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+#[test]
+fn recent_inbox_keeps_delayed_and_long_messages_separate_from_the_baseline() {
+    let f = signed_in();
+    let mut host = f.start();
+    step(&host, NAV);
+    step(&host, FEED);
+    step(&host, DM);
+    snapshot(&lists(&host, &["at timeout"]), "同步失败 · 保留本机记录");
+    step(&host, "tick 60");
+    let long = "中文🌊".repeat(340);
+    let two = AT.replace("小林", "新消息").replace("彩蛋在哪？", &long).replace(
+        "}]}}",
+        r#"},{"id":22,"at_time":1699999999,"user":{"nickname":"旧消息"},"item":{"source_content":"旧的提及"}}]}}"#,
+    );
+    let commands = lists(&host, &[&two]);
+    let (_, banner) = alert(&commands, "at");
+    assert!(has(&banner, "新消息"));
+    let full = snapshot(&commands, "7 条未读消息");
+    let HostCommand::Upsert(activity) = &commands[0] else {
+        panic!("应先更新角标再弹通知")
+    };
+    let ViewKind::Pager { open_from, .. } = &activity.views.expanded.bottom.as_ref().unwrap().kind
+    else {
+        panic!("没有最近通知")
+    };
+    assert_eq!(
+        open_from.get(&Key::from("counter")),
+        Some(&Key::from("recent:1"))
+    );
+    let recent = full.buttons().find(|p| p.page == Some(1)).unwrap();
+    assert!(host.route(StageEvent::Click {
+        owner: Owner::Activity(activity.id.clone()),
+        node: recent.id.clone(),
+        path: recent.path.clone(),
+        toggle: None,
+    }));
+    let detail = snapshot(&step(&host, "absent unread"), "新消息");
+    assert!(has(&detail, "提及 · 2 条未读"));
+    assert!(
+        detail
+            .primitives
+            .iter()
+            .any(|p| matches!(p.paint, Paint::PageIndicator { count: 8, .. }))
+    );
+    click(&host, &detail, "下一条22:1699999999");
+    let old = snapshot(&step(&host, "absent unread"), "旧的提及");
+    assert!(has(&old, "提及 · 1 条未读"));
+    click(&host, &old, "read:at:22:1699999999:1");
+    let cleared = snapshot(&step(&host, "absent unread"), "提及 · 0 条未读");
+    click(&host, &cleared, "back");
+    snapshot(&step(&host, "absent unread"), "4 条未读消息");
+    step(&host, "tick 60");
+    assert!(lists(&host, &[&two]).is_empty());
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+#[test]
+fn local_history_recovers_after_timeout_and_survives_settings_and_account_changes() {
+    let f = files(false);
+    fs::write(
+        f.dir.join("config.toml"),
+        "[plugins.bilibili.settings]\naccount={slot='demo'}\nauto_sign=true\n",
+    )
+    .unwrap();
+    let mut host = f.start();
+    step(&host, NAV);
+    step(&host, "a.jpg@128w_128h_1c.jpg timeout");
+    step(&host, r#"reward {"code":0,"data":{"login":true}}"#);
+    step(&host, DM);
+    step(&host, FEED);
+    snapshot(&lists(&host, &[AT, LIKE, SESSION]), "6 条未读消息");
+    step(&host, "tick 60");
+    assert!(lists(&host, &[AT, LIKE, SESSION]).is_empty());
+    let first = step(&host, "a.jpg@128w_128h_1c.jpg png");
+    let [HostCommand::Upsert(activity)] = first.as_slice() else {
+        panic!("首次未读不弹窗")
+    };
+    let compact = layout::compact(
+        &activity.views,
+        1280.,
+        CompactKind::Single,
+        None,
+        &Monospace,
+    );
+    assert!(has(&compact, "6"));
+    assert!(
+        compact
+            .primitives
+            .iter()
+            .any(|p| matches!(p.paint, Paint::Image(..)))
+    );
+    let full = snapshot(&first, "6 条未读消息");
+    assert!(has(&full, "已签到"));
+    click(&host, &full, "like");
+    let like = snapshot(&step(&host, "absent unread"), "晚风随拍");
+    click(&host, &like, "web:like:56:1700000080:1");
+    snapshot(
+        &step(&host, "opened https://message.bilibili.com/#/love/56"),
+        "无法打开浏览器",
+    );
+    click(&host, &like, "back");
+    snapshot(&step(&host, "absent unread"), "5 条未读消息");
+    step(&host, "tick 60");
+    click(&host, &full, "refresh");
+    snapshot(
+        &lists(&host, &[AT, LIKE, "get_sessions timeout"]),
+        "同步失败 · 保留本机记录",
+    );
+    step(&host, "tick 60");
+    step(&host, "absent nav");
+    let next = SESSION.replace("0993", "0997");
+    lists(&host, &[AT, LIKE, &next]);
+    step(
+        &host,
+        r#"fetch_session_msgs {"code":0,"data":{"messages":[
+        {"sender_uid":123,"timestamp":1700000080,"msg_seqno":9007199254740997,"msg_type":1,"content":"{\"content\":\"周六看展吗？\"}"},
+        {"sender_uid":555,"timestamp":1700000079,"msg_seqno":9007199254740996,"msg_type":1,"content":"{\"content\":\"我的消息\"}"},
+        {"sender_uid":123,"timestamp":1700000078,"msg_seqno":9007199254740995,"msg_status":1,"msg_type":1,"content":"{\"content\":\"已撤回\"}"},
+        {"sender_uid":123,"timestamp":1700000077,"msg_seqno":9007199254740994,"msg_type":1,"content":"{\"content\":\"早上好\"}"}
+    ]}}"#,
+    );
+    let more = step(&host, r#"cards {"code":0,"data":{"123":{"name":"海盐"}}}"#);
+    let full = snapshot(&more, "7 条未读消息");
+    let (a, view) = alert(&more, "whisper");
+    assert_eq!(a.views.expanded.size, ExpandedSize::M);
+    assert!(has(&view, "海盐") && has(&view, "周六看展吗？"));
+    press(
+        &host,
+        Owner::Alert(a.id.clone()),
+        &view,
+        "open:123:9007199254740997",
+    );
+    snapshot(
+        &step(
+            &host,
+            "opened https://message.bilibili.com/#/whisper/mid123",
+        ),
+        "6 条未读消息",
+    );
+    click(&host, &full, "whisper");
+    let detail = snapshot(&step(&host, "absent unread"), "早上好");
+    click(&host, &detail, "read:whisper:123:9007199254740994:1");
+    snapshot(&step(&host, "absent unread"), "私信 · 0 条未读");
+    // 重新登录同一个账号。服务端仍有旧计数，本地已读不复活，正文也能回看。
+    let mut cfg = host.plugins()[0].settings.clone();
+    relogin(&mut host);
+    step(&host, NAV);
+    step(&host, FEED);
+    step(
+        &host,
+        r#"single_unread {"code":0,"data":{"follow_unread":0,"unfollow_unread":0}}"#,
+    );
+    let restored = snapshot(&lists(&host, &[AT, LIKE, &next]), "2 条未读消息");
+    click(&host, &restored, "whisper");
+    snapshot(&step(&host, "absent unread"), "周六看展吗？");
+    step(&host, r#"reward {"code":0,"data":{"login":true}}"#);
+    cfg.insert("whisper".into(), false.into());
+    // SAFETY: 当前代只热应用开关，不更换代码或模块。
+    unsafe { host.update_settings("bilibili", cfg, None) }.unwrap();
+    snapshot(&step(&host, "absent get_sessions"), "2 条未读消息");
+    lists(&host, &[AT, LIKE, "get_sessions skip"]);
+    // 起始时间为北京时间 06:13:20；本地时区不影响午夜判定。
+    step(&host, "tick 64000");
+    step(&host, NAV);
+    let failed = step(&host, r#"reward {"code":0,"data":{"login":false}}"#);
+    click(&host, &snapshot(&failed, "签到未确认，请稍后重试"), "sign");
+    step(&host, NAV);
+    snapshot(
+        &step(&host, r#"reward {"code":0,"data":{"login":true}}"#),
+        "已签到",
+    );
+    assert!(
+        step(&host, r#"at {"code":-101}"#)
+            .iter()
+            .any(|c| matches!(c, HostCommand::End(_)))
+    );
+    step(&host, "idle");
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}
+
+#[test]
+#[ignore = "手动验证真实扫码入口；不显示二维码、不确认登录、不接收凭据"]
+fn live_qr_and_cancel() {
+    let f = files(true);
+    let mut host = f.start();
+    let s = host.router().open_preferences("bilibili").unwrap().unwrap();
+    assert!(s.action(account(&s, "登录后"), None));
+    assert!(s.action(account(&s, "二维码"), None));
+    account(&s, "登录后");
+    drop(s);
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
+}

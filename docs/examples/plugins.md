@@ -5,6 +5,7 @@
 | 插件 ID | 随包文件 | 可参考的行为 |
 | --- | --- | --- |
 | `battery` | `island/power.dll` | 接电、低电量、告急分别使用一个 Alert Channel。「知道了」只关闭提醒 |
+| `bilibili` | `island/http.dll`、`island/bilibili.dll` | 扫码登录、分类提醒、本机通知记录和主站每日签到 |
 | `devices` | `island/devices.dll` | 对同一设备消抖，只报告真实变化；电量未知时只显示连接结果 |
 | `media` | `island/media.dll` | 播控、翻页歌词和系统主音量 |
 | `network` | `island/network.dll` | 网速、外网查询、流量趋势 |
@@ -15,6 +16,26 @@
 各插件为每个 Channel 提供预览，以下内容分别展示。桌面同时最多有一个展开体。
 
 ![计时、媒体、后台任务与不同打扰等级的电量提醒](plugin-presentation.png)
+
+## 哔哩哔哩
+
+在「插件 → 已安装 → 哔哩哔哩 → 消息与签到」点「扫码登录」，用哔哩哔哩 App 扫码并确认。取消或离开页面会停止登录。登录凭据存入 Windows 凭据库，配置中只保存槽名。退出登录会清除本机凭据并停止同步。
+
+![哔哩哔哩的分类入口、最近通知与本机私信详情](plugin-bilibili.png)
+
+**查看通知**。点头像进分类，点数字角标或信封直达最近六条通知。滚轮翻页，圆点表示未读。点记录查看正文，点分类优先显示该类最新未读。上下箭头切换记录，长文可滚动翻页。「全部已读」只影响当前分类。角标最多显示 `99+`，展开查看总数。
+
+**本机未读**。每次启动账号时先取一次站内未读数，历史消息只补入记录。之后每分钟检查已开启分类的消息列表，按通知标识和私信序列号识别新增；手动刷新也不再查询站内未读数。关闭分类会停止该类同步并从角标中扣除，保留历史。拉取互动详情可能改变网页上的已读状态，本机记录独立计数。
+
+![提及、私信、回复、点赞、系统通知和多类消息汇总](plugin-bilibili-alerts.png)
+
+- 提及、私信和回复都显示发送者头像、昵称和正文，有效大会员显示粉色标识。头像缺失或加载失败时使用 B 站默认空头像。图片私信用「[图片]」代替。回复附带原文，头像右下角用绿色气泡标出类型。点赞短暂显示人名和对象，系统通知显示标题和正文。同批多类新增只弹一张卡，列出最近两类的消息。
+- 提醒消失或关闭后仍保留未读。点勾、在岛内查看详情或成功打开对应网页会将该条标为本机已读。点提醒箭头、汇总行或详情右下角按钮，可进入私信会话、原作品、评论、获赞详情或系统通知提供的站内页面。无可用目标时进入对应分类。浏览器使用自己的登录状态。
+- 每个账号、每类最多保存最近 100 条正文，按 Windows 用户[加密存储](../modules/http.md#b-站响应与消息入口)，退出登录后保留。单条最多八页，超长内容可到 B 站查看。列表未覆盖的启动前未读和被挤出的未读仍计入角标，可在分类中统一标为已读。断网时保留本机记录；短时间内超过接口单页容量的消息可能无法全部取回。
+
+**每日自动签到**默认关闭。开启后按北京时间在插件运行时完成主站每日登录；也可以在展开页点「签到」。只有任务接口确认后才显示「已签到」，未确认时可手动重试。登录时获取账号信息也可能计入当天登录。
+
+实现参考 [bilibili-API-collect 的扫码登录](https://github.com/pskdje/bilibili-API-collect/blob/main/docs/login/login_action/QR.md)和[私信接口](https://github.com/pskdje/bilibili-API-collect/blob/main/docs/message/private_msg.md)、[Bilibili-Evolved 的消息分类](https://github.com/the1812/Bilibili-Evolved/blob/master/registry/lib/components/style/custom-navbar/messages/NavbarMessages.vue) 和 [BiliBiliToolPro 的每日登录](https://github.com/RayWangQvQ/BiliBiliToolPro/blob/main/src/Ray.BiliBiliTool.DomainService/AccountDomainService.cs)。
 
 ## 正在播放
 

@@ -1,0 +1,159 @@
+//! 只提取 B 站插件使用的字段。网络请求和取消复用 island.http。
+mod archive;
+mod links;
+#[allow(dead_code, reason = "复用 Lua 5.1 参数、结果和宿主 ABI 校验")]
+#[path = "../../island-http/src/lua.rs"]
+mod lua;
+mod messages;
+
+use lua::{BusyGuard, Lua};
+use serde_json::Value;
+use std::ffi::c_int;
+use windows::{
+    Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    core::{HSTRING, PCWSTR, w},
+};
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 20 && id.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    url.split_once('?')?.1.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then_some(value)
+    })
+}
+
+// 仅把同一挑战的官方扫码页交给偏好窗口。成功回执中的跨域登录地址绝不打开或展示。
+fn challenge(url: &str, key: &str) -> bool {
+    key.len() == 32
+        && key.bytes().all(|b| b.is_ascii_hexdigit())
+        && url.len() <= 512
+        && (url.starts_with("https://account.bilibili.com/h5/account-h5/auth/scan-web?")
+            || url.starts_with("https://passport.bilibili.com/h5-app/passport/login/scan?"))
+        && param(url, "qrcode_key") == Some(key)
+}
+
+extern "C-unwind" fn decode(lua: Lua) -> c_int {
+    let Ok(body) = lua.bytes(1) else {
+        return lua.finish(Err(c"expected JSON bytes"));
+    };
+    let Some(json) = (body.len() <= 1024 * 1024)
+        .then(|| serde_json::from_slice::<Value>(&body).ok())
+        .flatten()
+    else {
+        return lua.failure("invalid Bilibili response");
+    };
+    let Some(code) = json["code"].as_i64() else {
+        return lua.failure("missing Bilibili status");
+    };
+    lua.table(6);
+    lua.push_integer(code as isize);
+    lua.set(c"code");
+    if code != 0 {
+        return 1;
+    }
+    let data = &json["data"];
+    if let Ok(source) = lua.text(2) {
+        return messages::decode(lua, &source, data);
+    }
+    let text = |key, value: &str| {
+        lua.push_bytes(value.as_bytes());
+        lua.set(key);
+    };
+    let string = |key: &str| {
+        data[key]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.contains(char::is_control))
+    };
+    let url = string("url").unwrap_or_default();
+    if let Some(key) = string("qrcode_key").filter(|k| challenge(url, k)) {
+        text(c"qr", url);
+        text(c"key", key);
+    }
+    if let Some(status) = data["code"].as_i64() {
+        lua.push_integer(status as isize);
+        lua.set(c"status");
+        if status == 0
+            && url.starts_with("https://passport.biligame.com/crossDomain?")
+            && let Some(session) = param(url, "SESSDATA")
+        {
+            // 保留 Cookie 本身的百分号编码，只去掉嵌入查询串时多转义的一层。
+            text(c"session", &session.replace("%25", "%"));
+        }
+    }
+    if data["isLogin"] == true {
+        if let Some(uid) = messages::id(&data["mid"]) {
+            text(c"uid", &uid);
+        }
+        if let Some(name) = string("uname").filter(|name| name.len() <= 256) {
+            text(c"name", name);
+        }
+        messages::profile(lua, data);
+    }
+    if data["login"] == true {
+        lua.push_integer(1);
+        lua.set(c"signed");
+    }
+    let count = |key: &str| data[key].as_u64().filter(|n| *n <= u32::MAX as u64);
+    for key in [c"at", c"reply", c"like", c"sys_msg"] {
+        if let Some(n) = count(key.to_str().expect("ASCII key")) {
+            lua.push_integer(n as isize);
+            lua.set(key);
+        }
+    }
+    // 启动时只读一次全站总数，缺失的分组不能当作已读。
+    if let (Some(a), Some(b)) = (count("follow_unread"), count("unfollow_unread")) {
+        lua.push_integer((a + b) as isize);
+        lua.set(c"whisper");
+    }
+    1
+}
+
+extern "C-unwind" fn open(lua: Lua) -> c_int {
+    let fallback = match lua.text(1).as_deref() {
+        Ok("at") => w!("https://message.bilibili.com/#/at"),
+        Ok("whisper") => w!("https://message.bilibili.com/#/whisper"),
+        Ok("reply") => w!("https://message.bilibili.com/#/reply"),
+        Ok("like") => w!("https://message.bilibili.com/#/love"),
+        Ok("sys_msg") => w!("https://message.bilibili.com/#/system"),
+        _ => return lua.failure("unknown message category"),
+    };
+    let target;
+    let url = if lua.kind(2) > 0 {
+        let Some(link) = lua.text(2).ok().and_then(|s| links::web(&s)) else {
+            return lua.failure("invalid message destination");
+        };
+        target = HSTRING::from(link);
+        PCWSTR(target.as_ptr())
+    } else {
+        fallback
+    };
+    let result = {
+        let _busy = BusyGuard::enter(lua);
+        // SAFETY: 操作名和目标均为以 NUL 结尾的宽字符串，站内地址由 target 持有至调用返回。
+        unsafe { ShellExecuteW(None, w!("open"), url, None, None, SW_SHOWNORMAL) }
+    };
+    if result.0 as isize <= 32 {
+        return lua.failure("could not open browser");
+    }
+    lua.push_integer(1);
+    1
+}
+
+extern "C-unwind" fn noface(lua: Lua) -> c_int {
+    // 消息中心默认头像：https://i0.hdslb.com/bfs/face/member/noface.jpg
+    lua.push_bytes(include_bytes!("noface.jpg"));
+    1
+}
+
+#[unsafe(no_mangle)]
+extern "C-unwind" fn luaopen_island_bilibili(lua: Lua) -> c_int {
+    lua.module(&[
+        (c"decode", decode),
+        (c"open", open),
+        (c"noface", noface),
+        (c"archive", archive::archive),
+    ])
+}

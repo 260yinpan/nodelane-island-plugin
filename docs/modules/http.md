@@ -41,4 +41,14 @@ end
 
 模块保留结果，`island.http.ready` 仅用于唤醒，不含请求数据。为补收丢失的唤醒，所有待处理请求共用一个 500 ms 计时器；空闲时撤销。回调抛错只报告固定摘要。
 
+## B 站响应与消息入口
+
+[哔哩哔哩](../examples/plugins.md#哔哩哔哩)另外携带 `island/bilibili.dll`。`local bili = require "island.bilibili"`。
+
+- `bili.decode(body)` 解析不超过 1 MiB 的 JSON 字节串。返回外层 `code`，非零时没有其他字段。成功时按响应提取扫码挑战 `qr` / `key`、结果 `status` / `session`、用户 `uid` / `name` / `face`、启动时的未读计数或每日登录确认 `signed = 1`。`whisper` 仅在已关注、未关注两个计数都有效时返回其和。`session` 是登录凭据，不能进入页面、日志或配置。
+- `bili.decode(body, source)` 从列表响应提取 `items`。`at`、`reply`、`like`、`sys_msg` 和 `messages`（私信正文）返回 `id`、`author`、`time`、`text` 和 `quote`。提及、私信、回复还可带发送者 `mid`，私信带序列号 `seq`，响应外层 `last` 是过滤撤回消息前的最大序列号。`whisper` 返回会话的 `mid`、`seq`、最新消息时间 `time` 和启动回填用的 `unread`。UID、消息 ID 和序列号用字符串传递。
+- `cards` 返回 `mid` 和可选的 `author`。名片、提及、回复和登录用户资料可附带 `face` 与 `vip`（`1` 有效，`0` 无效，未知省略）。`bili.noface()` 返回随包的 [B 站默认空头像](https://i0.hdslb.com/bfs/face/member/noface.jpg) JPEG 字节；远端头像只加载 `i数字.hdslb.com/bfs/` 下的图片，不附带凭据。
+- `bili.archive(uid)` 读取 `%LOCALAPPDATA%\Island\state\bilibili\<uid>.dat`，文件不存在返回空串。`bili.archive(uid, data)` 接受 1 字节至 4 MiB，用 Windows 当前用户的 DPAPI 和账号 UID 加密，同目录原子替换后返回空串。读取或解密失败时保留原文件。
+- `bili.open(category, target?)` 只接受 `at`、`whisper`、`reply`、`like` 和 `sys_msg`。传入列表项或会话的 `target` 时校验站内地址并用默认浏览器打开，省略时打开对应分类。成功返回 `1`。以上函数失败时返回 `nil, err`。
+
 [随包模块](index.md)

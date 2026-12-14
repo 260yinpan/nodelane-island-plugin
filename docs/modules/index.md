@@ -1,10 +1,11 @@
 # 随包模块
 
-`require "island.http"` 从插件包加载 `island/http.dll`。这里的八个模块按需打包，只带用到的 x64 DLL 和依赖，不带 `lua51.dll`。
+`require "island.http"` 从插件包加载 `island/http.dll`。模块按需打包，只带用到的 x64 DLL 和依赖，不带 `lua51.dll`。
 
 | 需要的能力 | 模块 |
 | --- | --- |
 | [HTTP 请求与测试连接](http.md) | `island.http` |
+| [B 站响应与消息入口](http.md#b-站响应与消息入口) | `island.bilibili` |
 | [文本与进程](tools.md) | `island.utf8`、`island.process` |
 | [播放、音量与歌词](media.md) | `island.media` |
 | [电源、设备与系统采样](system.md) | `island.power`、`island.devices`、`island.resources`、`island.network` |
