@@ -70,6 +70,12 @@ island.on("step", function(input)
         queue[id] = nil
         if id == "wait" then done()
         elseif data == "timeout" then done(nil, "timeout")
+        elseif id == "poll" and data == "cookies" then
+            -- 没有跨域回跳链接，凭据位于第一条响应头，末尾还有其他 Cookie。
+            done({ status = 200, body = '{"code":0,"data":{"code":0,"url":""}}',
+                headers = { ["set-cookie"] = "sid=ignored; Path=/" },
+                set_cookies = { "SESSDATA=test%2Csession*01; Path=/; HttpOnly; Secure",
+                    "bili_jct=ignored; Path=/", "sid=ignored; Path=/" } })
         else done({ status = 200, body = data == "png" and png or data }) end
     end
     island.activity { id = "receipt" }
@@ -211,28 +217,49 @@ fn scan_cancel_expiry_login_and_logout() {
     step(&host, QR);
     step(&host, "wait");
     step(&host, r#"poll {"code":0,"data":{"code":86038}}"#);
-    assert!(s.action(account(&s, "过期"), None));
-    account(&s, "正在获取");
-    step(&host, QR);
-    step(&host, "wait");
-    step(&host, r#"poll {"code":0,"data":{"code":86090}}"#);
-    account(&s, "手机上确认");
-    step(&host, "wait");
-    step(&host, CONFIRM);
-    let logout = account(&s, "已登录");
-    let draft = rx.try_recv().unwrap();
-    let slot = draft.settings["account"]["slot"].as_str().unwrap();
-    assert!(!draft.settings.to_string().contains("session"));
-    assert_eq!(draft.secrets.len(), 1);
-    assert_eq!(
-        draft.secrets[slot].as_deref(),
-        Some(&b"test%2Csession*01"[..])
-    );
-    assert!(s.action(logout, None));
-    let login = account(&s, "登录后");
-    assert_eq!(rx.try_recv().unwrap().secrets[slot], None);
-    step(&host, "idle");
-    assert!(step(&host, &format!("!{NAV}")).is_empty());
+    let mut login = account(&s, "过期");
+    let scan = |button| {
+        assert!(s.action(button, None));
+        account(&s, "正在获取");
+        step(&host, QR);
+        account(&s, "二维码");
+        step(&host, "wait");
+    };
+    for (input, expected) in [
+        (r#"poll {"code":-412,"message":"private"}"#, "-412"),
+        (
+            r#"poll {"code":0,"data":{"code":0,"url":""}}"#,
+            "未收到有效登录凭据",
+        ),
+    ] {
+        scan(login);
+        step(&host, input);
+        login = account(&s, expected);
+        assert!(rx.try_recv().is_err());
+    }
+    for success in [CONFIRM, "poll cookies"] {
+        scan(login);
+        step(&host, r#"poll {"code":0,"data":{"code":86090}}"#);
+        account(&s, "手机上确认");
+        step(&host, "wait");
+        step(&host, "poll timeout");
+        step(&host, "wait");
+        step(&host, success);
+        let logout = account(&s, "已登录");
+        let draft = rx.try_recv().unwrap();
+        let slot = draft.settings["account"]["slot"].as_str().unwrap();
+        assert!(!draft.settings.to_string().contains("session"));
+        assert_eq!(draft.secrets.len(), 1);
+        assert_eq!(
+            draft.secrets[slot].as_deref(),
+            Some(&b"test%2Csession*01"[..])
+        );
+        assert!(s.action(logout, None));
+        login = account(&s, "登录后");
+        assert_eq!(rx.try_recv().unwrap().secrets[slot], None);
+        step(&host, "idle");
+        assert!(step(&host, &format!("!{NAV}")).is_empty());
+    }
     // 不关闭偏好页，在扫码轮询间隙从外部切换账号。
     assert!(s.action(login, None));
     account(&s, "正在获取");
@@ -909,13 +936,32 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
 }
 
 #[test]
-#[ignore = "手动验证真实扫码入口；不显示二维码、不确认登录、不接收凭据"]
+#[ignore = "手动验证真实二维码和首次轮询；不显示二维码、不确认登录、不接收凭据"]
 fn live_qr_and_cancel() {
     let f = files(true);
+    // 只报告真实轮询是否返回未扫码，二维码、轮询键和响应内容不传出测试 VM。
+    let path = f.dir.join("plugins/bilibili.lua");
+    let mut entry = fs::read_to_string(&path).unwrap();
+    entry.push_str(
+        r#"
+local decode = bili.decode
+bili.decode = function(...)
+    local r, err = decode(...)
+    if r and r.status == 86101 then island.activity { id = "unscanned" } end
+    return r, err
+end
+"#,
+    );
+    fs::write(path, entry).unwrap();
     let mut host = f.start();
     let s = host.router().open_preferences("bilibili").unwrap().unwrap();
     assert!(s.action(account(&s, "登录后"), None));
-    assert!(s.action(account(&s, "二维码"), None));
+    let cancel = account(&s, "二维码");
+    assert!(
+        matches!(host.recv_timeout(std::time::Duration::from_secs(12)),
+        Some(HostCommand::Upsert(s)) if s.id.id.as_ref() == "unscanned")
+    );
+    assert!(s.action(cancel, None));
     account(&s, "登录后");
     drop(s);
     assert_eq!(host.unload("bilibili"), UnloadResult::Exited);

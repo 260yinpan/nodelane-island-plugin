@@ -13,6 +13,7 @@
 ---@field status integer # 所有请求均不自动跳转；3xx 的目标见 headers.location，由调用方校验后另行请求。
 ---@field body string # Bytes.
 ---@field headers table<string, string> # Lowercase names. The last value wins for repeated names.
+---@field set_cookies? string[] # 按响应顺序保留各条 Set-Cookie 值，含属性。可能含凭据，不得记录。
 
 ---@class IslandHttp
 ---@field request fun(opts: IslandHttpRequest): IslandHttpResponse?, string?

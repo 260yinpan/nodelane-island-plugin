@@ -3,7 +3,7 @@
 @id          bilibili
 @name        哔哩哔哩
 @description 扫码登录 B 站，查看通知详情、本机未读与每日签到
-@version     0.1.2
+@version     0.1.3
 @author      Island
 @api         1
 @icon        Mail
@@ -495,7 +495,13 @@ local function request(id, url, done, source)
             notice = "登录已过期，请重新扫码"
             return update_page()
         end
-        done(result)
+        if id == "login" and result.status == 0 then
+            -- 仅接受登录成功回执。优先使用原始 Cookie，跨域回跳链接可能为空或没有凭据。
+            for _, line in ipairs(reply.set_cookies or {}) do
+                result.session = line:match("^SESSDATA=([^;]*)") or result.session
+            end
+        end
+        done(result, reply and reply.status)
     end
     job.stop = http.request_async({ url = url, headers = headers, timeout_ms = source == "cards" and 3000 or 8000 }, receive)
     if not job.stop then receive() end
@@ -940,6 +946,15 @@ island.on("presentation", function(id, mode)
 end)
 
 local passport = "https://passport.bilibili.com/x/passport-login/web/qrcode/"
+local function login_problem(r, status)
+    -- 登录回执可能含凭据，只展示数值状态，不透传正文和网络错误原文。
+    if not status then return "网络连接失败，请重试" end
+    if status ~= 200 then return "登录请求失败（HTTP " .. status .. "）" end
+    if not r.code then return "无法解析登录响应，请重试" end
+    local code = r.code ~= 0 and r.code or r.status
+    if code and code ~= 0 then return "哔哩哔哩登录失败（错误码 " .. code .. "）" end
+end
+
 local function mount(ctx)
     page = ctx.session
     -- 账号引用与凭据一起提交。空配置不会读取其他安装留下的凭据。
@@ -964,30 +979,36 @@ local function mount(ctx)
         end
         notice, scan = nil, task
         update_page()
-        request("login", passport .. "generate", function(challenge)
+        request("login", passport .. "generate", function(challenge, status)
             if not current() then return end
-            if not challenge.qr then return finish("二维码获取失败，请重试") end
+            if not challenge.qr then return finish(login_problem(challenge, status) or "二维码获取失败，请重试") end
             task.qr, task.message = challenge.qr, "用哔哩哔哩 App 扫码登录"
             update_page()
+            local retries = 0
             local function check()
                 if not current() then return end
                 if os.time() >= expires then return finish("二维码已过期，请重新获取") end
-                request("login", passport .. "poll?qrcode_key=" .. challenge.key, function(r)
+                request("login", passport .. "poll?qrcode_key=" .. challenge.key, function(r, http_status)
                     if not current() then return end
-                    if r.status == 86101 or r.status == 86090 then
+                    -- 短暂断网或服务端故障沿用原二维码，明确拒绝或过期时不重试。
+                    if retries < 2 and (not http_status or http_status >= 500) then
+                        retries = retries + 1
+                    elseif r.status == 86101 or r.status == 86090 then
+                        retries = 0
                         if r.status == 86090 and task.qr then
                             task.qr, task.message = nil, "已扫码，请在手机上确认"
                             update_page()
                         end
-                        task.wait = island.after(2000, check)
-                    elseif r.status == 86038 then finish("二维码已过期，请重新获取")
-                    elseif not valid(r.session) then finish("扫码登录失败，请重试")
-                    elseif not save(r.session) then finish("无法保存登录凭据")
+                    elseif r.status == 86038 then return finish("二维码已过期，请重新获取")
+                    elseif r.status ~= 0 or not valid(r.session) then
+                        return finish(login_problem(r, http_status) or "未收到有效登录凭据，请重新扫码")
+                    elseif not save(r.session) then return finish("无法保存登录凭据")
                     else
                         cancel_login()
                         start(r.session)
-                        update_page()
+                        return update_page()
                     end
+                    task.wait = island.after(2000, check)
                 end)
             end
             task.wait = island.after(2000, check)

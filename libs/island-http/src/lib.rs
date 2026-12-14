@@ -414,21 +414,37 @@ fn push_result(lua: Lua, result: WinResult<Response>) -> c_int {
             return lua.failure(&error.to_string());
         }
     };
-    lua.table(3);
+    lua.table(4);
     lua.push_integer(response.status as isize);
     lua.set(c"status");
     lua.push_bytes(&response.body);
     lua.set(c"body");
+    let mut cookies = Vec::new();
     lua.table(0);
     for line in response.headers.lines().skip(1) {
         if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim_matches([' ', '\t', '\r']);
+            // Set-Cookie 可以重复，Expires 自身含逗号，不能拼接后再拆分。
+            if name.eq_ignore_ascii_case("set-cookie") {
+                cookies.push(value);
+            }
             lua.push_bytes(name.to_ascii_lowercase().as_bytes());
-            lua.push_bytes(value.trim_matches([' ', '\t', '\r']).as_bytes());
+            lua.push_bytes(value.as_bytes());
             // SAFETY: The header table is below its string key and value.
             unsafe { lua_rawset(lua, -3) };
         }
     }
     lua.set(c"headers");
+    if !cookies.is_empty() {
+        lua.table(0);
+        for (i, cookie) in cookies.into_iter().enumerate() {
+            lua.push_integer((i + 1) as isize);
+            lua.push_bytes(cookie.as_bytes());
+            // SAFETY: 栈顶为索引和值，-3 是上面创建的数组。
+            unsafe { lua_rawset(lua, -3) };
+        }
+        lua.set(c"set_cookies");
+    }
     1
 }
 

@@ -98,6 +98,9 @@ fn one_wake_drains_binary_reply_and_timeout_on_the_plugin_thread() -> Result {
             local reply, err = ...
             assert(select('#', ...) == 2 and err == nil and reply.status == 418)
             assert(reply.headers["x-reply"] == "private" and reply.body == "\0\255!")
+            assert(reply.headers["set-cookie"] == "sid=last; Path=/")
+            assert(#reply.set_cookies == 2 and reply.set_cookies[2] == reply.headers["set-cookie"])
+            assert(reply.set_cookies[1] == "session=first; Expires=Tue, 19 Jan 2038 03:14:07 GMT; HttpOnly")
             count()
         end))
         assert(type(cancel) == "function")
@@ -110,7 +113,11 @@ fn one_wake_drains_binary_reply_and_timeout_on_the_plugin_thread() -> Result {
     assert_eq!(line, "PATCH /upload?key=private HTTP/1.1\r\n");
     assert!(headers.contains("authorization: bearer private\r\n"));
     assert_eq!(body, b"\0\xfftest");
-    peer.write_all(b"HTTP/1.1 418 Test\r\nConnection: close\r\nX-Reply: Old\r\nX-Reply: private\r\nContent-Length: 3\r\n\r\n\0\xff!")?;
+    peer.write_all(
+        b"HTTP/1.1 418 Test\r\nConnection: close\r\nX-Reply: Old\r\nX-Reply: private\r\n\
+        Set-Cookie: session=first; Expires=Tue, 19 Jan 2038 03:14:07 GMT; HttpOnly\r\n\
+        set-cookie: sid=last; Path=/\r\nContent-Length: 3\r\n\r\n\0\xff!",
+    )?;
     ready(&f)?;
     f.lua
         .load(
