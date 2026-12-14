@@ -140,7 +140,7 @@ local function result(job)
     local source = job.show_source
     local text = source and job.original or job.translated
     local next_view = source and "译文" or "原文"
-    local toggle = ui.button(ui.text(next_view, { style = "title", transition = "none" }),
+    local toggle = ui.button(ui.text(next_view, { style = "label", transition = "none" }),
       job.toggle, { key = "toggle", accessible_name = "显示" .. next_view })
     action = ui.hstack { spacing = p.gap.controls, toggle, action }
     if not center then
@@ -168,7 +168,7 @@ end
 island.preview(function(request)
   if request.kind == "activity" and request.channel == "default" then
     local en = cfg.target == "en"
-    local zh_text, en_text = "蓝色的风筝越过树梢。", "A blue kite rises."
+    local zh_text, en_text = "一只蓝色的风筝升起。", "A blue kite rises."
     local function preview() end
     return { view = result {
       count = 1, done = true, from = en and languages.zh or languages.en,

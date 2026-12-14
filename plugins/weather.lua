@@ -280,7 +280,7 @@ end
 
 local function chart(hours)
     local cols = { frame = { w = "fill" }, padding = { x = 10 },
-        ui.vstack { spacing = 5, frame = { w = 52 },
+        ui.vstack { spacing = 5, shrink = false, frame = { w = 60 },
             caption("当地时间"), ui.text("天气", { style = "caption", color = ice, frame = { h = 22 } }),
             metric("气温"), metric("降水概率", sky_blue), caption("雨量 mm") } }
     for i, hour in ipairs(hours) do
