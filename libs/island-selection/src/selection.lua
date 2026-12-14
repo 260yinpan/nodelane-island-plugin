@@ -1,0 +1,72 @@
+local native, event = ...
+local selection = {}
+local worker, changed, current, pending, revoke, timer
+local listening, closed = false, false
+
+local function reset()
+  pending, revoke = nil, nil
+  if timer then timer:cancel(); timer = nil end
+end
+
+local function finish(text, err)
+  local done = pending
+  reset()
+  if not pcall(done, text, err) then error("selection read callback failed", 0) end
+end
+
+local function cancel()
+  reset()
+  if worker then native.cancel(worker) end
+  worker, changed, current = nil, nil, nil
+end
+
+local function drain()
+  if not worker then return end
+  local token, text, err = native.poll(worker)
+  if current ~= token then
+    reset()
+    current = token
+    if not pcall(changed, token) then error("selection callback failed", 0) end
+  elseif pending and (text or err) then
+    finish(text, err)
+  end
+end
+
+function selection.watch(callback)
+  if type(callback) ~= "function" then error("expected a selection callback", 2) end
+  if not island or worker or closed then return nil, "unavailable" end
+  if not listening then
+    island.on(event, drain)
+    island.on("unload", function() closed = true; cancel() end)
+    listening = true
+  end
+  local active, err = native.start()
+  if not active then return nil, err end
+  worker, changed = active, callback
+  return function()
+    if active == worker then cancel() end
+  end
+end
+
+function selection.read(token, callback)
+  if type(callback) ~= "function" then error("expected a selection read callback", 2) end
+  if not worker or pending or not current or token ~= current or not native.request(worker, token) then
+    return nil, "unavailable"
+  end
+  local function stop()
+    if revoke ~= stop then return end
+    native.abort(worker)
+    reset()
+  end
+  pending, revoke = callback, stop
+  -- 唤醒可能被淘汰或外部进程无响应。超时只撤销，避免计时器越过已排队的关闭事件交付原文。
+  timer = island.after(1500, function()
+    if revoke ~= stop then return end
+    timer = nil
+    native.abort(worker)
+    finish(nil, "unavailable")
+  end)
+  return stop
+end
+
+return selection
