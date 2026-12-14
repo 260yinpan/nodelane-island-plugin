@@ -211,6 +211,9 @@ impl Battery {
                     assert_eq!(key.plugin.as_ref(), "battery");
                     Some(Dismiss(&key.id))
                 }
+                HostCommand::Transient(_) | HostCommand::UpdateTransient(_) => {
+                    panic!("电量插件不应发布临时岛")
+                }
             })
             .collect();
         assert_eq!(changes, expected);
