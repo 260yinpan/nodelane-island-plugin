@@ -12,6 +12,8 @@
 | `resources` | `island/resources.dll` | CPU、GPU、内存、磁盘可独立开关，全关后停止采样 |
 | `privacy` | 无 | 用 FFI 聚合传感器来源。隐藏应用名的设置也适用于预览 |
 | `timer` | 无 | 用 FFI 计时。到期后「再来一次」和关闭是两个动作 |
+| [`translate`](translate.md) | `island/http.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll` | 划词后点击光标旁的胶囊，使用免密钥的 Google 网页翻译或 DeepL 官方 API |
+| [`weather`](weather.md) | `island/http.dll`、`island/json.dll` | 手动选择城市，显示天气、降雨和风，按昼夜和天气变化切换动态场景 |
 
 各插件为每个 Channel 提供预览，以下内容分别展示。桌面同时最多有一个展开体。
 

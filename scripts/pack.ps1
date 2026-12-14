@@ -22,6 +22,8 @@ $modules = [ordered]@{
     privacy = @()
     resources = @('resources')
     timer = @()
+    translate = @('http', 'json', 'selection', 'utf8')
+    weather = @('http', 'json')
 }
 
 $flags = $env:CARGO_ENCODED_RUSTFLAGS
