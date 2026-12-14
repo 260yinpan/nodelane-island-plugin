@@ -2,7 +2,7 @@
 ==IslandPlugin==
 @id          weather
 @name        天气
-@description 切换关注的城市，查看天气、体感、逐时气温与降水预报
+@description 切换关注的城市，查看天气、体感、逐时和未来 6 天的气温与降水预报
 @version     0.1.3
 @author      Island
 @api         1
@@ -204,8 +204,22 @@ local function clock(value)
         and value:sub(12, 13) < "24" then return value:sub(12) end
 end
 
+-- 接口已按城市时区给出日期，不能用设备时区推算明天。
+local function future_date(value, today)
+    if type(value) ~= "string" or value <= today then return end
+    local m, d = value:match("^%d%d%d%d%-(%d%d)%-(%d%d)$")
+    if m and m >= "01" and m <= "12" and d >= "01" and d <= "31" then return m .. "/" .. d end
+end
+
 local function degrees(value)
     return number(value, -150, 100) and ("%.0f°"):format(value):gsub("^-0°", "0°")
+end
+
+-- JSON 缺测会留下空位，按原下标读取各列；时间无效时整组读数留空。
+local function row(index)
+    return function(column)
+        if index and type(column) == "table" then return column[index] end
+    end
 end
 
 local function decode(data)
@@ -215,10 +229,8 @@ local function decode(data)
     if not temperature then return end
     local direction, speed = number(c.wind_direction_10m, 0, 360), number(c.wind_speed_10m, 0, 200)
     local daily = type(data.daily) == "table" and data.daily or {}
-    local same_day = type(daily.time) == "table" and daily.time[1] == c.time:sub(1, 10)
-    local function today(column)
-        if same_day and type(column) == "table" then return column[1] end
-    end
+    local date = c.time:sub(1, 10)
+    local today = row(type(daily.time) == "table" and daily.time[1] == date and 1)
     local low, high = today(daily.temperature_2m_min), today(daily.temperature_2m_max)
     local s = {
         at = time, day = c.is_day == 1, kind = scene(c.weather_code),
@@ -227,23 +239,26 @@ local function decode(data)
         sunrise = clock(today(daily.sunrise)), sunset = clock(today(daily.sunset)), uv = number(c.uv_index, 0, 100),
         wind = speed == 0 and "静风" or direction and winds[math.floor(direction / 45 + 0.5) % 8 + 1],
         speed = speed, gust = number(c.wind_gusts_10m, 0, 200), humidity = number(c.relative_humidity_2m, 0, 100),
-        visibility = number(c.visibility, 0, 1000000), hours = {},
+        visibility = number(c.visibility, 0, 1000000), hours = {}, days = {},
     }
     -- 实况与日预报可能来自不同轮次；用原始温度定位，超界贴边，缺测或等温时不画温标。
     if s.low and s.high and high > low then
         s.position = math.max(0, math.min(1, (c.temperature_2m - low) / (high - low)))
     end
     local h = type(data.hourly) == "table" and data.hourly or {}
-    -- 气温取当地整点，雨量取此前一小时。缺测保持原始列，不用 # 或 ipairs 截断稀疏数组。
+    -- 首列分别是当前小时和今天，预报从下一整点和明天开始。
     for i = 2, 7 do
         local at = type(h.time) == "table" and clock(h.time[i])
-        local function read(column)
-            if at and type(column) == "table" then return column[i] end
-        end
+        local read = row(at and i)
         local rain, showers = number(read(h.rain), 0, 1000), number(read(h.showers), 0, 1000)
         s.hours[i - 1] = { at = at or "—", chance = number(read(h.precipitation_probability), 0, 100),
             rain = rain and showers and rain + showers, temperature = degrees(read(h.temperature_2m)) or "—",
             kind = scene(read(h.weather_code)), day = read(h.is_day) == 1 }
+        local when = type(daily.time) == "table" and future_date(daily.time[i], date)
+        local day = row(when and i)
+        s.days[i - 1] = { at = when or "—", chance = number(day(daily.precipitation_probability_max), 0, 100),
+            low = degrees(day(daily.temperature_2m_min)) or "—", high = degrees(day(daily.temperature_2m_max)) or "—",
+            kind = scene(day(daily.weather_code)), day = true }
     end
     return s
 end
@@ -278,18 +293,23 @@ local function temperature_range(d)
     }
 end
 
-local function chart(hours)
-    local cols = { frame = { w = "fill" }, padding = { x = 10 },
-        ui.vstack { spacing = 5, shrink = false, frame = { w = 60 },
-            caption("当地时间"), ui.text("天气", { style = "caption", color = ice, frame = { h = 22 } }),
-            metric("气温"), metric("降水概率", sky_blue), caption("雨量 mm") } }
-    for i, hour in ipairs(hours) do
-        local sky = hour.kind ~= "unknown" and icon(hour.kind, hour.day, 22, "hour:" .. i)
+local function chart(d, daily)
+    local cols = { frame = { w = "fill" }, padding = { x = 10 } }
+    local function column(at, sky, first, second, last)
+        local header = #cols == 0
+        cols[#cols + 1] = ui.vstack { spacing = 5, shrink = not header, frame = { w = header and 60 or "fill" },
+            caption(at), sky, metric(first, daily and sky_blue or color.primary),
+            metric(second, daily and gold or sky_blue), caption(last) }
+    end
+    local weather = ui.text("天气", { style = "caption", color = ice, frame = { h = 22 } })
+    if daily then column("当地日期", weather, "最低气温", "最高气温", "降水概率")
+    else column("当地时间", weather, "气温", "降水概率", "雨量 mm") end
+    for i, item in ipairs(daily and d.days or d.hours) do
+        local sky = item.kind ~= "unknown" and icon(item.kind, item.day, 22, (daily and "day:" or "hour:") .. i)
             or ui.text("—", { frame = { h = 22 } })
-        cols[i + 1] = ui.vstack { spacing = 5, frame = { w = "fill" },
-            caption(hour.at), sky, metric(hour.temperature),
-            metric(hour.chance and ("%.0f%%"):format(hour.chance) or "—", sky_blue),
-            caption(hour.rain and ("%.1f"):format(hour.rain) or "—") }
+        local chance = item.chance and ("%.0f%%"):format(item.chance) or "—"
+        if daily then column(item.at, sky, item.low, item.high, chance)
+        else column(item.at, sky, item.temperature, chance, item.rain and ("%.1f"):format(item.rain) or "—") end
     end
     return ui.hstack(cols)
 end
@@ -353,25 +373,31 @@ end
 
 local function pages(s)
     local d, revision = s.data, ":" .. (s.revision or 0)
-    -- 透明底只让读数响应点按；刷新与署名单独命中，纵向拖动由宿主接管。
-    local body = d and ui.button(s.details and details(d) or chart(d.hours), function()
+    -- 点读数查看详情或返回原表，切换预报不占选城页。
+    local body = d and ui.button(s.details and details(d) or chart(d, s.daily), function()
         act:set { details = not act.state.details }
     end, { key = (s.details and "forecast" or "details") .. revision,
-        accessible_name = s.details and "查看逐时预报" or "查看天气详情",
+        accessible_name = s.details and (s.daily and "查看未来6天预报" or "查看逐时预报") or "查看天气详情",
         frame = { w = "fill", h = 112 }, accent = "#FFFFFF00" })
         or ui.zstack { frame = { w = "fill", h = 112 },
             ui.text(s.failed and "暂时无法获取天气，请重试" or "正在获取天气…") }
     local stamp = d and (s.failed and "上次 " .. d.at or d.at .. " 更新") or "重试"
     local update = footnote("Refresh", stamp, function() refresh(true) end,
         { key = "refresh" .. revision, accessible_name = "刷新天气", loading = s.loading, shrink = false })
-    local note
+    local footer = { spacing = gap.inline, update }
+    if d and not s.details then
+        local label = s.daily and "逐时" or "未来6天"
+        footer[2] = ui.button(caption(label), function() act:set { daily = not s.daily } end, {
+            key = (s.daily and "hours" or "days") .. revision, accessible_name = "查看" .. label .. "预报",
+            frame = { w = 60, h = 26 }, accent = "#FFFFFF38", shrink = false })
+    end
+    footer[#footer + 1] = ui.spacer()
     if d and s.details then
-        note = footnote("Globe", s.source_error and "见插件偏好" or "Open-Meteo", source,
+        footer[#footer + 1] = footnote("Globe", s.source_error and "见插件偏好" or "Open-Meteo", source,
             { key = "source", accessible_name = "打开天气数据来源 Open-Meteo" })
-    elseif #s.cities > 1 then note = caption(d and "点按预报看详情 · 滚动选城" or "滚动选城")
-    elseif d then note = caption("点按预报看详情") end
-    local home = ui.vstack { key = "overview", spacing = gap.title, frame = { w = "fill" }, body,
-        ui.hstack { spacing = gap.inline, update, ui.spacer(), note } }
+    elseif #s.cities > 1 then footer[#footer + 1] = caption(d and "点开详情，滚动选城" or "滚动选城")
+    elseif d then footer[#footer + 1] = caption("点按预报看详情") end
+    local home = ui.vstack { key = "overview", spacing = gap.title, frame = { w = "fill" }, body, ui.hstack(footer) }
     if #s.cities == 1 then return home end
     -- 翻页只切换宿主预排的视图，不触发网络请求。点选城市再换分页器 Key，回首页并同步整片天空。
     local list = { key = "weather" .. revision, home }
@@ -432,7 +458,11 @@ island.preview(function(r)
         is_day = {1, 1, 1, 1, 1, 0, 0}, precipitation_probability = {70, 85, 90, 65, 45, 30, 15},
         rain = {1.5, 2.1, 2.6, 1.2, 0.7, 0.2, 0}, showers = {0, 0.3, 1, 0, 0.1, 0, 0},
     }
-    local daily = { time = {"2026-06-12"}, temperature_2m_min = {18}, temperature_2m_max = {27} }
+    local daily = {
+        time = {"2026-06-12", "2026-06-13", "2026-06-14", "2026-06-15", "2026-06-16", "2026-06-17", "2026-06-18"},
+        temperature_2m_min = {18, 19, 20, 21, 23, 22, 20}, temperature_2m_max = {27, 25, 28, 30, 31, 29, 26},
+        weather_code = {80, 61, 2, 0, 1, 95, 80}, precipitation_probability_max = {90, 75, 30, 5, 15, 80, 60},
+    }
     return { accent = sky_blue, view = view { cities = {{ name = "杭州" }}, index = 1, expanded = true,
         data = decode { current = current, hourly = hourly, daily = daily } } }
 end)
@@ -482,8 +512,8 @@ local forecast = "https://api.open-meteo.com/v1/forecast?%s"
     .. "&current=temperature_2m,weather_code,is_day,wind_speed_10m,wind_direction_10m,"
     .. "apparent_temperature,relative_humidity_2m,uv_index,visibility,wind_gusts_10m"
     .. "&hourly=temperature_2m,weather_code,is_day,precipitation_probability,rain,showers"
-    .. "&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset"
-    .. "&timezone=auto&wind_speed_unit=ms&forecast_hours=7&forecast_days=1"
+    .. "&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset,weather_code,precipitation_probability_max"
+    .. "&timezone=auto&wind_speed_unit=ms&forecast_hours=7&forecast_days=7"
 
 local function stop()
     if pending then pending(); pending = nil end
@@ -544,7 +574,7 @@ island.on("presentation", function(id, mode)
     if not visible then stop() end
     if act.state.expanded ~= (mode == "expanded") or not visible and act.state.loading then
         act:set { expanded = mode == "expanded", loading = visible and act.state.loading or false,
-            details = mode == "expanded" and act.state.details or false, group_start = 1 }
+            details = false, daily = false, group_start = 1 }
     end
     refresh()
 end)
