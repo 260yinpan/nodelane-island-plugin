@@ -1,6 +1,6 @@
 # SDK 示例
 
-按[快速上手](../README.md#准备工具)准备开发宿主。只复制所选示例，避免同时加载尚未编译 DLL 的目录插件。例如：
+按[快速上手](../README.md#准备工具)准备开发宿主。宿主提供的 API 和需要随包携带的模块见[插件开发契约](contracts.md)。只复制所选示例，避免同时加载尚未编译 DLL 的目录插件。例如：
 
 ```powershell
 New-Item -ItemType Directory -Force .\target\examples | Out-Null
@@ -8,6 +8,7 @@ Copy-Item .\sdk\examples\pomodoro.lua .\target\examples\
 & $island --dev-plugins .\target\examples
 ```
 
+- [我的状态](../sdk/examples/my-status.lua)：单文件入口，Header 声明设置和一个常驻 Channel，`settings` 事件更新 Activity，预览复用同一个 View 构建函数。
 - [番茄钟](../sdk/examples/pomodoro.lua)：自组 View、令牌、暂停与继续、完成提醒和偏好预览。
 - [后台任务](../sdk/examples/tasks.lua)：下载、构建、导出三组模拟事件，覆盖批量进度、取消、失败重试与迟到回执。
 - [电源 FFI](../sdk/examples/power_ffi.lua)：用 `ffi.cdef` 声明 Win32 函数，调用 `GetSystemPowerStatus`，区分无电池、未知和有效读数。

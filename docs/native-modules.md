@@ -1,6 +1,6 @@
 # island-plugins 原生模块 API
 
-原生模块在 [libs/](../libs/) 中独立维护，使用 Lua C API 与 `island.h`，动态链接宿主提供的 `lua51.dll`。模块不依赖宿主 crate 或 `mlua`。
+原生模块在 [libs/](../libs/) 中独立维护，使用 Lua C API，动态链接宿主提供的 `lua51.dll`。需要回调宿主时遵守 [`island.h` 的 ABI 2 契约](contracts.md#原生模块与发行)。模块不依赖宿主 crate 或 `mlua`。
 
 ## 调试带模块的插件
 

@@ -8,10 +8,11 @@ use island_core::{
     },
     arbiter::Owner,
     layout::{self, Monospace},
+    prefs::PreviewRequest,
     stage::StageEvent,
     view::{Color, SymbolId, View, ViewKind},
 };
-use island_script::{PluginHost, UnloadResult, discover};
+use island_script::{PluginHost, SettingsUpdate, UnloadResult, discover};
 use std::{fs, path::Path};
 
 fn activity(host: &PluginHost) -> ActivitySnapshot {
@@ -33,6 +34,48 @@ fn text(view: &Option<View>) -> &str {
         panic!("expected text in {view:?}");
     };
     &text.content
+}
+
+#[test]
+fn quickstart_settings_update_the_activity_and_its_preview() {
+    let f = Fixture::new();
+    fs::copy(
+        "../../sdk/examples/my-status.lua",
+        f.dir.join("plugins/my-status.lua"),
+    )
+    .unwrap();
+    let mut host = f.start();
+    let first = activity(&host);
+    assert_eq!(first.id, ActivityId::new("my-status", "main"));
+    assert_eq!(&*first.channel, DEFAULT_ACTIVITY_CHANNEL);
+    assert_eq!(text(&first.views.compact_trailing), "就绪");
+
+    // 首次发布早于顶层监听器注册；收到预览才说明入口已执行完毕。
+    let router = host.router();
+    let preview = || {
+        let request = PreviewRequest::Activity {
+            channel: first.channel.to_string(),
+        };
+        router
+            .request_preview("my-status", request)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .views
+    };
+    assert_eq!(preview(), first.views);
+    let settings = host.plugins()[0]
+        .validate_settings(&toml::toml! { message = "忙碌" })
+        .unwrap();
+    // SAFETY: 临时目录只含快速上手示例，设置已按它的 Header 校验。
+    let update = unsafe { host.update_settings("my-status", settings, None) }.unwrap();
+    assert_eq!(update, SettingsUpdate::Applied);
+    let updated = activity(&host);
+    assert_eq!(updated.id, first.id);
+    assert_eq!(text(&updated.views.compact_trailing), "忙碌");
+    assert_eq!(preview(), updated.views);
+    assert_eq!(host.unload("my-status"), UnloadResult::Exited);
+    assert_eq!(next(&host), HostCommand::End(first.id));
 }
 
 fn button(owner: Owner, views: &ActivityViews, index: usize) -> StageEvent {

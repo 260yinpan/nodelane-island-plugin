@@ -11,9 +11,9 @@
 | `media` | `island/media.dll` |
 | `network` | `island/network.dll` |
 | `resources` | `island/resources.dll` |
-| `privacy`、`timer` | 无；`privacy` 使用 LuaJIT FFI |
+| `privacy`、`timer` | 无；两者均通过 LuaJIT FFI 调用系统 API |
 
-`island.presentation` 由宿主按需提供。每个插件都使用公开 API 提供真实预览；测试电池插件时确认默认窗口首屏能直接编辑两个关联阈值。
+`island.presentation` 由宿主按需提供。本仓库的发行插件为每个 Channel 提供真实预览，[签名包联测](../qa/host/tests/packages.rs)逐一请求。测试电池插件时确认默认窗口首屏能直接编辑两个关联阈值。
 
 ![原生预览实测：四个 Compact，设备连接、计时结束、隐私、计时、播放、下载、构建、导出，以及同一电量告急在横幅和强提醒下的对照](plugin-presentation.png)
 

@@ -1,0 +1,5 @@
+{
+  "runtime.version": "LuaJIT",
+  "workspace.library": ["../island/sdk/lua", "sdk/lua"],
+  "workspace.ignoreDir": ["target", "qa/host/target"]
+}

@@ -1,6 +1,8 @@
 # Island 插件开发
 
-在 Windows 11 x64 上，写纯 Lua 插件只需编辑器、Island 和作者工具 `island-cli.exe`。宿主内置 LuaJIT。以下命令在本仓库根目录用 PowerShell 执行。
+在 Windows 11 x64 上，写纯 Lua 插件只需编辑器、Island 和作者工具 `island-cli.exe`。以下命令在本仓库根目录用 PowerShell 执行。
+
+**[插件开发契约](docs/contracts.md)**：Header 写 `@api 1`，宿主提供 LuaJIT、`island`、`island.presentation` 和 `island.forms`。原生桥接使用 ABI 2。按需查阅[可运行示例](docs/examples.md)、[随包模块](docs/native-modules.md)和[发行插件](docs/plugins.md)。
 
 ## 准备工具
 
@@ -16,44 +18,23 @@ $island = '..\island\target\debug\island.exe'
 $cli = '..\island\target\debug\island-cli.exe'
 ```
 
-用 LuaLS 时，将 `sdk/lua` 和宿主的 `sdk/lua` 加入 `Lua.workspace.library`，运行时选 `LuaJIT`。完整 API、类型和 C ABI 分别见宿主的 `docs/PLUGIN_API.md`、`sdk/lua/island.d.lua`、`sdk/include/island.h`。
+用 LuaLS 打开本仓库根目录，[`.luarc.json`](.luarc.json) 已配置 `LuaJIT`、宿主 `../island/sdk/lua` 和本仓库的 `sdk/lua`。宿主在其他位置时，把前一个库路径改为对应 SDK 的实际路径。
 
 ## 写第一个插件
 
-新建 `dev\my-status.lua`，保存为 UTF-8：
-
-```lua
---[[
-==IslandPlugin==
-@id my-status
-@name 我的状态
-@version 0.1.0
-@api 1
-==/IslandPlugin==
-==Settings==
-[message]
-type = "text"
-label = "显示文字"
-default = "就绪"
-==/Settings==
-]]
-local ui = island.ui
-island.activity {
-  view = function()
-    return { compact = { trailing = ui.text(island.settings.message) } }
-  end,
-}
-```
-
-先从托盘退出已运行的 Island，再用开发构建监听**入口的父目录**：
+复制[我的状态](sdk/examples/my-status.lua)，用 UTF-8 编辑。先从托盘退出已运行的 Island，再用开发构建监听**入口的父目录**：
 
 ```powershell
+New-Item -ItemType Directory -Force .\dev | Out-Null
+if (!(Test-Path .\dev\my-status.lua)) { Copy-Item .\sdk\examples\my-status.lua .\dev\ }
 & $island --dev-plugins .\dev
 ```
 
-Compact 应显示「就绪」。打开「Island 插件与偏好 → 插件 → 已安装 → 我的状态」，修改「显示文字」即可看到变化。编辑 `view` 并保存可验证热重载。没看到变化时，先看插件详情的诊断：同 ID 已安装的包优先于开发源码，设置覆盖也优先于 Header 默认值。
+Compact 应显示「就绪」。打开「Island 插件与偏好 → 插件 → 已安装 → 我的状态」，在「设置」中把「显示文字」改为「忙碌」。切到「渠道与诊断」，确认「当前状态」的预览和桌面读数一致。编辑 `view` 并保存可验证热重载。
 
-文件首个块注释中的四个 `@` 字段必填。发布 ID 用 1–64 位小写字母或数字，词间可加单个连字符，`host` 保留。版本用三段非负整数。示例使用默认常驻 Channel；需要交互时，看[番茄钟](sdk/examples/pomodoro.lua)如何用 `act:set` 更新状态、用 `act:finish()` 结束 Activity，再用 `island.alert` 提醒。
+没看到变化时，先看插件详情的诊断：同 ID 已安装的包优先于开发源码，设置覆盖也优先于 Header 默认值。
+
+要加交互和完成提醒，看[番茄钟](sdk/examples/pomodoro.lua)；要编辑账号、授权或规则，从[偏好页示例](docs/examples.md#偏好页示例)开始。
 
 ## 打包和导入
 
@@ -68,7 +49,7 @@ if ($LASTEXITCODE) { throw '校验失败' }
 
 首次签名由 CLI 自动生成密钥，保存在 Windows 凭据管理器，无需登录。`verify` 成功应输出 `my-status-0.1.0.island`，它不执行代码。`pack` 不覆盖已有文件，更新时提高 `@version` 并换用新文件名。
 
-从托盘退出正在调试的实例，执行 `& $island` 无参数启动同一宿主。在「插件 → 已安装 → 导入 .island…」选择 `$package`、核对详情并确认。新装立即启用，卸载后保留设置。
+从托盘退出正在调试的实例，执行 `& $island` 无参数启动同一宿主。在「插件 → 已安装 → 导入插件包」选择 `$package`、核对详情并确认。新装立即启用，卸载后保留设置。
 
 带资源或 DLL 时，将单文件入口移到 `dev\my-status\init.lua`，把 `pack` 的输入改为 `.\dev\my-status`。输出文件和密钥放在打包目录之外。
 
@@ -76,11 +57,7 @@ if ($LASTEXITCODE) { throw '校验失败' }
 
 ## 开发仓库里的插件
 
-- [插件与依赖表](docs/plugins.md)：插件源码、原生模块和预打包文件的对应关系。
-- [原生模块](docs/native-modules.md)：按需编译、装配 DLL 和订阅系统事件。
-- [SDK 示例](docs/examples.md)：从 Lua 交互、偏好页到 FFI、Lua C 模块及原生线程。
-
-批量打包使用 [scripts/pack.ps1](scripts/pack.ps1) 的 `$modules` 清单，`-Key` 指向仓库外的 32 字节 Ed25519 原始种子。省略 `-Cli` 时查找相邻宿主的 `target\release\island-cli.exe`。
+带 DLL 的插件先查[依赖表](docs/plugins.md#模块随包交付)，再[装配调试目录](docs/native-modules.md#调试带模块的插件)。批量打包使用 [scripts/pack.ps1](scripts/pack.ps1) 的 `$modules` 清单，`-Key` 指向仓库外的 32 字节 Ed25519 原始种子。省略 `-Cli` 时查找相邻宿主的 `target\release\island-cli.exe`。
 
 ```powershell
 .\scripts\pack.ps1 -Cli $cli -Key D:\keys\author.ed25519
@@ -103,4 +80,11 @@ cargo test --locked
 Pop-Location
 ```
 
-迭代时可在 `qa\host` 只跑 `cargo test --locked --test plugin_media` 等单项。`--test packages` 逐字节比对签名包内的 `init.lua` 与对应的 Lua 源码，并验证初装、预览及卸载；新增随仓库交付的插件需同步[这项联测](qa/host/tests/packages.rs)和打包清单。
+在 `qa\host` 迭代时，可用 `cargo test --locked --test <目标>` 选跑：
+
+| 目标 | 验证内容 |
+|---|---|
+| [`runtime`](qa/host/tests/runtime/) | 快速上手的设置更新和预览、交互、FFI、原生线程和随包模块 |
+| [`preference_examples`](qa/host/tests/preference_examples.rs) | 在真实会话中回放四类偏好页的输入与动作 |
+| [`packages`](qa/host/tests/packages.rs) | 所有示例的 Header 与发布 ID、版本；发行源码和签名包一一对应，逐字节比对入口，验证初装、每个 Channel 的预览及卸载 |
+| `plugin_media` 等 `plugin_*`、`lib_*`、`stdlib_libs` | 具体插件与模块的正常行为、失败和恢复 |

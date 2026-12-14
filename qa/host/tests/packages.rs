@@ -6,8 +6,9 @@ use island_core::{
     activity::ChannelPolicy,
     prefs::{PluginHealth, PreviewRequest},
 };
-use island_script::{PluginRouter, RuntimePaths, Supervisor, managed, package};
+use island_script::{PluginRouter, RuntimePaths, Supervisor, discover, managed, package};
 use std::{
+    collections::BTreeSet,
     fs, io,
     os::windows::io::AsRawHandle,
     path::Path,
@@ -17,6 +18,37 @@ use windows::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0},
     System::Threading::WaitForSingleObject,
 };
+
+#[test]
+fn sdk_examples_have_distinct_publishable_headers() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = temp::TempDir::in_temp("Island SDK headers")?;
+    let plugins = tmp.dir.join("plugins");
+    fs::create_dir(&plugins)?;
+    // 只复制入口，让宿主同时校验所有示例的 Header、Settings、Channel 和 ID 冲突，无需编译 DLL。
+    for entry in fs::read_dir("../../sdk/examples")? {
+        let path = entry?.path();
+        let dest = plugins.join(path.file_name().unwrap());
+        if path.is_dir() && path.join("init.lua").is_file() {
+            fs::create_dir(&dest)?;
+            fs::copy(path.join("init.lua"), dest.join("init.lua"))?;
+        } else if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
+        {
+            fs::copy(path, dest)?;
+        }
+    }
+    let found = discover(&tmp.dir)?;
+    assert!(found.rejected.is_empty(), "{:?}", found.rejected);
+    assert!(!found.plugins.is_empty());
+    for spec in found.plugins {
+        // 开发模式也接受部分不可发布的 ID 和版本，示例须能直接作为发布起点。
+        package::validate_id(&spec.id)?;
+        package::version(&spec.version)?;
+    }
+    Ok(())
+}
 
 #[test]
 fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::error::Error>> {
@@ -29,21 +61,26 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
     };
     let root = paths.packages_dir();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
-    let ids = [
-        "battery",
-        "devices",
-        "media",
-        "network",
-        "privacy",
-        "resources",
-        "timer",
-    ];
+    // 签名包与发行源码一一对应；不能让手写的 ID 清单漏掉新插件或多留一个旧版本。
+    let mut ids = BTreeSet::new();
+    for entry in fs::read_dir(&source)? {
+        let path = entry?.path();
+        if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
+        {
+            ids.insert(path.file_stem().unwrap().to_str().unwrap().to_owned());
+        }
+    }
+    assert!(!ids.is_empty());
+    let mut missing = ids.clone();
     for file in fs::read_dir(source.join("packages"))? {
         let file = file?;
         let bytes = package::read_file(&file.path())?;
         let verified = package::verify_package(&bytes)?;
         let r = &verified.release;
-        assert!(ids.contains(&r.id.as_str()));
+        assert!(missing.remove(&r.id), "重复或无源码的包：{}", r.id);
         assert_eq!(
             file.file_name().to_str().unwrap(),
             format!("{}-{}.island", r.id, r.version)
@@ -72,6 +109,7 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
             }
         )?);
     }
+    assert!(missing.is_empty(), "缺少签名包：{missing:?}");
     let routes = PluginRouter::default();
     // SAFETY: 临时目录只包含本仓库受信任的发行包，未配置开发目录。
     let host = unsafe { Supervisor::start(paths, routes.clone(), |_| true) }?;
@@ -96,12 +134,12 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
     let plugins = loop {
         let view = next_scan();
         let mut ready = true;
-        for id in ids {
+        for id in &ids {
             let plugin = view.plugin(id).unwrap();
             assert_eq!(plugin.health, PluginHealth::Running, "{id}");
             ready &= plugin.capabilities.preview;
             // 离线或缺少硬件计数器时也应有常驻单元，不能只验证预览。
-            if matches!(id, "network" | "resources") {
+            if matches!(id.as_str(), "network" | "resources") {
                 ready &= !plugin.activities.is_empty();
                 for a in &plugin.activities {
                     assert_eq!(
@@ -117,18 +155,22 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
     };
     for plugin in &plugins {
         let spec = &plugin.spec;
-        let (name, policy) = spec.policy.channels.first_key_value().unwrap();
-        let channel = name.to_string();
-        let request = match policy {
-            ChannelPolicy::Activity { .. } => PreviewRequest::Activity { channel },
-            ChannelPolicy::Alert { level, .. } => PreviewRequest::Alert {
-                channel,
-                level: *level,
-            },
-        };
-        routes.request_preview(&spec.id, request)?.wait().unwrap();
+        for (name, policy) in &spec.policy.channels {
+            let channel = name.to_string();
+            let request = match policy {
+                ChannelPolicy::Activity { .. } => PreviewRequest::Activity { channel },
+                ChannelPolicy::Alert { level, .. } => PreviewRequest::Alert {
+                    channel,
+                    level: *level,
+                },
+            };
+            routes
+                .request_preview(&spec.id, request)?
+                .wait()
+                .unwrap_or_else(|e| panic!("{}/{name}: {e:?}", spec.id));
+        }
     }
-    for id in ids {
+    for id in &ids {
         assert!(managed::uninstall(&root, id)?);
     }
     host.refresh_preferences();
