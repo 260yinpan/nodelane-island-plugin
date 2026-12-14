@@ -4,14 +4,14 @@
 
 ## 1. 准备工具
 
-**已有二进制**：将 `$island` 和 `$cli` 设为 `island.exe` 和 `island-cli.exe` 的路径，保留同目录的 `lua51.dll` 和运行库。
+**已有二进制**：将 `$island` 和 `$cli` 设为 `island.exe` 和 `island-cli.exe` 的路径，在宿主同目录保留同版 `island-preferences.exe`、`lua51.dll` 和运行库。
 
 **从源码构建**：把 `island` 仓库放在 `island-plugins` 旁边。安装 Rustup（MSVC）、Visual Studio x64 C++ 工具和 Windows SDK，再运行：
 
 ```powershell
 Push-Location ..\island
 git submodule update --init -- third_party/luajit
-cargo build --locked -p island --bins
+cargo build --locked -p island -p island-preferences --bins
 Pop-Location
 $island = '..\island\target\debug\island.exe'
 $cli = '..\island\target\debug\island-cli.exe'

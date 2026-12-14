@@ -242,7 +242,10 @@ fn simulated() -> support::Fixture {
             end
             return d
         end
-        return {open = function() return {sample = sample, close = function() end} end}
+        return {open = function(options)
+            assert(options.defer_details)
+            return {sample = sample, close = function() end}
+        end}
         "#,
     )
     .unwrap();
@@ -254,6 +257,13 @@ fn expanded_sample(host: &PluginHost) -> ActivitySnapshot {
         "resources",
         PluginEvent::Presentation("usage".into(), Some(Presentation::Expanded))
     ));
+    let immediate = snapshot(host);
+    assert!(
+        expanded(&immediate.views)
+            .primitives
+            .iter()
+            .any(|p| matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == "66.0 W"))
+    );
     assert!(host.send(
         "resources",
         PluginEvent::Custom {
@@ -377,7 +387,7 @@ fn compact_meters_open_by_key_and_refresh_keeps_the_turned_page() {
     let point = stage.frame().blobs.last().unwrap().contour.center;
     stage.handle(Input::Wheel { point, delta: -120 }, now);
     advance(&mut stage, &mut now, 20);
-    assert!(visible(&stage).contains(&"66.0 W") && !visible(&stage).contains(&"磁盘 · 读取"));
+    assert!(visible(&stage).contains(&"硬件功率计") && !visible(&stage).contains(&"磁盘 · 读取"));
     publish(&mut stage, &mut now, expanded_sample(&host));
     assert!(visible(&stage).contains(&"77.0 W"));
 }
@@ -431,7 +441,7 @@ fn live_resources_sample_apply_settings_and_unload() {
     let spec = &host.plugins()[0];
     assert_eq!(
         (spec.name.as_str(), spec.version.as_str()),
-        ("资源占用", "0.2.0")
+        ("资源占用", "0.2.1")
     );
     assert_eq!(
         spec.policy.channels["usage"],

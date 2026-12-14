@@ -5,6 +5,7 @@
 ---@field gpu? boolean
 ---@field memory? boolean
 ---@field disk? boolean
+---@field defer_details? boolean # Default false. Only sample frequencies, power and GPU memory when details is true. Keep usage and throughput baselines while collapsed.
 
 ---@class IslandResourceCore
 ---@field id string # Logical processor "group,index", e.g. "0,0".

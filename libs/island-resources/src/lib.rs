@@ -2,9 +2,11 @@
 
 mod binding;
 mod details;
+mod overview;
 mod pdh;
 
 use details::DetailQuery;
+use overview::{Disk, Gpu};
 use pdh::{Counter, Query};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -31,6 +33,7 @@ struct Options {
     gpu: bool,
     memory: bool,
     disk: bool,
+    defer_details: bool,
 }
 
 #[derive(Default)]
@@ -49,63 +52,118 @@ struct Snapshot {
 }
 
 struct Sampler {
-    query: Query,
+    options: Options,
+    totals: Totals,
+    extra: Option<Extra>,
+    gpu: Option<Gpu>,
+    disk: Option<Disk>,
     details: Option<DetailQuery>,
     processors: u32,
     previous: Option<CpuTime>,
+}
+
+#[derive(Default)]
+struct Totals {
+    query: Query,
+    retry: u8,
     cpu: Counter,
-    actual: Counter,
-    requested: Counter,
-    packages: Counter,
     engines: Counter,
-    dedicated: Counter,
-    shared: Counter,
-    memory: bool,
     idle: Counter,
     read: Counter,
     write: Counter,
+}
+
+struct Extra {
+    query: Query,
+    actual: Counter,
+    requested: Counter,
+    packages: Counter,
+    dedicated: Counter,
+    shared: Counter,
     meters: Counter,
 }
 
-impl Sampler {
-    fn open(
-        Options {
-            cpu,
-            gpu,
-            memory,
-            disk,
-        }: Options,
-    ) -> Self {
-        let q = Query::open();
-        // SAFETY: 统计所有处理器组。超过 64 个逻辑处理器时 GetSystemTimes 只覆盖调用方所在组。
-        let processors = if cpu {
-            unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
-        } else {
-            0
+impl Totals {
+    fn prepare(&mut self, cpu: bool, gpu: bool, disk: bool) {
+        // 提供程序重启时直读和 PDH 可能同时不可用。沿用采样节拍，每十次只补缺项。
+        if self.retry > 0 {
+            self.retry -= 1;
+            return;
+        }
+        if !self.query.is_open() {
+            self.query = Query::open();
+        }
+        let mut add = |enabled, counter: &mut Counter, path| {
+            if enabled && counter.is_none() {
+                *counter = self.query.add(true, path);
+                if counter.is_none() {
+                    self.retry = 9;
+                }
+            }
         };
+        add(
+            cpu,
+            &mut self.cpu,
+            w!(r"\Processor Information(_Total)\% Processor Time"),
+        );
+        add(
+            gpu,
+            &mut self.engines,
+            w!(r"\GPU Engine(*)\Utilization Percentage"),
+        );
+        add(
+            disk,
+            &mut self.idle,
+            w!(r"\PhysicalDisk(_Total)\% Idle Time"),
+        );
+        add(
+            disk,
+            &mut self.read,
+            w!(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec"),
+        );
+        add(
+            disk,
+            &mut self.write,
+            w!(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec"),
+        );
+    }
+}
+
+impl Extra {
+    fn open(cpu: bool, gpu: bool) -> Self {
+        let q = Query::open();
         Self {
-            processors,
-            details: None,
-            previous: None,
-            cpu: q.add(
-                processors > 64,
-                w!(r"\Processor Information(_Total)\% Processor Time"),
-            ),
             actual: q.add(cpu, w!(r"\Processor Information(_Total)\Actual Frequency")),
             requested: q.add(
                 cpu,
                 w!(r"\Processor Information(_Total)\Processor Frequency"),
             ),
             packages: q.add(cpu, w!(r"\Energy Meter(*)\Power")),
-            engines: q.add(gpu, w!(r"\GPU Engine(*)\Utilization Percentage")),
             dedicated: q.add(gpu, w!(r"\GPU Adapter Memory(*)\Dedicated Usage")),
             shared: q.add(gpu, w!(r"\GPU Adapter Memory(*)\Shared Usage")),
-            memory,
-            idle: q.add(disk, w!(r"\PhysicalDisk(_Total)\% Idle Time")),
-            read: q.add(disk, w!(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec")),
-            write: q.add(disk, w!(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec")),
             meters: q.add(true, w!(r"\Power Meter(*)\Power")),
             query: q,
+        }
+    }
+}
+
+impl Sampler {
+    fn open(options: Options) -> Self {
+        // SAFETY: 查询全部处理器组；超过 64 个逻辑处理器时 GetSystemTimes 只覆盖调用方所在组。
+        let processors = if options.cpu {
+            unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
+        } else {
+            0
+        };
+        Self {
+            gpu: options.gpu.then(Gpu::open).flatten(),
+            disk: options.disk.then(Disk::open),
+            totals: Totals::default(),
+            options,
+            processors,
+            extra: None,
+            previous: None,
+            details: None,
         }
     }
 
@@ -125,8 +183,12 @@ impl Sampler {
             now.and_then(|t| t.checked_sub(uptime))
                 .map(|t| t.as_secs() as f64),
         );
-        put(c"battery_watts", battery_watts());
-        if self.memory {
+        let options = &self.options;
+        let full = details || !options.defer_details;
+        if full {
+            put(c"battery_watts", battery_watts());
+        }
+        if options.memory {
             let mut m = MEMORYSTATUSEX {
                 dwLength: size_of::<MEMORYSTATUSEX>() as u32,
                 ..Default::default()
@@ -151,9 +213,65 @@ impl Sampler {
                 self.previous = current;
             }
         }
+        if let Some(gpu) = &mut self.gpu {
+            if let Some(value) = gpu.sample() {
+                put(c"gpu", value);
+            } else {
+                self.gpu = None;
+            }
+        }
+        if let Some(disk) = &mut self.disk {
+            match disk.sample() {
+                Some(Some((usage, read, write))) => {
+                    put(c"disk", Some(usage));
+                    put(c"disk_read", Some(read));
+                    put(c"disk_write", Some(write));
+                }
+                Some(None) => {}
+                None => self.disk = None,
+            }
+        }
+        let gpu = options.gpu && self.gpu.is_none();
+        let disk = options.disk && self.disk.is_none();
+        if self.processors > 64 || gpu || disk {
+            let t = &mut self.totals;
+            t.prepare(self.processors > 64, gpu, disk);
+            let q = &mut t.query;
+            if q.collect() == Some(true) {
+                put(c"cpu", q.value(t.cpu).map(fraction));
+                put(c"gpu", gpu_usage(q.instances(t.engines)));
+                put(c"disk", q.value(t.idle).map(|idle| 1. - fraction(idle)));
+                put(c"disk_read", q.value(t.read));
+                put(c"disk_write", q.value(t.write));
+            }
+        }
+        if full {
+            self.extra
+                .get_or_insert_with(|| Extra::open(options.cpu, options.gpu))
+                .collect(&mut put);
+        } else {
+            self.extra = None;
+        }
+        let mut snapshot = Snapshot {
+            values,
+            ..Default::default()
+        };
+        // 详情单独预热；收起时释放通配查询，不影响总占用的差分基线。
+        if details && (self.processors > 0 || options.memory) {
+            self.details
+                .get_or_insert_with(|| DetailQuery::open(self.processors > 0, options.memory))
+                .sample(self.processors, &mut snapshot);
+        } else {
+            self.details = None;
+        }
+        snapshot
+    }
+}
+
+impl Extra {
+    fn collect(&mut self, put: &mut impl FnMut(&'static CStr, Option<f64>)) {
         let q = &mut self.query;
         if q.collect() == Some(true) {
-            put(c"cpu", q.value(self.cpu).map(fraction));
             let actual = q.value(self.actual).filter(|v| *v > 0.);
             if actual.is_some() {
                 put(c"cpu_mhz", actual);
@@ -183,7 +301,6 @@ impl Sampler {
                 .map(|(_, mw)| mw / 1000.)
                 .reduce(f64::max);
             put(c"meter_watts", meter);
-            put(c"gpu", gpu_usage(q.instances(self.engines)));
             for (key, counter) in [
                 (c"gpu_dedicated", self.dedicated),
                 (c"gpu_shared", self.shared),
@@ -196,24 +313,7 @@ impl Sampler {
                         .reduce(|a, b| a + b),
                 );
             }
-            // % Disk Time 会随排队深度超过 100%，取全体物理盘的平均非空闲时间。
-            put(c"disk", q.value(self.idle).map(|idle| 1. - fraction(idle)));
-            put(c"disk_read", q.value(self.read));
-            put(c"disk_write", q.value(self.write));
         }
-        let mut snapshot = Snapshot {
-            values,
-            ..Default::default()
-        };
-        // 详情单独预热；收起时释放通配查询，不影响总占用的差分基线。
-        if details && (self.processors > 0 || self.memory) {
-            self.details
-                .get_or_insert_with(|| DetailQuery::open(self.processors > 0, self.memory))
-                .sample(self.processors, &mut snapshot);
-        } else {
-            self.details = None;
-        }
-        snapshot
     }
 }
 
@@ -296,6 +396,35 @@ fn discharge_watts(raw: u32) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "需要本机 PDH 的 GPU Engine 与 PhysicalDisk 提供程序"]
+    fn unavailable_fallback_reopens_and_warms_up_without_restarting_the_sampler() {
+        let mut s = Sampler::open(Options {
+            cpu: false,
+            memory: false,
+            gpu: true,
+            disk: true,
+            defer_details: true,
+        });
+        // 模拟直读已失效且打开 PDH 也失败，剩最后一个退避节拍。
+        s.gpu = None;
+        s.disk = None;
+        s.totals.retry = 1;
+        s.sample(false);
+        assert!(!s.totals.query.is_open());
+        let cold = s.sample(false);
+        assert!(s.totals.engines.is_some() && s.totals.idle.is_some());
+        assert!(!cold.values.iter().any(|(k, _)| *k == c"disk"));
+        std::thread::sleep(Duration::from_millis(200));
+        let warm = s.sample(false);
+        for key in [c"gpu", c"disk", c"disk_read", c"disk_write"] {
+            assert!(
+                warm.values.iter().any(|(k, v)| *k == key && *v >= 0.),
+                "{key:?}"
+            );
+        }
+    }
 
     #[test]
     fn battery_uses_only_known_negative_rates() {

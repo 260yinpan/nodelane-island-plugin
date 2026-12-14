@@ -3,7 +3,7 @@
 @id          resources
 @name        资源占用
 @description 查看 CPU、GPU、内存和磁盘负载、各逻辑处理器频率及高占用进程
-@version     0.2.0
+@version     0.2.1
 @author      Island
 @api         1
 @icon        
@@ -56,7 +56,7 @@ local ui, cfg, color = island.ui, island.settings, p.color
 -- 同为 API 1 的旧宿主会拒绝 none，加载时只探测一次。
 local instant = pcall(ui.text, "0", { transition = "none" }) and "none" or nil
 local act, sampler, tick
-local expanded = false
+local expanded, idle_pages = false, nil
 local order = { "cpu", "gpu", "memory", "disk" }
 local labels = { cpu = "CPU", gpu = "GPU", memory = "内存", disk = "磁盘" }
 local letters = { cpu = "C", gpu = "G", memory = "M", disk = "D" }
@@ -343,7 +343,7 @@ local function pages(s)
     return ui.pager(pages)
 end
 
-local function view(s)
+local function view(s, preview)
     local count, number_gap = #s.items, s.style == "percent" and p.gap.inline
     -- 纯圆环同槽居中：独占和并排时宿主的槽间距不同，不能拿它分隔中间两环。
     local split = number_gap and math.ceil(count / 2) or count
@@ -355,6 +355,16 @@ local function view(s)
         if (s.data[id] or -1) > (s.data[peak] or -1) then peak = id end
     end
     local rings, legend = summary(s)
+    -- 单击圆环时宿主先按 open_from 定位，再通知展开。收起期间只复用无读数的分页骨架，
+    -- 保留首帧目标页与实时概览，不为不可见的趋势图、进程榜逐秒建树。
+    local bottom
+    if expanded or preview then
+        bottom = pages(s)
+    else
+        idle_pages = idle_pages or pages { items = s.items, style = s.style, group = 0, data = {
+            processors = s.data.processors, boot_time = s.data.boot_time } }
+        bottom = idle_pages
+    end
     return {
         compact = { leading = leading, trailing = meters(s, split + 1, count, number_gap) },
         minimal = ring(peak, s.data[peak]),
@@ -366,7 +376,7 @@ local function view(s)
                 text("已运行", "subtitle", color.secondary),
                 text(elapsed(s.data.uptime), "metric", color.primary, "uptime"),
             },
-            bottom = pages(s),
+            bottom = bottom,
         },
     }
 end
@@ -395,6 +405,7 @@ end
 
 local function configure(settings)
     cfg = settings
+    idle_pages = nil
     local items = enabled()
     if act and table.concat(items) == table.concat(act.state.items) then
         act:set { style = cfg.style }
@@ -406,7 +417,8 @@ local function configure(settings)
         expanded = false
         return
     end
-    sampler = resources.open(cfg)
+    sampler = resources.open { cpu = cfg.cpu, gpu = cfg.gpu, memory = cfg.memory,
+        disk = cfg.disk, defer_details = true }
     local state = { items = items, style = cfg.style, data = sampler:sample(expanded),
         group = 0, gpu = false, disk_read = false, disk_write = false }
     if act then
@@ -422,8 +434,10 @@ end
 
 island.on("presentation", function(id, mode)
     if id ~= "usage" or not act then return end
+    if expanded == (mode == "expanded") then return end
     expanded = mode == "expanded"
-    if not expanded and act.state.group > 0 then act:set { group = 0 } end
+    -- 先用最近一次总览和历史填入目标页；按原一秒节拍预热详情，不插入短间隔的差分。
+    if expanded then act:set {} else act:set { group = 0 } end
 end)
 island.on("settings", configure)
 island.on("unload", stop)
@@ -446,9 +460,9 @@ island.preview(function(request)
     for i, v in ipairs({ 22, 45, 12, 28, 55, 83, 38, 52, 24, 12, 32, 16, 19, 40, 21, 13 }) do
         example.cores[i] = { id = "0," .. (i - 1), mhz = 3800 + (i % 5) * 180, usage = v / 100 }
     end
-    return { view = view { items = #items > 0 and items or order, data = example, style = cfg.style, group = 0,
+    return { view = view({ items = #items > 0 and items or order, data = example, style = cfg.style, group = 0,
         gpu = { .25, .32, .48, .41, .28, .32, .34, .62, .76, .58, .65, .83, .77, .86 },
         disk_read = { 1, 3, 12, 8, 32, 22, 18, 5, 6, 15, 26, 20, 16, 24 },
-        disk_write = { 8, 6, 14, 7, 6, 9, 2, 3, 4, 2, 9, 8, 6, 5 } },
+        disk_write = { 8, 6, 14, 7, 6, 9, 2, 3, 4, 2, 9, 8, 6, 5 } }, true),
         accent = color.accent }
 end)

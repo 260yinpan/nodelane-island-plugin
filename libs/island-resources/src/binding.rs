@@ -27,7 +27,7 @@ unsafe extern "C-unwind" {
 
 fn options(lua: Lua) -> Argument<Options> {
     lua.options(1)?;
-    let enabled = |name| {
+    let enabled = |name, default| {
         lua.field(1, name, |l, i| {
             if l.kind(i) != 1 {
                 return Err(c"expected a boolean resource switch");
@@ -35,13 +35,14 @@ fn options(lua: Lua) -> Argument<Options> {
             // SAFETY: 已确认该选项为 LUA_TBOOLEAN。
             Ok(unsafe { lua_toboolean(l, i) } != 0)
         })
-        .map(|v| v.unwrap_or(true))
+        .map(|v| v.unwrap_or(default))
     };
     Ok(Options {
-        cpu: enabled(c"cpu")?,
-        gpu: enabled(c"gpu")?,
-        memory: enabled(c"memory")?,
-        disk: enabled(c"disk")?,
+        cpu: enabled(c"cpu", true)?,
+        gpu: enabled(c"gpu", true)?,
+        memory: enabled(c"memory", true)?,
+        disk: enabled(c"disk", true)?,
+        defer_details: enabled(c"defer_details", false)?,
     })
 }
 

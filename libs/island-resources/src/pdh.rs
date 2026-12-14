@@ -25,8 +25,12 @@ impl Query {
         query
     }
 
+    pub fn is_open(&self) -> bool {
+        !self.handle.is_invalid()
+    }
+
     pub fn add(&self, enabled: bool, path: PCWSTR) -> Counter {
-        if !enabled || self.handle.is_invalid() {
+        if !enabled || !self.is_open() {
             return None;
         }
         let mut counter = PDH_HCOUNTER::default();
@@ -38,7 +42,7 @@ impl Query {
     // 采集失败返回 None；首帧只有瞬时值可用，连续两帧成功后才可读差分。
     pub fn collect(&mut self) -> Option<bool> {
         // SAFETY: 查询句柄由当前对象持有，调用期间不关闭。
-        let ok = !self.handle.is_invalid() && unsafe { PdhCollectQueryData(*self.handle) } == 0;
+        let ok = self.is_open() && unsafe { PdhCollectQueryData(*self.handle) } == 0;
         let interval = std::mem::replace(&mut self.primed, ok);
         ok.then_some(interval)
     }

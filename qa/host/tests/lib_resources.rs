@@ -38,6 +38,10 @@ fn live_details_preserve_totals_and_switches() -> Result<(), Box<dyn std::error:
         both = resources.open { gpu = false, disk = false }
         cpu = resources.open { gpu = false, disk = false, memory = false }
         memory = resources.open { gpu = false, disk = false, cpu = false }
+        assert(not pcall(resources.open, {defer_details = 1}))
+        deferred = resources.open { defer_details = true }
+        local cold = deferred:sample()
+        assert(not cold.cpu and not cold.gpu and not cold.disk and cold.memory)
         assert(not pcall(both.sample, both, 1))
         compact(both:sample())
         assert(cpu:sample(true).cpu_top == nil)
@@ -46,12 +50,14 @@ fn live_details_preserve_totals_and_switches() -> Result<(), Box<dyn std::error:
     )
     .exec()?;
 
-    // PDH 差分需要两个采样时刻，三个独立查询共用同一段等待。
+    // 差分需要两个采样时刻，独立查询共用同一段等待。
     thread::sleep(Duration::from_secs(1));
     lua.load(
         r#"
         local first = both:sample(true)
         assert(first.cpu and first.cpu_top == nil)
+        local warm = deferred:sample(true)
+        assert(warm.cpu and warm.memory)
         local m = memory:sample(true)
         assert(m.memory and not m.cpu and not m.cores and not m.cpu_top)
         top(m.memory_top, "bytes", m.memory_total)
@@ -84,6 +90,12 @@ fn live_details_preserve_totals_and_switches() -> Result<(), Box<dyn std::error:
         top(last.memory_top, "bytes", last.memory_total)
         local collapsed = cpu:sample(false)
         assert(collapsed.cpu)
+        local light = deferred:sample()
+        compact(light)
+        assert(light.cpu and light.memory and not light.gpu_dedicated and not light.gpu_shared)
+        assert(not light.cpu_mhz and not light.requested_mhz and not light.meter_watts and not light.battery_watts)
+        if light.disk then assert(light.disk_read and light.disk_write) end
+        deferred:close()
         compact(collapsed)
         compact(both:sample())
         compact(memory:sample(nil))
