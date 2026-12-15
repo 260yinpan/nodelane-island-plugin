@@ -11,12 +11,13 @@
 | 从岛上打开本插件设置 | 在控件操作或提醒的 `on_click` 回调中调用 `island.open_settings()`（`@min_host 0.4.2`） |
 | 编辑偏好 | `island.prefs` 或 `require "island.forms"` |
 | 接收指定应用的新系统通知 | `island.notifications.watch`（`0.4.1` 起）；`0.4.2` 增加 `item.avatar`、`item.has_inline_image`，具体来源可用 `default_enabled`、`activation_keys` 和 `activation_origins` 声明默认接收、分类标记和原通知点击入口 |
-| 请求网络、运行进程、读系统状态 | 插件[随包携带的模块](../modules/index.md)，例如 `island.http` |
+| 发起 HTTP 请求 | `require "island.http"`（`@min_host 0.4.2`），见[测试连接](../modules/http.md) |
+| 运行进程、读系统状态 | 插件[随包携带的模块](../modules/index.md) |
 | 从工作线程投递事件 | [原生桥接](../examples/native.md) `IslandApi`，ABI 2 |
 
-宿主内置 LuaJIT 2.1、`island.presentation` 和 `island.forms`。表单子模块和自动生成的动作名是内部实现。
+宿主内置 LuaJIT 2.1、`island.presentation`、`island.forms` 和 `island.http`。表单子模块和自动生成的动作名是内部实现。
 
-参数与边界条件见《Island 插件 API》（宿主仓库 `docs/plugin-api/index.md`）。用目标构建对应的 `sdk/lua` 做补全，不必把它复制进插件包。
+参数与边界条件见《NodeLane Island 插件 API》（宿主仓库 `docs/plugin-api/index.md`）。用目标构建对应的 `sdk/lua` 做补全，不必把它复制进插件包。
 
 ## 发布内容
 

@@ -256,29 +256,22 @@ fn verify_chunk(
         return None;
     }
     let text = String::from_utf16(part).ok()?;
+    // GetText 已多取 64 个码元。末段没有续读位置，网页表格的文本终点也可能早于选区终点。
+    if end == data.len() {
+        return Some((text, None));
+    }
     // SAFETY: 查找结果可能位于同一段文字的另一次出现，先比较端点再使用。
     unsafe {
-        let last = end == data.len();
         if let Ok(found) = rest.FindText(&BSTR::from_wide(part), false, false)
             && found.CompareEndpoints(START, rest, START) == Ok(0)
-            && let Ok(order) = found.CompareEndpoints(END, rest, END)
+            && found.CompareEndpoints(END, rest, END).is_ok_and(|v| v < 0)
+            && found.CompareEndpoints(END, rest, START).ok()? > 0
+            && &*checked_text(&found, &authorized)? == part
         {
-            if last && order == 0 {
-                return Some((text, None));
-            }
-            if order < 0
-                && found.CompareEndpoints(END, rest, START).ok()? > 0
-                && &*checked_text(&found, &authorized)? == part
-            {
-                // 短返回却只覆盖真前缀，说明控件截断了 GetText。
-                return (!last).then_some((text, Some(found)));
-            }
+            return Some((text, Some(found)));
         }
-        if last {
-            return covers_end(rest, part, authorized).then_some((text, None));
-        }
-        Some((text, Some(locate_prefix(rest, part, authorized)?)))
     }
+    Some((text, Some(locate_prefix(rest, part, authorized)?)))
 }
 
 fn locate_prefix(
@@ -320,30 +313,6 @@ fn locate_prefix(
     None
 }
 
-fn covers_end(rest: &IUIAutomationTextRange, data: &[u16], authorized: impl Fn() -> bool) -> bool {
-    // SAFETY: 拆出最后一个 UIA 单元，要求两段精确拼回原文，防止组合字或跨行选区被截断。
-    unsafe {
-        let (Ok(prefix), Ok(tail)) = (rest.Clone(), rest.Clone()) else {
-            return false;
-        };
-        prefix.MoveEndpointByUnit(END, TextUnit_Character, -1) == Ok(-1)
-            && prefix.CompareEndpoints(START, rest, START) == Ok(0)
-            && prefix
-                .CompareEndpoints(END, rest, START)
-                .is_ok_and(|v| v > 0)
-            && prefix.CompareEndpoints(END, rest, END).is_ok_and(|v| v < 0)
-            && tail.MoveEndpointByRange(START, &prefix, END).is_ok()
-            && tail.CompareEndpoints(START, &prefix, END) == Ok(0)
-            && tail.CompareEndpoints(END, rest, END) == Ok(0)
-            && checked_text(&prefix, &authorized).is_some_and(|p| {
-                !p.is_empty()
-                    && p.len() < data.len()
-                    && data.starts_with(&p)
-                    && checked_text(&tail, &authorized).is_some_and(|s| *s == data[p.len()..])
-            })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,7 +335,7 @@ mod tests {
                     CreateWindowExW(
                         WINDOW_EX_STYLE::default(),
                         w!("EDIT"),
-                        w!("fixture"),
+                        w!("seeker"),
                         WS_POPUP | WINDOW_STYLE(style),
                         0,
                         0,
@@ -410,9 +379,6 @@ mod tests {
             select(0, 0);
             assert!(single_range(&field).is_none());
             select(1, 4);
-            let range = single_range(&field).unwrap();
-            assert_eq!(range.GetText(8).unwrap().to_string(), "ixt");
-            assert!(verify_chunk(&range, &range.GetText(2).unwrap(), || true).is_none());
             let snapshot = || Selection {
                 window: plain,
                 element: field.clone(),
@@ -427,24 +393,30 @@ mod tests {
                 select(a, b);
                 assert!(!original.same(&uia, &snapshot()));
             }
-            // 模拟跨格式时查找失败，仍需拒绝截断和授权已撤销的正文。
-            select(1, 4);
-            let data = range.GetText(8).unwrap();
-            assert!(covers_end(&range, &data, || true));
-            assert!(!covers_end(&range, &data[..2], || true));
-            assert!(!covers_end(&range, &data, || false));
-            select(1, 2);
-            let single = single_range(&field).unwrap();
-            assert!(!covers_end(&single, &single.GetText(8).unwrap(), || true));
-            assert_eq!(read_chunk(&single, None, || true).unwrap().0, "i");
-            SetWindowTextW(plain, w!("Ae\u{301}")).unwrap();
-            select(0, 3);
-            let combined = single_range(&field).unwrap();
-            let data = combined.GetText(8).unwrap();
-            assert!(!covers_end(&combined, &data[..2], || true));
-            assert!(covers_end(&combined, &data, || true));
+            for (start, expected) in [(0, "seeker"), (3, "ker"), (5, "r")] {
+                select(start, 6);
+                let range = single_range(&field).unwrap();
+                let (word, next) = read_chunk(&range, None, || true).unwrap();
+                assert_eq!(word, expected);
+                assert!(next.is_none());
+            }
+            // 用多一个位置的 EDIT 范围模拟网页单元格：FindText 命中全部正文，但早于选区结束。
+            SetWindowTextW(plain, w!("seeker ")).unwrap();
+            select(0, 7);
+            let cell = single_range(&field).unwrap();
+            let data = BSTR::from("seeker");
+            let (word, next) = verify_chunk(&cell, &data, || true).unwrap();
+            assert_eq!(word, "seeker");
+            assert!(next.is_none());
+            assert!(verify_chunk(&cell, &data, || false).is_none());
+            for bad in [&[][..], &[0], &[0xd800]] {
+                assert!(verify_chunk(&cell, bad, || true).is_none());
+            }
             let oversized = "a".to_owned() + &"\u{301}".repeat(CHUNK + 32);
             for text in [
+                "seeker\r\n".into(),
+                "x".repeat(CHUNK - 2) + "🪐",
+                "x".repeat(CHUNK) + "r",
                 "字".repeat(501),
                 "🪐".repeat(501),
                 "第一行\r\n第二行 👨‍👩‍👧‍👧".into(),

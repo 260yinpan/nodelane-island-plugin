@@ -26,6 +26,6 @@ local result, err = process.run({ "whoami.exe" }, { timeout_ms = 3000 })
 
 `cmd` 用 `{ prog, arg1, ... }` 逐项传原样参数；字符串按 Windows 命令行解析。使用 shell 内置命令时显式调用 `cmd.exe`。
 
-两者都接受工作目录 `cwd`、覆盖继承环境的 `env` 和字节串 `stdin`。只有 `run` 接受 `timeout_ms`。`run` 与同步 HTTP 请求在等待时配对调用 ABI 2 的 `busy_begin` 和 `busy_end`。
+两者都接受工作目录 `cwd`、覆盖继承环境的 `env` 和字节串 `stdin`。只有 `run` 接受 `timeout_ms`，等待时配对调用 ABI 2 的 `busy_begin` 和 `busy_end`。
 
 [随包模块](index.md)

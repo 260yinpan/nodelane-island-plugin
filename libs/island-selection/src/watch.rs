@@ -212,7 +212,7 @@ impl Worker {
     }
 
     pub fn request(&self, token: u64, cursor: Option<u64>) -> bool {
-        let mut state = self.slot.lock().unwrap();
+        let mut state = self.checked();
         if !state.request(token, cursor) {
             return false;
         }

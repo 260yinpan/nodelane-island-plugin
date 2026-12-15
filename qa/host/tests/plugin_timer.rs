@@ -8,9 +8,9 @@ mod support;
 use island_core::{
     activity::{
         ActivityId, ActivitySnapshot, ActivityViews, AlertEndReason, AlertSnapshot, ChannelPolicy,
-        ExpandedSize, HostCommand,
+        ExpandedSize, HostCommand, ON_DEMAND_LEAVE_DELAY,
     },
-    arbiter::Owner,
+    arbiter::{Arbiter, Owner},
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
     stage::StageEvent,
     view::{Color, ContentTransition, Rect, Ring, Size, SymbolId, Text, TextStyle, View, ViewKind},
@@ -164,6 +164,7 @@ impl Timer {
     }
 
     fn assert_preset(&self, minutes: &str, left: &str) {
+        assert!(!self.snapshot.active);
         assert_eq!(self.text("left"), left);
         assert_eq!(self.text("preset_val"), format!("{minutes}m"));
         assert_eq!(self.text("sub"), format!("{minutes} 分钟预设"));
@@ -234,7 +235,8 @@ fn discovery_initial_layout_and_migration() {
     assert_eq!(spec.id, "timer");
     assert_eq!(spec.name, "计时器");
     assert_eq!(spec.api, 1);
-    assert_eq!(spec.author.as_deref(), Some("Island"));
+    assert_eq!(spec.min_host.as_deref(), Some("0.4.2"));
+    assert_eq!(spec.author.as_deref(), Some("NodeLane"));
     assert_eq!(
         spec.description.as_deref(),
         Some("常驻倒计时、预设切换、快捷加时与到期提醒")
@@ -468,6 +470,43 @@ fn a_large_finite_step_still_allows_a_one_second_tick() {
 }
 
 #[test]
+fn on_demand_countdown_stays_in_the_dock_and_pause_keeps_the_user_expansion() {
+    let (_files, mut host) = open("[plugins.timer.channels.timer]\nresident = 'on_demand'");
+    let mut dock = Arbiter::default();
+    let now = Duration::ZERO;
+    dock.configure("timer".into(), host.plugins()[0].policy.clone(), now);
+    let initial = next_timer(&host);
+    let id = initial.snapshot.id.clone();
+    dock.command(HostCommand::Upsert(initial.snapshot.clone()), now);
+    assert!(dock.decision().dock.is_empty());
+    dock.click_idle(now);
+    dock.click_activity(&id, now);
+    initial.click(&host, "start");
+    let running = next_timer(&host);
+    dock.command(HostCommand::Upsert(running.snapshot.clone()), now);
+    assert_eq!(dock.decision().expanded, Some(Owner::Activity(id.clone())));
+    dock.close(now);
+    dock.dock_hover(false, now);
+    let later = now + ON_DEMAND_LEAVE_DELAY;
+    dock.expire(later);
+    assert_eq!(dock.decision().dock, [Owner::Activity(id.clone())]);
+    assert_eq!(dock.next_deadline(), None);
+
+    dock.dock_hover(true, later);
+    dock.click_activity(&id, later);
+    running.click(&host, "pause");
+    let paused = wait_timer(&host, "pause", |t| t.text("sub") == "已暂停");
+    assert!(!paused.snapshot.active);
+    dock.command(HostCommand::Upsert(paused.snapshot), later);
+    assert_eq!(dock.decision().expanded, Some(Owner::Activity(id)));
+    assert_eq!(dock.next_deadline(), None);
+    dock.dock_hover(false, later);
+    dock.expire(later + ON_DEMAND_LEAVE_DELAY);
+    assert!(dock.decision().dock.is_empty());
+    assert_eq!(host.unload("timer"), UnloadResult::Exited);
+}
+
+#[test]
 fn running_timer_keeps_ticking_through_a_settings_change() {
     let (_files, mut host) = open("minutes = 1\nstep_seconds = 7\naccent = '#64D2FF'");
     next_timer(&host).click(&host, "start");
@@ -486,6 +525,7 @@ fn running_timer_keeps_ticking_through_a_settings_change() {
     let fixed = wait_timer(&host, "updated running Activity", |t| {
         button_label(&t.layout, "add") == "+8 秒"
     });
+    assert!(fixed.snapshot.active);
     assert_eq!(fixed.text("sub"), "正在倒计时");
     assert_eq!(fixed.text("preset_val"), "1m");
     assert!(fixed.text("left") <= running.text("left"));
@@ -557,6 +597,7 @@ fn running_timer_pauses_resumes_adds_and_resets() {
     assert_eq!(ring(&updated.layout), ring(&topped_up.layout));
     updated.click(&host, "resume");
     let resumed = next_timer(&host);
+    assert!(resumed.snapshot.active);
     assert_eq!(resumed.text("sub"), "正在倒计时");
     assert!(resumed.text("left") <= topped_up.text("left"));
     let tick = wait_timer(&host, "decrement after resume", |t| {
@@ -604,6 +645,7 @@ fn wait_done(host: &PluginHost) -> Box<AlertSnapshot> {
             HostCommand::Upsert(snapshot) => {
                 let timer = Timer::new(snapshot);
                 if timer.text("sub") == "正在倒计时" {
+                    assert!(timer.snapshot.active);
                     assert_eq!(button_label(&timer.layout, "pause"), "暂停");
                 } else {
                     timer.assert_preset("0.05", "00:03");

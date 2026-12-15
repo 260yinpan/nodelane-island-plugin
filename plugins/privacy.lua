@@ -3,8 +3,8 @@
 @id          privacy
 @name        隐私指示
 @description 麦克风与摄像头实时占用隐私指示
-@version     0.1.2
-@author      Island
+@version     0.1.3
+@author      NodeLane
 @api         1
 @icon        privacy.store/icon.png
 ==/IslandPlugin==

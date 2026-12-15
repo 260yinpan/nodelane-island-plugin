@@ -1,5 +1,5 @@
-//! 站内请求在工作线程上串行复用 WinHTTP。只有用户主动授权才创建登录页。
-use super::{CLOSED, READY, session, site, transport};
+//! 站内请求在工作线程上串行复用 libcurl。只有用户主动授权才创建登录页。
+use super::{CLOSED, READY, session, transport};
 #[path = "login.rs"]
 mod login;
 #[cfg(test)]
@@ -92,7 +92,7 @@ impl Bridge {
         client: &mut transport::Client,
         saved: &mut Option<session::Grant>,
     ) {
-        let (cancel, pending) = transport::channel();
+        let (cancel, pending) = client.channel();
         {
             let mut state = self.state.lock().unwrap();
             if state.stop || state.serial != serial {
@@ -104,16 +104,34 @@ impl Bridge {
             *client = transport::Client::default();
             *saved = None;
             session::clear(profile)
-                .map(|_| "{}".into())
+                .map(|_| ("{}".into(), None))
                 .map_err(|err| (err, None))
         } else {
-            fetch(profile, kind, client, &pending, saved)
+            let grant = match saved {
+                Some(grant) => Ok(grant),
+                None => session::load(profile).map(|grant| saved.insert(grant)),
+            };
+            grant
+                .map_err(|err| (err, None))
+                .and_then(|g| client.send(kind, g, &pending))
         };
         let mut state = self.state.lock().unwrap();
         if state.stop || state.serial != serial {
             return;
         }
         state.cancel = None;
+        // 只有未取消的当前请求可以提交会话变化；持久化失败时仍保留上次可用的值。
+        let result = result.and_then(|(body, cookies)| {
+            if let (Some(grant), Some(cookies)) = (saved.as_mut(), cookies)
+                && cookies != grant.cookies
+            {
+                grant
+                    .save_with(profile, &cookies)
+                    .map_err(|err| (err, None))?;
+                grant.cookies = cookies;
+            }
+            Ok(body)
+        });
         if let Err((reason @ ("expired" | "blocked"), _)) = result
             && saved.is_some()
         {
@@ -124,24 +142,6 @@ impl Bridge {
         drop(state);
         (self.notify)(READY);
     }
-}
-
-fn fetch(
-    profile: &str,
-    kind: &str,
-    client: &mut transport::Client,
-    pending: &transport::Pending,
-    saved: &mut Option<session::Grant>,
-) -> Reply {
-    let grant = match saved {
-        Some(auth) => auth,
-        None => saved.insert(session::load(profile).map_err(|err| (err, None))?),
-    };
-    let value = grant.header().map_err(|err| (err, None))?;
-    let body = client.get(kind, value, pending)?;
-    site::parse(kind, &body)
-        .map(|result| result.to_string())
-        .map_err(|err| (err, None))
 }
 
 pub struct Worker {

@@ -3,8 +3,8 @@
 @id          weather
 @name        天气
 @description 通过电脑定位或手动选城，查看天气、体感、逐时和未来 6 天的气温与降水预报
-@version     0.1.5
-@author      Island
+@version     0.1.6
+@author      NodeLane
 @api         1
 @min_host    0.4.2
 @icon        weather.store/icon.png
@@ -64,6 +64,8 @@ local function moon(g, x, y, r)
     g:fill(points, { color = ice })
 end
 
+-- 图标共用 64×64 坐标系，同一云底高度只需一支渐变画刷。
+local cloud_brushes = {}
 local function icon(kind, day, size, key)
     return ui.canvas(64, 64, function(g)
         if kind == "clear" or kind == "cloud" then
@@ -84,7 +86,8 @@ local function icon(kind, day, size, key)
             if kind == "clear" then return end
         end
         local y = kind == "cloud" and 46 or kind == "overcast" and 42 or 36
-        local cloud = g:linear_gradient(0, 8, 0, y + 8, {{0, color.primary}, {1, "#B4CFE5"}})
+        local cloud = cloud_brushes[y] or g:linear_gradient(0, 8, 0, y + 8, {{0, color.primary}, {1, "#B4CFE5"}})
+        cloud_brushes[y] = cloud
         disc(g, 18, y - 3, 12, cloud)
         disc(g, 34, y - 10, 17, cloud)
         disc(g, 49, y - 2, 11, cloud)
@@ -112,7 +115,10 @@ local skies = {
     snow = { "#36668B", "#ABD4E6", "#182D4E", "#55749E" },
 }
 
+-- 只保留当前天色，切换预报和详情时复用同一组画布与渐变。
+local sky_kind, sky_day, background
 local function backdrop(kind, day)
+    if sky_kind == kind and sky_day == day then return background end
     local clear, snow, rain = kind == "clear", kind == "snow", kind == "rain" or kind == "storm"
     local palette = skies[kind] or skies.overcast
     local zenith, horizon = palette[day and 1 or 3], palette[day and 2 or 4]
@@ -144,19 +150,19 @@ local function backdrop(kind, day)
         g:fill({{0, 162}, {73, 197}, {133, 188}, {212, 212}, {283, 177}, {370, 194}, {480, 159},
             {480, 260}, {0, 260}}, { color = "#081B324D" })
     end, { key = "horizon" })
+    -- 径向渐变在半径外已完全透明，不再给每团云单独裁圆。
+    local function haze(g, x, y, r, tint)
+        g:rect(x - r, y - r, r * 2, r * 2, { color = g:radial_gradient(x, y, r, {{0, tint}, {1, "#00000000"}}) })
+    end
     local clouds = ui.canvas(480, 260, function(g)
         local tint = clear and "#F4FBFF30" or rain and "#09183199" or "#E7F1FF61"
         for i = 1, clear and 5 or 9 do
             local x, y, r = 72 + random(336), random(158), 32 + random(34)
             for j = -1, 1 do
                 local cx, cy, radius = x + j * 35, y + math.abs(j) * 18, r - math.abs(j) * 16
-                local function plume(left)
-                    disc(g, left, cy, radius, g:radial_gradient(left, cy, radius,
-                        {{0, tint}, {1, "#00000000"}}))
-                end
-                plume(cx)
-                if cx < radius then plume(cx + 480) end
-                if cx + radius > 480 then plume(cx - 480) end
+                haze(g, cx, cy, radius, tint)
+                if cx < radius then haze(g, cx + 480, cy, radius, tint) end
+                if cx + radius > 480 then haze(g, cx - 480, cy, radius, tint) end
             end
         end
     end, { key = "clouds", scroll = { axis = "x", period_ms = rain and 16000 or 36000 } })
@@ -176,7 +182,7 @@ local function backdrop(kind, day)
         else
             for i = 1, 8 do
                 local x, y, r = 55 + random(370), random(180), 28 + random(27)
-                disc(g, x, y, r, g:radial_gradient(x, y, r, {{0, "#C9E6FF33"}, {1, "#C9E6FF00"}}))
+                haze(g, x, y, r, "#C9E6FF33")
             end
             if kind == "fog" then
                 for i = 1, 14 do g:rect(random(300), random(200), 180, 3 + random(10),
@@ -193,7 +199,8 @@ local function backdrop(kind, day)
         g:rect(0, 0, 480, 260, { color = g:linear_gradient(0, 0, 480, 0,
             {{0, "#0007176B"}, {0.30, "#00071740"}, {0.46, "#00071724"}, {0.66, "#00071740"}, {1, "#00071766"}}) })
     end, { key = "shade" })
-    return ui.zstack { sky, clouds, air, shade }
+    sky_kind, sky_day, background = kind, day, ui.zstack { sky, clouds, air, shade }
+    return background
 end
 
 local function number(x, low, high)
@@ -439,8 +446,8 @@ local function view(s)
     if warning then reading = ui.hstack { spacing = gap.inline, reading, warning } end
     return {
         compact = { leading = small, trailing = reading }, minimal = small,
-        expanded = { size = "xl", leading = sky(56), bottom = s.expanded and pages(s) or nil,
-            background = s.expanded and backdrop(d and d.kind or "unknown", d and d.day) or nil,
+        expanded = { size = "xl", leading = sky(56), bottom = pages(s),
+            background = backdrop(d and d.kind or "unknown", d and d.day or false),
             center = ui.vstack { spacing = gap.title, align = "start",
                 ui.hstack { spacing = gap.columns,
                     ui.text(title, { key = "title", style = "title" }),
@@ -469,7 +476,7 @@ island.preview(function(r)
         temperature_2m_min = {18, 19, 20, 21, 23, 22, 20}, temperature_2m_max = {27, 25, 28, 30, 31, 29, 26},
         weather_code = {80, 61, 2, 0, 1, 95, 80}, precipitation_probability_max = {90, 75, 30, 5, 15, 80, 60},
     }
-    return { accent = sky_blue, view = view { cities = {{ name = "杭州" }}, index = 1, expanded = true,
+    return { accent = sky_blue, view = view { cities = {{ name = "杭州" }}, index = 1,
         data = decode { current = current, hourly = hourly, daily = daily } } }
 end)
 
@@ -572,16 +579,17 @@ end
 
 act = island.activity {
     id = "forecast", channel = "forecast", accent = sky_blue, view = view,
-    state = { cities = cities(island.settings.cities), index = 1, revision = 0, group_start = 1, expanded = false },
+    state = { cities = cities(island.settings.cities), index = 1, revision = 0, group_start = 1 },
 }
 island.on("settings", function(settings) apply(settings.cities) end)
 island.on("presentation", function(id, mode)
     if id ~= "forecast" then return end
     visible = mode
     if not visible then stop() end
-    if act.state.expanded ~= (mode == "expanded") or not visible and act.state.loading then
-        act:set { expanded = mode == "expanded", loading = visible and act.state.loading or false,
-            details = false, daily = false, group_start = 1 }
+    -- 展开体随预报一起发布，滚动画布由宿主按可见性推进；收起仅在需要复位时重发。
+    local s = act.state
+    if mode ~= "expanded" and (s.details or s.daily or s.group_start ~= 1 or not visible and s.loading) then
+        act:set { loading = visible and s.loading or false, details = false, daily = false, group_start = 1 }
     end
     refresh()
 end)

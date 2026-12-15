@@ -1,5 +1,5 @@
 #[allow(dead_code, reason = "复用 Lua 5.1 参数、结果和宿主 ABI 校验")]
-#[path = "../../island-http/src/lua.rs"]
+#[path = "../../lua.rs"]
 mod lua;
 
 use crate::{

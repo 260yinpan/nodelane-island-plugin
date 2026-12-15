@@ -1,11 +1,6 @@
 //! 仅在用户发起登录并同步后，从专属官网窗口识别登录结果。
-use super::{Bridge, session, site, wake};
-use std::{
-    cell::{Cell, RefCell},
-    path::Path,
-    rc::Rc,
-    sync::mpsc,
-};
+use super::{Bridge, session, wake};
+use std::{cell::Cell, path::Path, rc::Rc, sync::mpsc};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::{
     Win32::{
@@ -14,16 +9,13 @@ use windows::{
             WPARAM,
         },
         System::{
-            Com::{CoTaskMemFree, IStream},
+            Com::CoTaskMemFree,
             LibraryLoader::GetModuleHandleW,
             Threading::{
                 GetCurrentThreadId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
             },
         },
-        UI::{
-            Shell::{IStream_Read, IStream_Size},
-            WindowsAndMessaging::*,
-        },
+        UI::WindowsAndMessaging::*,
     },
     core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result as WinResult, w},
 };
@@ -202,12 +194,11 @@ impl Drop for BrowserExit {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Login {
-    Waiting,
-    SignedIn,
-    Saving,
-    Failed,
+#[derive(Default)]
+struct Login {
+    navigation: Cell<u64>,
+    signed_in: Cell<bool>,
+    completed: Cell<Option<Approval>>,
 }
 
 pub(super) struct Page {
@@ -215,8 +206,7 @@ pub(super) struct Page {
     frame: Frame,
     _env: ICoreWebView2Environment,
     _exit: BrowserExit,
-    login: Rc<Cell<Login>>,
-    completed: Rc<RefCell<Option<Approval>>>,
+    login: Rc<Login>,
 }
 
 impl Page {
@@ -235,8 +225,7 @@ impl Page {
         // SAFETY: 专属 STA 的控制器在窗口策略及用户目录验证通过前不显示、不导航。
         unsafe {
             let core = view.0.CoreWebView2()?;
-            restrict(&env, &core)?;
-            let login = detect_login(&core)?;
+            let login = configure(&env, &core)?;
             let mut pid = 0;
             core.BrowserProcessId(&mut pid)?;
             let exit = BrowserExit(OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?);
@@ -257,7 +246,6 @@ impl Page {
                 _env: env,
                 _exit: exit,
                 login,
-                completed: Rc::default(),
             })
         }
     }
@@ -269,47 +257,52 @@ impl Page {
         if RESIZED.take() && self.view.resize(&self.frame).is_err() {
             return Some(Err("unavailable"));
         }
-        // 只认首次成功，页面接连跳转时也只发起一次保存。
-        match self.login.get() {
-            Login::Waiting => None,
-            Login::Failed => Some(Err("unavailable")),
-            Login::SignedIn => {
-                self.login.set(Login::Saving);
-                self.confirm().err().map(|_| Err("unavailable"))
-            }
-            Login::Saving => self.completed.borrow_mut().take(),
+        // 每个顶层文档只在 DOM 就绪后确认一次。
+        if self.login.signed_in.take() && self.confirm().is_err() {
+            return Some(Err("unavailable"));
         }
+        self.login.completed.take()
     }
 
     fn confirm(&self) -> WinResult<()> {
-        let completed = self.completed.clone();
+        let login = self.login.clone();
+        let id = login.navigation.get();
+        // SAFETY: 只在专属窗口仍处于官网时读取本次登录的 UA，关窗后的请求无须创建 WebView。
+        let (manager, agent) = unsafe {
+            let core = self.view.0.CoreWebView2()?;
+            let mut text = PWSTR::null();
+            core.Source(&mut text)?;
+            if !navigation(&take_pwstr(text)) {
+                return Err(E_ACCESSDENIED.into());
+            }
+            core.Settings()?
+                .cast::<ICoreWebView2Settings2>()?
+                .UserAgent(&mut text)?;
+            let agent = take_pwstr(text);
+            (core.cast::<ICoreWebView2_2>()?.CookieManager()?, agent)
+        };
         let handler = GetCookiesCompletedHandler::create(Box::new(move |status, list| {
+            if login.navigation.get() != id {
+                return Ok(());
+            }
             let result = match (status, list) {
-                (Ok(()), Some(list)) => authorized(&list).map_err(|_| "unavailable"),
+                (Ok(()), Some(list)) => authorized(&list, &agent).map_err(|_| "unavailable"),
                 _ => Err("unavailable"),
             };
-            *completed.borrow_mut() = Some(result);
+            login.completed.set(Some(result));
             // SAFETY: 只唤醒同一登录窗口的 STA，由外层消息泵复核当前代次及用户意图。
             wake(unsafe { GetCurrentThreadId() });
             Ok(())
         }));
-        // SAFETY: 仅在本人登录的页面已识别后，复核当前窗口仍处于官网。
-        unsafe {
-            let core = self.view.0.CoreWebView2()?;
-            let mut source = PWSTR::null();
-            core.Source(&mut source)?;
-            if !navigation(&take_pwstr(source)) {
-                return Err(E_ACCESSDENIED.into());
-            }
-            core.cast::<ICoreWebView2_2>()?
-                .CookieManager()?
-                .GetCookies(w!("https://www.nodeseek.com/"), &handler)
-        }
+        // SAFETY: 只请求官网根路径可用的 Cookie，回调在所属 STA 中完成。
+        unsafe { manager.GetCookies(w!("https://www.nodeseek.com/"), &handler) }
     }
 }
 
-fn authorized(list: &ICoreWebView2CookieList) -> WinResult<session::Grant> {
+fn authorized(list: &ICoreWebView2CookieList, agent: &str) -> WinResult<session::Grant> {
     let mut count = 0;
+    let mut selected = None;
+    let mut cookies = session::Cookies::default();
     // SAFETY: WebView2 回调只在创建该专属登录窗口的 STA 上执行，临时字符串按约定释放。
     unsafe {
         list.Count(&mut count)?;
@@ -318,9 +311,6 @@ fn authorized(list: &ICoreWebView2CookieList) -> WinResult<session::Grant> {
             let mut text = PWSTR::null();
             item.Name(&mut text)?;
             let name = take_pwstr(text);
-            if !matches!(name.as_str(), "session" | "token") {
-                continue;
-            }
             item.Domain(&mut text)?;
             let domain = take_pwstr(text);
             item.Path(&mut text)?;
@@ -346,17 +336,27 @@ fn authorized(list: &ICoreWebView2CookieList) -> WinResult<session::Grant> {
                 continue;
             }
             let value = std::slice::from_raw_parts_mut(text.0, text.len());
-            let grant = session::Grant::new(&name, value, end as u64);
+            let grant = if matches!(name.as_str(), "session" | "token") {
+                session::Grant::new(&name, value, end as u64, agent).ok()
+            } else {
+                cookies.browser(&domain, &name, value, end as u64);
+                None
+            };
             for ch in value {
                 std::ptr::write_volatile(ch, 0);
             }
             CoTaskMemFree(Some(text.0.cast()));
-            if let Ok(grant) = grant {
-                return Ok(grant);
+            // 多份有效授权可能属于不同账号，不能依赖浏览器返回顺序选择。
+            if let Some(grant) = grant
+                && selected.replace(grant).is_some()
+            {
+                return Err(E_ACCESSDENIED.into());
             }
         }
     }
-    Err(E_ACCESSDENIED.into())
+    let mut grant = selected.ok_or(E_ACCESSDENIED)?;
+    grant.cookies = cookies;
+    Ok(grant)
 }
 
 fn navigation(uri: &str) -> bool {
@@ -371,75 +371,84 @@ fn resource(uri: &str) -> bool {
         || uri.starts_with("https://brunhild.challenges.cloudflare.com/")
 }
 
-fn signed_in(stream: Option<IStream>) -> WinResult<bool> {
-    let stream = stream.ok_or(E_FAIL)?;
-    // SAFETY: 与站内同步共用响应上限，缓冲区覆盖本次同步读取的全部字节。
-    unsafe {
-        let size = IStream_Size(&stream)?;
-        if size == 0 || size > site::LIMIT as u64 {
-            return Err(E_FAIL.into());
-        }
-        let mut body = vec![0; size as usize];
-        IStream_Read(&stream, body.as_mut_ptr().cast(), size as u32)?;
-        Ok(site::parse("profile", &body).is_ok())
-    }
-}
+// Service Worker 接管导航时没有顶层响应回调。官网初始化会移除 temp-script，
+// 因此在文档创建时观察它；只留下本页是否有本人资料，不保留配置或表单内容。
+const OBSERVE: PCWSTR = w!(r#"(() => {
+    if (self !== top || location.origin !== 'https://www.nodeseek.com') return;
+    const observer = new MutationObserver(() => {
+        const raw = document.querySelector('script#temp-script')?.textContent;
+        if (!raw) return;
+        if (raw.length > 1048576) return observer.disconnect();
+        try {
+            const bytes = Uint8Array.from(atob(raw), c => c.charCodeAt(0));
+            const u = JSON.parse(new TextDecoder('utf-8', {fatal: true}).decode(bytes)).user;
+            // 脚本可能分段到达，读到完整配置后才停止观察。
+            observer.disconnect();
+            window.__islandSignedIn = ['number', 'string'].includes(typeof u?.member_id)
+                && /^[1-9]\d{0,19}$/.test(u.member_id)
+                && typeof u.member_name === 'string' && !!u.member_name.trim();
+        } catch {}
+    });
+    observer.observe(document, {childList: true, characterData: true, subtree: true});
+    document.addEventListener('DOMContentLoaded', () => observer.disconnect(), {once: true});
+})()"#);
 
-fn detect_login(web: &ICoreWebView2) -> WinResult<Rc<Cell<Login>>> {
-    let login = Rc::new(Cell::new(Login::Waiting));
-    let state = login.clone();
-    // 官网初始化后会移除 temp-script。直接复用同步时的本人资料解析，不读表单，也不另发请求。
-    // SAFETY: 只在所属 STA 读取当前官网顶层文档的响应流，回调的状态不跨窗口复用。
+fn detect_login(web: &ICoreWebView2, state: Rc<Login>) -> WinResult<()> {
+    let (tx, rx) = mpsc::channel();
+    // SAFETY: 首次导航前在当前 STA 完成注册；回调只读顶层页面的布尔结果。
     unsafe {
-        web.cast::<ICoreWebView2_2>()?
-            .add_WebResourceResponseReceived(
-                &WebResourceResponseReceivedEventHandler::create(Box::new(move |_, args| {
-                    let Some(args) = args else { return Ok(()) };
-                    let request = args.Request()?;
-                    let mut text = PWSTR::null();
-                    request.Uri(&mut text)?;
-                    if !navigation(&take_pwstr(text)) {
-                        return Ok(());
-                    }
-                    request
-                        .Headers()?
-                        .GetHeader(w!("Sec-Fetch-Dest"), &mut text)?;
-                    if take_pwstr(text) != "document" {
-                        return Ok(());
-                    }
-                    let response = args.Response()?;
-                    let mut status = 0;
-                    response.StatusCode(&mut status)?;
-                    if status != 200 {
-                        return Ok(());
-                    }
-                    let ready = state.clone();
-                    let handler = WebResourceResponseViewGetContentCompletedHandler::create(
-                        Box::new(move |result, stream| {
-                            // 游客和验证页继续等待；文档读取失败须结束本次尝试，让用户能重试。
-                            if matches!(ready.get(), Login::Waiting) {
-                                ready.set(match result.and_then(|_| signed_in(stream)) {
-                                    Ok(false) => return Ok(()),
-                                    Ok(true) => Login::SignedIn,
-                                    Err(_) => Login::Failed,
-                                });
-                                wake(GetCurrentThreadId());
-                            }
-                            Ok(())
-                        }),
-                    );
-                    if response.GetContent(&handler).is_err()
-                        && matches!(state.get(), Login::Waiting)
-                    {
-                        state.set(Login::Failed);
-                        wake(GetCurrentThreadId());
-                    }
+        web.AddScriptToExecuteOnDocumentCreated(
+            OBSERVE,
+            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                move |result, _| {
+                    let _ = tx.send(result);
                     Ok(())
-                })),
-                &mut 0,
-            )?;
+                },
+            )),
+        )?;
+        wait_with_pump(rx).map_err(|_| E_FAIL)??;
+        web.cast::<ICoreWebView2_2>()?.add_DOMContentLoaded(
+            &DOMContentLoadedEventHandler::create(Box::new(move |web, args| {
+                let (Some(web), Some(args)) = (web, args) else {
+                    return Ok(());
+                };
+                let mut id = 0;
+                args.NavigationId(&mut id)?;
+                if state.navigation.get() != id {
+                    return Ok(());
+                }
+                let mut text = PWSTR::null();
+                web.Source(&mut text)?;
+                if !navigation(&take_pwstr(text)) {
+                    return Ok(());
+                }
+                let ready = state.clone();
+                let handler =
+                    ExecuteScriptCompletedHandler::create(Box::new(move |result, value| {
+                        if ready.navigation.get() == id {
+                            match result {
+                                Ok(()) if value == "true" => ready.signed_in.set(true),
+                                Ok(()) => return Ok(()),
+                                Err(_) => ready.completed.set(Some(Err("unavailable"))),
+                            }
+                            wake(GetCurrentThreadId());
+                        }
+                        Ok(())
+                    }));
+                if web
+                    .ExecuteScript(w!("window.__islandSignedIn === true"), &handler)
+                    .is_err()
+                    && state.navigation.get() == id
+                {
+                    state.completed.set(Some(Err("unavailable")));
+                    wake(GetCurrentThreadId());
+                }
+                Ok(())
+            })),
+            &mut 0,
+        )?;
     }
-    Ok(login)
+    Ok(())
 }
 
 #[test]
@@ -470,7 +479,157 @@ fn only_official_pages_can_request_authorization() {
     }
 }
 
-fn restrict(env: &ICoreWebView2Environment, web: &ICoreWebView2) -> WinResult<()> {
+#[test]
+#[ignore = "需要 WebView2 运行时；用内存响应模拟官网，不访问网络或实际账号"]
+fn login_survives_the_site_removing_its_boot_script() -> WinResult<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use windows::Win32::{
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+        UI::Shell::SHCreateMemStream,
+    };
+    let dir = std::env::temp_dir().join(format!("ns-{:?}", windows::core::GUID::new()?));
+    // SAFETY: 本线程独占测试 STA。响应在导航前全部拦截，退出时等专属进程释放临时目录。
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let env = environment(&dir)?;
+        let frame = Frame::new()?;
+        let view = View::create(&env, frame.window)?;
+        let core = view.0.CoreWebView2()?;
+        let mut pid = 0;
+        core.BrowserProcessId(&mut pid)?;
+        let exit = BrowserExit(OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?);
+        let login = configure(&env, &core)?;
+        let cookies = core.cast::<ICoreWebView2_2>()?.CookieManager()?;
+        let add = |name| -> WinResult<()> {
+            let cookie = cookies.CreateCookie(
+                name,
+                w!("synthetic-only"),
+                w!("www.nodeseek.com"),
+                w!("/"),
+            )?;
+            cookie.SetExpires(4102444800.)?;
+            cookies.AddOrUpdateCookie(&cookie)
+        };
+        add(w!("session"))?;
+        add(w!("colorscheme"))?;
+        add(w!("sortBy"))?;
+        let responses = env.clone();
+        let mut page = Page {
+            view,
+            frame,
+            _env: env,
+            _exit: exit,
+            login,
+        };
+        core.add_WebResourceRequested(
+            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
+                let args = args.ok_or(E_FAIL)?;
+                let mut uri = PWSTR::null();
+                args.Request()?.Uri(&mut uri)?;
+                let config = if take_pwstr(uri) == ORIGIN {
+                    r#"{"user":{"member_id":7,"member_name":"demo"}}"#
+                } else {
+                    r#"{"user":null}"#
+                };
+                let data = STANDARD.encode(config);
+                // 首段能解码但尚未构成完整 JSON，第二段追加到原文本节点，随后立即移除。
+                let html = format!(
+                    r#"<script id="temp-script" type="data">{}</script>
+                    <script>queueMicrotask(() => {{
+                        const t = document.querySelector('#temp-script');
+                        t.firstChild.appendData('{}');
+                        queueMicrotask(() => t.remove());
+                    }})</script>"#,
+                    &data[..8],
+                    &data[8..]
+                );
+                let stream = SHCreateMemStream(Some(html.as_bytes())).ok_or(E_FAIL)?;
+                args.SetResponse(&responses.CreateWebResourceResponse(
+                    &stream,
+                    200,
+                    w!("OK"),
+                    w!("Content-Type: text/html"),
+                )?)
+            })),
+            &mut 0,
+        )?;
+        // 首次识别成功后立刻切回游客页，之前在途或已完成的授权都不能让新页关窗。
+        let guest = "https://www.nodeseek.com/signIn.html";
+        for (url, expected) in [
+            (guest, false),
+            (ORIGIN, true),
+            (guest, false),
+            (ORIGIN, true),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let mut token = 0;
+            core.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |web, _| {
+                    let tx = tx.clone();
+                    web.ok_or(E_FAIL)?.ExecuteScript(
+                        w!("!document.querySelector('#temp-script')"),
+                        &ExecuteScriptCompletedHandler::create(Box::new(move |status, value| {
+                            let _ = tx.send(status.is_ok() && value == "true");
+                            Ok(())
+                        })),
+                    )
+                })),
+                &mut token,
+            )?;
+            core.Navigate(&HSTRING::from(url))?;
+            assert!(wait_with_pump(rx).unwrap());
+            core.remove_NavigationCompleted(token)?;
+            assert_eq!(page.login.signed_in.get(), expected);
+            assert!(page.poll().is_none());
+        }
+        let finish = |page: &mut Page| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(result) = page.poll() {
+                    return result;
+                }
+                assert!(std::time::Instant::now() < end, "授权回调未完成");
+                let mut msg = MSG::default();
+                if PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                } else {
+                    MsgWaitForMultipleObjects(None, false, 5000, QS_ALLINPUT);
+                }
+            }
+        };
+        let grant = finish(&mut page).unwrap();
+        assert_eq!(grant.headers().unwrap().0, "session=synthetic-only");
+        assert_eq!(grant.cookies.lines().count(), 1);
+        assert!(
+            grant
+                .cookies
+                .lines()
+                .next()
+                .unwrap()
+                .contains("\tcolorscheme\t")
+        );
+        add(w!("token"))?;
+        page.confirm()?;
+        assert_eq!(finish(&mut page).err(), Some("unavailable"));
+        let window = page.frame.window;
+        drop((cookies, core, page));
+        assert!(!IsWindow(Some(window)).as_bool());
+        let id = format!("v2:{:?}", windows::core::GUID::new()?);
+        grant.save(&id).unwrap();
+        let restored = session::load(&id);
+        session::clear(&id).unwrap();
+        let restored = restored.unwrap();
+        assert_eq!(restored.headers(), grant.headers());
+        assert!(restored.cookies == grant.cookies);
+        CoUninitialize();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+    Ok(())
+}
+
+fn configure(env: &ICoreWebView2Environment, web: &ICoreWebView2) -> WinResult<Rc<Login>> {
+    let login = Rc::<Login>::default();
     let mut token = 0;
     // SAFETY: 仅在当前 STA 注册处理器，处理器随本控制器 Close 解除，不持有控制器强引用。
     unsafe {
@@ -487,12 +646,21 @@ fn restrict(env: &ICoreWebView2Environment, web: &ICoreWebView2) -> WinResult<()
         privacy.SetIsPasswordAutosaveEnabled(false)?;
         privacy.SetIsGeneralAutofillEnabled(false)?;
 
+        let current = login.clone();
         web.add_NavigationStarting(
             &NavigationStartingEventHandler::create(Box::new(move |_, args| {
                 if let Some(args) = args {
                     let mut value = PWSTR::null();
                     let allow = args.Uri(&mut value).is_ok() && navigation(&take_pwstr(value));
                     args.SetCancel(!allow)?;
+                    if allow {
+                        // 导航可以交错完成。丢弃旧文档的检测和授权，异步回调也须核对导航编号。
+                        let mut id = 0;
+                        args.NavigationId(&mut id)?;
+                        current.navigation.set(id);
+                        current.signed_in.set(false);
+                        current.completed.set(None);
+                    }
                 }
                 Ok(())
             })),
@@ -589,5 +757,6 @@ fn restrict(env: &ICoreWebView2Environment, web: &ICoreWebView2) -> WinResult<()
             &mut token,
         )?;
     }
-    Ok(())
+    detect_login(web, login.clone())?;
+    Ok(login)
 }

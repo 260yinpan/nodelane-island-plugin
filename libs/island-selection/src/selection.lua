@@ -63,7 +63,8 @@ end
 
 function selection.read(token, callback, cursor)
   if type(callback) ~= "function" then error("expected a selection read callback", 2) end
-  if pending or selection.current(token) == false or not native.request(worker, token, cursor) then
+  -- Lua 只认已发布的令牌，原生层在受理请求时一并核对前台和令牌。
+  if pending or not current or token ~= current or not native.request(worker, token, cursor) then
     return nil, "unavailable"
   end
   local function stop()

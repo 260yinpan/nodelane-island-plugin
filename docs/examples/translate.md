@@ -32,6 +32,6 @@ Google 只连接 `translate.googleapis.com`，参考社区公开的[网页端点
 
 ## 调试
 
-需使用 Island 0.3.0 或更高版本。按[随包模块](../modules/index.md)装配 `island/selection.dll`、`island/clipboard.dll`、`island/http.dll`、`island/json.dll` 和 `island/utf8.dll`。在插件仓库 `qa/host` 目录运行 `cargo test --locked --test plugin_translate` 可离线回放分段选区、响应、原文与译文切换、续译、复制、取消和卸载。用例使用合成数据与内存剪贴板，无需密钥。
+需使用 NodeLane Island 0.4.2 或更高版本。按[随包模块](../modules/index.md)装配 `island/selection.dll`、`island/clipboard.dll`、`island/json.dll` 和 `island/utf8.dll`。在插件仓库 `qa/host` 目录运行 `cargo test --locked --test plugin_translate` 可离线回放分段选区、响应、原文与译文切换、续译、复制、取消和卸载。用例使用合成数据与内存剪贴板，无需密钥。
 
-[发行插件](plugins.md) · [HTTP 请求](../modules/http.md)
+[发行插件](plugins.md) · [HTTP 与 JSON](../modules/http.md)

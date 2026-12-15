@@ -23,7 +23,7 @@ cl /nologo /utf-8 /W4 /LD /MD /I..\..\..\..\island\sdk\include counter.c /link /
 点「+1」观察读数变化。沿着 `init.lua` 和 `counter.c` 检查三件事：
 
 1. `island.native_api()` 和 `island.native_handle()` 提供接口表和代次句柄。访问 ABI 2 字段前检查 `abi_version >= 2` 和 `size >= sizeof(IslandApi)`。
-2. 工作线程只经 `IslandApi::post` 投递，不调用 Lua 或 FFI 回调。返回 0 只表示入队；满队列可丢弃旧事件。可靠取回结果的做法见 [HTTP 模块](../modules/http.md)。
+2. 工作线程只经 `IslandApi::post` 投递，不调用 Lua 或 FFI 回调。返回 0 只表示入队；满队列可丢弃旧事件。需要可靠取回的结果由模块保留，事件只负责唤醒插件线程。
 3. `unload` 时停止并回收工作线程。若插件线程需要阻塞等待，配对调用 `busy_begin` 和 `busy_end`。
 
 [可运行示例](index.md) · [随包模块](../modules/index.md)

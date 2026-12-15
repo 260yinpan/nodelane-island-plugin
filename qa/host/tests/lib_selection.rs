@@ -71,8 +71,7 @@ fn no_read_before_click_or_after_selection_change() {
           abort = function() dropped = dropped + 1 end,
           current = function(_, id) if not checking then return id == token end end,
           request = function(_, id, pos)
-            assert(id == token)
-            if pos and pos ~= cursor then return nil end
+            if id ~= token or pos and pos ~= cursor then return nil end
             cursor, reads = pos, reads + 1
             return true
           end,
@@ -93,6 +92,10 @@ fn no_read_before_click_or_after_selection_change() {
         end
         callbacks.changed()
         assert(current == "a" and s.current(current) and reads == 0 and not timer)
+        -- 原生已换选区、通知尚未领取时，新旧令牌都不能发起取词。
+        token = "b"
+        assert(not s.read("a", receive) and not s.read("b", receive) and reads == 0)
+        token = "a"
         local resumed = 0
         local function resume() resumed = resumed + 1 end
         checking = true

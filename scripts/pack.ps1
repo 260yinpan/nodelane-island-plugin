@@ -17,20 +17,19 @@ $stage = Join-Path $target ([guid]::NewGuid().ToString('N'))
 # 插件各自携带直接依赖的模块；其余模块供其他插件自行选用。
 $modules = [ordered]@{
     battery = @('power')
-    bilibili = @('http', 'bilibili')
+    bilibili = @('bilibili')
     devices = @('devices')
     media = @('media')
     network = @('network')
-    nodeseek = @('http', 'json', 'nodeseek')
+    nodeseek = @('json', 'nodeseek')
     privacy = @()
     qq = @()
     resources = @('resources')
     timer = @()
-    translate = @('clipboard', 'http', 'json', 'selection', 'utf8')
-    weather = @('http', 'json', 'location')
+    translate = @('clipboard', 'json', 'selection', 'utf8')
+    weather = @('json', 'location')
 }
 
-# 分批沿用原签名身份，避免更新后无法读取已保存的插件凭据。
 if (!$Only) { $Only = $modules.Keys }
 foreach ($id in $Only) {
     if ($id -cnotin $modules.Keys) { throw "未知插件：$id" }

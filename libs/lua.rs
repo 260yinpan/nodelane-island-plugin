@@ -1,4 +1,4 @@
-//! HTTP、进程和常驻监视器共用的 Lua 5.1 与 island.h 绑定。
+//! 原生模块共用的 Lua 5.1 与 island.h 绑定。
 
 use std::{
     ffi::{CStr, c_char, c_int, c_void},

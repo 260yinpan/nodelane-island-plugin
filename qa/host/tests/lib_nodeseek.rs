@@ -31,6 +31,8 @@ fn dll_validates_targets_and_releases_the_worker_on_close_and_unload() {
         assert(not ns.authorization())
         assert(ns.retry_after("123") == 123000 and not ns.retry_after("a\nb"))
         assert(not ns.request(id, "posts", function() end))
+        assert(not ns.request(id, "sign_random&other=1", function() end))
+        assert(not ns.open(id, "sign_fixed"))
         assert(not ns.open(id, "https://other.invalid/"))
         assert(not ns.open(id, "message", "42/redirect"))
         assert(not ns.open(id, "post", 3, -1))
@@ -41,10 +43,15 @@ fn dll_validates_targets_and_releases_the_worker_on_close_and_unload() {
         local json = assert(ns.posts("<rss><channel><item><title>test</title><link>https://www.nodeseek.com/post-3-1</link></item></channel></rss>"))
         assert(json:find("test", 1, true))
         assert(not ns.request(id, "not-a-source", function() end))
-        assert(ns.request(id, "profile", function(body, err)
-            assert(not body and err == "unauthorized" and not ns.is_open())
-            island.activity {id = "ready"}
-        end))
+        local kinds = {"counts", "attendance", "sign_fixed", "sign_random"}
+        local function check(i)
+            if not kinds[i] then island.activity {id = "ready"}; return end
+            assert(ns.request(id, kinds[i], function(body, err)
+                assert(not body and err == "unauthorized" and not ns.is_open())
+                check(i + 1)
+            end))
+        end
+        check(1)
     "#);
     let mut host = fixture.start();
     assert!(matches!(next(&host), HostCommand::Upsert(s) if s.id.id.as_ref() == "ready"));

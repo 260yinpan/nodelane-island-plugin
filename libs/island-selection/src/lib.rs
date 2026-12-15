@@ -1,7 +1,7 @@
 //! 选区变化只传令牌。插件明确请求时，才在同一 MTA 核对选区并取词。
 
 #[allow(dead_code, reason = "复用模块共用的 Lua 5.1 绑定和 ABI 2 校验")]
-#[path = "../../island-http/src/lua.rs"]
+#[path = "../../lua.rs"]
 mod lua;
 mod uia;
 mod watch;

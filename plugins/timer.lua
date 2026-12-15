@@ -3,9 +3,10 @@
 @id          timer
 @name        计时器
 @description 常驻倒计时、预设切换、快捷加时与到期提醒
-@version     0.1.2
-@author      Island
+@version     0.1.3
+@author      NodeLane
 @api         1
+@min_host    0.4.2
 @icon        timer.store/icon.png
 ==/IslandPlugin==
 
@@ -199,6 +200,7 @@ local function timer_view(s)
   local progress = s.total > 0 and 1 - s.left / s.total or 0
   local reset_disabled = at_preset(s)
   return {
+    active = running,
     compact = {
       leading = ui.symbol(icon, { key = "icon", color = cfg.accent }),
       trailing = ui.text(time, { key = "left", style = "metric",

@@ -183,7 +183,7 @@ impl Lua {
         }
         // SAFETY: native_handle returned a Lua number in the current frame.
         let handle = unsafe { lua_tonumber(self, -1) };
-        // As in island.http, IslandPlugin is an opaque uint64_t, passed back unchanged.
+        // IslandPlugin 是不透明的 uint64_t，投递时原样传回宿主。
         if handle.fract() != 0.0 || !(0.0..2.0_f64.powi(64)).contains(&handle) {
             return Err(ABI_ERROR);
         }

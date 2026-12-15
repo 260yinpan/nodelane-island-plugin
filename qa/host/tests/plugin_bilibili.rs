@@ -103,18 +103,9 @@ fn files(live: bool) -> Fixture {
     let f = Fixture::new();
     let module = f.dir.join("plugins/island");
     fs::create_dir(&module).unwrap();
-    fs::copy(
-        "../../plugins/bilibili.lua",
-        f.dir.join("plugins/bilibili.lua"),
-    )
-    .unwrap();
-    let dll = cdylib::build(&["bilibili", "http"], false);
+    f.install_with_http("bilibili", (!live).then_some(HTTP));
+    let dll = cdylib::build(&["bilibili"], false);
     fs::copy(dll.join("island_bilibili.dll"), module.join("bilibili.dll")).unwrap();
-    if live {
-        fs::copy(dll.join("island_http.dll"), module.join("http.dll")).unwrap();
-    } else {
-        fs::write(module.join("http.lua"), HTTP).unwrap();
-    }
     f
 }
 

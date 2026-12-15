@@ -1,10 +1,10 @@
-# HTTP 请求与测试连接
+# HTTP 表单示例与响应处理
 
-随包文件：`island/http.dll`。偏好页用异步请求，让插件线程继续响应输入。
+`island.http` 由宿主内置。在 Header 声明 `@min_host 0.4.2`。请求参数、响应和取消规则见 `island` 仓库的 `docs/plugin-api/http.md`。
 
 ## 在表单中测试连接
 
-把 [AI 额度示例](../examples/index.md) 改为目录插件，[装入 HTTP 模块](index.md)。用以下函数替换 `mock_connect`，在 `f.form` 中指定 `test = test_http`。将示例 URL 换成服务方可信的 HTTPS 端点。
+在 [AI 额度示例](../examples/index.md)中用以下函数替换 `mock_connect`，在 `f.form` 中指定 `test = test_http`。将示例 URL 换成服务方可信的 HTTPS 端点。
 
 ```lua
 local function test_http(_, secret, done)
@@ -23,24 +23,7 @@ end
 
 `test(values, secret, done)` 可直接返回布尔值，或返回取消函数，稍后调用 `done(ok)`。修改字段、返回或关闭时表单会取消测试。只在本次测试读取待保存的值或原凭据。不要展示或记录密钥、响应正文和错误原文。
 
-## 请求和响应
-
-`local http = require "island.http"`。`http.request(opts)` 和 `http.request_async(opts, callback)` 接受 `url`、`method`（默认 `GET`）、`headers`、`body`、`timeout_ms`（含读取响应体，默认 10000）。
-
-- `http.get(url, opts?)`、`http.post(url, body?, opts?)` 是同步快捷调用。请求和响应正文为字节串。
-- 收到响应即返回 `{ status, body, headers }`，包括 4xx、5xx。响应头按小写名称索引，同名取最后一个。同步网络失败返回 `nil, err`；参数类型错误抛出 Lua 错误。
-- 收到 `Set-Cookie` 时，`reply.set_cookies` 还会按顺序提供每一条完整的头值（含属性）。`Expires` 可能包含逗号，不能按逗号切分。不要记录这些值，或将其整体当作 `Cookie` 请求头转发。
-- **不自动跟随重定向**，包括同源跳转。检查 `reply.headers.location` 的协议、主机和端口后另发请求。不得向其他来源转发授权头、Cookie 或含凭据的请求体。
-
-## 异步完成与取消
-
-启动成功返回 `cancel`。在原插件线程回调一次 `callback(reply, nil)` 或 `callback(nil, err)`，超时错误为 `"timeout"`。单个异步响应体上限 8 MiB。
-
-缺少事件或计时器能力、线程启动失败或本模块已有 8 个待处理请求时，返回 `nil, err` 且不回调。`cancel()` 可重复调用，会中止 WinHTTP 并丢弃待分发结果，不能撤回服务端已收到的操作。卸载时自动取消并回收线程。
-
 手写会话时，重试前和 `close` 中取消旧请求；回执先核对请求身份与 `session:is_open()`。`close` 可能还在排队。
-
-模块保留结果，`island.http.ready` 仅用于唤醒，不含请求数据。为补收丢失的唤醒，所有待处理请求共用一个 500 ms 计时器；空闲时撤销。回调抛错只报告固定摘要。
 
 ## JSON
 
@@ -53,7 +36,7 @@ end
 
 ## B 站响应与消息入口
 
-[哔哩哔哩](../examples/plugins.md#哔哩哔哩)另外携带 `island/bilibili.dll`。`local bili = require "island.bilibili"`。
+[哔哩哔哩](../examples/plugins.md#哔哩哔哩)随包携带 `island/bilibili.dll`。`local bili = require "island.bilibili"`。
 
 - `bili.decode(body)` 解析不超过 1 MiB 的 JSON 字节串。返回外层 `code`，非零时没有其他字段。成功时按响应提取扫码挑战 `qr` / `key`、结果 `status` / `session`、用户 `uid` / `name` / `face`、启动时的未读计数或每日登录确认 `signed = 1`。`whisper` 仅在已关注、未关注两个计数都有效时返回其和。扫码确认成功时插件优先从 `reply.set_cookies` 读取 `SESSDATA`，缺失时才用回跳地址中的 `session`。登录凭据不能进入页面、日志或配置。
 - `bili.decode(body, source)` 从列表响应提取 `items`。`at`、`reply`、`like`、`sys_msg` 和 `messages`（私信正文）返回 `id`、`author`、`time`、`text` 和 `quote`。提及、私信、回复还可带发送者 `mid`，私信带序列号 `seq`，响应外层 `last` 是过滤撤回消息前的最大序列号。`whisper` 返回会话的 `mid`、`seq`、最新消息时间 `time` 和启动回填用的 `unread`。UID、消息 ID 和序列号用字符串传递。

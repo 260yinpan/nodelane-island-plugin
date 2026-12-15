@@ -3,8 +3,8 @@
 @id          resources
 @name        资源占用
 @description 查看 CPU、GPU、内存和磁盘负载、各逻辑处理器频率及高占用进程
-@version     0.2.4
-@author      Island
+@version     0.2.5
+@author      NodeLane
 @api         1
 @min_host    0.4.2
 @icon        resources.store/icon.png

@@ -5,17 +5,19 @@
 | 插件 ID | 随包文件 | 可参考的行为 |
 | --- | --- | --- |
 | `battery` | `island/power.dll` | 接电、低电量、告急分别使用一个 Alert Channel。「知道了」只关闭提醒 |
-| `bilibili` | `island/http.dll`、`island/bilibili.dll` | 扫码登录、分类提醒、本机通知记录和主站每日签到 |
+| `bilibili` | `island/bilibili.dll` | 扫码登录、分类提醒、本机通知记录和主站每日签到 |
 | `devices` | `island/devices.dll` | 对同一设备消抖，只报告真实变化；电量未知时只显示连接结果 |
 | `media` | `island/media.dll` | 播控、翻页歌词和系统主音量 |
 | `network` | `island/network.dll` | 宿主 0.4.2 起。上传和下载速度可左右或上下排列，展开查看外网信息和流量趋势 |
-| [`nodeseek`](nodeseek.md) | `island/http.dll`、`island/json.dll`、`island/nodeseek.dll` | 在专属窗口登录后通过 WinHTTP 检查提及、回复、私信和系统通知，按标题关键词监控新帖 |
+| [`nodeseek`](nodeseek.md) | `island/json.dll`、`island/nodeseek.dll` | 在专属窗口登录后通过 libcurl 每日签到，查看鸡腿、等级、提及、回复、私信和系统通知，按标题关键词监控新帖 |
 | `resources` | `island/resources.dll` | 宿主 0.4.2 起。CPU、GPU、内存和磁盘可独立开关，选中的圆环越少，Compact 越窄 |
 | `privacy` | 无 | 用 FFI 聚合传感器来源。隐藏应用名的设置也适用于预览 |
 | [`qq`](qq.md) | 无 | 默认接收好友、群、频道、新邮件和运营活动五类 QQ 系统通知，显示通知头像，点击整条提醒打开对应目标 |
-| `timer` | 无 | 用 FFI 计时。到期后「再来一次」和关闭是两个动作 |
-| [`translate`](translate.md) | `island/clipboard.dll`、`island/http.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll` | 划词后点击胶囊，使用免密钥的 Google 网页翻译或 DeepL 官方 API，滚动查看长译文并按需复制全文 |
-| [`weather`](weather.md) | `island/http.dll`、`island/json.dll`、`island/location.dll` | 首次选城尝试电脑定位，也可手动搜索；查看实况、逐时和未来六天预报，展开后全幅背景随昼夜和天气变化 |
+| `timer` | 无 | 宿主 0.4.2 起。用 FFI 计时。「倒计时」渠道默认为「始终」；设为「按需」后，计时中自动显示，暂停、复位或结束后恢复按需唤出。到期后可选「再来一次」或关闭 |
+| [`translate`](translate.md) | `island/clipboard.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll` | 选中文字后点「译」，网页表格中也可只选单词的一部分。支持免密钥的 Google 网页翻译或 DeepL 官方 API，长译文可滚动阅读并复制全文 |
+| [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 首次选城尝试电脑定位，也可手动搜索；查看实况、逐时和未来六天预报，展开后全幅背景随昼夜和天气变化 |
+
+哔哩哔哩、NodeSeek、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
 
 商店和安装后的 `@icon` 共用 `plugins/<id>.store/icon.png`，均为 256 × 256 PNG。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，QQ 使用 Windows 客户端图标。其余九枚由 `gpt-image-2.6-sunburst` 成组生成后分切、调色。
 

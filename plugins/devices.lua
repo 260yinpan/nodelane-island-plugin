@@ -3,8 +3,8 @@
 @id          devices
 @name        设备连接
 @description 蓝牙与音频外设连接、断开提示
-@version     0.1.3
-@author      Island
+@version     0.1.4
+@author      NodeLane
 @api         1
 @icon        devices.store/icon.png
 ==/IslandPlugin==

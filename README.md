@@ -1,4 +1,4 @@
-# Island 插件
+# NodeLane Island 插件
 
 **[开发指南](docs/index.md)** · [运行第一个插件](docs/guide/index.md) · [示例](docs/examples/index.md) · [随包模块](docs/modules/index.md)
 

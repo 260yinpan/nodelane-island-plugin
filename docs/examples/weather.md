@@ -33,4 +33,4 @@
 
 天气数据由 [Open-Meteo](https://open-meteo.com/) 提供，地名来自 [GeoNames](https://www.geonames.org/)。在天气详情中点小字「Open-Meteo」可以打开数据来源。本插件对数据做了中文标注、取整、能见度单位换算和雨量合计。数据采用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)，本插件使用的 [Open-Meteo 免费接口仅限非商业用途](https://open-meteo.com/en/terms)。
 
-[发行插件](plugins.md) · [随包 HTTP 与 JSON 模块](../modules/http.md)
+[发行插件](plugins.md) · [HTTP 与 JSON](../modules/http.md)

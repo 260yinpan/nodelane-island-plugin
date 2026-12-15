@@ -26,13 +26,21 @@ function ns.authorization() end
 ---@return integer?
 function ns.retry_after(header) end
 
----以原生 HTTP 串行读取一个来源。logout 在清除专属网页登录资料和本机授权后返回空对象。
+---以 libcurl 串行请求。profile 返回 uid、name 和可选的 level、coin。counts 返回 at、reply、message 三组站内未读数。
+---attendance 查询北京时间当天的 signed 和签到收益 gain。sign_random 试试手气，sign_fixed 固定 5 个鸡腿；两者会实际签到，回执不明时先查 attendance。
+---logout 清除专属网页登录资料和本机授权后返回空对象。
 ---@param profile string
----@param kind "profile"|"at"|"reply"|"message"|"logout"
+---@param kind "profile"|"attendance"|"sign_random"|"sign_fixed"|"counts"|"at"|"reply"|"message"|"logout"
 ---@param callback fun(json: string?, err: NodeSeekFailure?, retry_ms: integer?)
 ---@return (fun())? cancel
 ---@return NodeSeekFailure? err
 function ns.request(profile, kind, callback) end
+
+---将不超过 64 KiB 的静态 SVG 头像转为 140×140 PNG 字节串。
+---@param bytes string
+---@return string? png
+---@return "invalid"|nil err
+function ns.avatar_png(bytes) end
 
 ---仅解析通过无凭据 HTTP 取得的公开 RSS。
 ---@param body string

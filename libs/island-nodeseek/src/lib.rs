@@ -1,8 +1,9 @@
 //! NodeSeek 只在用户授权时使用专用浏览器，Lua 只接收归一后的业务内容。
 
+mod avatar;
 mod browser;
 #[allow(dead_code, reason = "复用现有模块的 Lua 5.1 绑定和 ABI 2 校验")]
-#[path = "../../island-http/src/lua.rs"]
+#[path = "../../lua.rs"]
 mod lua;
 mod session;
 mod site;
@@ -163,10 +164,7 @@ extern "C-unwind" fn request(lua: Lua) -> c_int {
     let Ok(kind) = lua.text(2) else {
         return lua.failure("invalid");
     };
-    if !matches!(
-        kind.as_str(),
-        "profile" | "at" | "reply" | "message" | "logout"
-    ) {
+    if kind != "logout" && !site::request_kind(&kind) {
         return lua.failure("invalid");
     }
     if !with_worker(lua, |w| w.as_mut().is_some_and(|w| w.request(kind))) {
@@ -203,6 +201,14 @@ extern "C-unwind" fn abort(lua: Lua) -> c_int {
     0
 }
 
+extern "C-unwind" fn avatar_png(lua: Lua) -> c_int {
+    let Some(png) = lua.bytes(1).ok().and_then(|svg| avatar::png(&svg)) else {
+        return lua.failure("invalid");
+    };
+    lua.push_bytes(&png);
+    1
+}
+
 extern "C-unwind" fn posts(lua: Lua) -> c_int {
     let Ok(body) = lua.bytes(1) else {
         return lua.failure("invalid");
@@ -227,6 +233,7 @@ extern "C-unwind" fn luaopen_island_nodeseek(lua: Lua) -> c_int {
         (c"request", request),
         (c"poll", poll),
         (c"abort", abort),
+        (c"avatar_png", avatar_png),
         (c"posts", posts),
         (c"close", close),
     ]);

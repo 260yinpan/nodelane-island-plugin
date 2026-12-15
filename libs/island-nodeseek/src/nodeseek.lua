@@ -1,5 +1,5 @@
 local native, ready = ...
-local ns = { posts = native.posts, retry_after = native.retry_after }
+local ns = { posts = native.posts, retry_after = native.retry_after, avatar_png = native.avatar_png }
 local worker, profile, pending, timer
 local listening, unloaded = false, false
 

@@ -3,10 +3,10 @@
 @id          translate
 @name        划词翻译
 @description 选中文字后点击光标旁的「译」，将选区发送给所选翻译服务
-@version     0.1.4
-@author      Island
+@version     0.1.5
+@author      NodeLane
 @api         1
-@min_host    0.3.0
+@min_host    0.4.2
 @icon        translate.store/icon.png
 ==/IslandPlugin==
 

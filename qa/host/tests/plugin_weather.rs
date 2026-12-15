@@ -127,18 +127,9 @@ fn files(config: &str, live: bool) -> Fixture {
     let dir = f.dir.join("plugins/island");
     fs::create_dir(&dir).unwrap();
     fs::write(f.dir.join("config.toml"), config).unwrap();
-    fs::copy(
-        "../../plugins/weather.lua",
-        f.dir.join("plugins/weather.lua"),
-    )
-    .unwrap();
-    let dll = cdylib::build(if live { &["json", "http"] } else { &["json"] }, false);
+    f.install_with_http("weather", (!live).then_some(HTTP));
+    let dll = cdylib::build(&["json"], false);
     fs::copy(dll.join("island_json.dll"), dir.join("json.dll")).unwrap();
-    if live {
-        fs::copy(dll.join("island_http.dll"), dir.join("http.dll")).unwrap();
-    } else {
-        fs::write(dir.join("http.lua"), HTTP).unwrap();
-    }
     f
 }
 
@@ -293,9 +284,19 @@ fn live_forecast_and_unload_during_refresh() {
 fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failure() {
     let f = files(CITIES, false);
     let mut host = f.start();
-    present(&host, Some(Presentation::Expanded));
-    step(&host, "url latitude=30.29365&longitude=120.16142");
+    present(&host, Some(Presentation::Compact));
+    let loading = view_after(&host, "url latitude=30.29365&longitude=120.16142");
+    assert!(has(&loading, "正在获取天气…") && movement(&loading).is_some());
     let data = step(&host, REPORT).unwrap();
+    // 首展和普通重开都应直接使用已发布的预报，不等呈现回调补发内容。
+    for mode in [
+        Presentation::Expanded,
+        Presentation::Compact,
+        Presentation::Expanded,
+    ] {
+        present(&host, Some(mode));
+        assert!(step(&host, "count 1").is_none());
+    }
     let small = compact(&data, None);
     assert!(has(&small, "18°") && data.views.minimal.is_some());
     let full = expanded(&data);
@@ -377,6 +378,9 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
     let sun = view_after(&host, &clear);
     assert!(has(&sun, "晴") && !movement(&sun).unwrap().vertical);
     assert_eq!(marker(&sun), None);
+    click(&host, &sun, "刷新天气");
+    let night = view_after(&host, &clear.replace("\"is_day\":1", "\"is_day\":0"));
+    assert_ne!(sun.primitives[0].paint, night.primitives[0].paint);
     present(&host, None);
     step(&host, "idle");
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
@@ -454,7 +458,12 @@ fn city_pages_cover_all_groups_without_fetching_until_selection() {
         let city = button(&view, &format!("查看城市{i}天气"));
         assert_eq!(city.page, Some((i - 1) % 21 / 3 + 1));
     }
-    click(&host, &view, "查看城市23天气");
+    present(&host, Some(Presentation::Compact));
+    let home = view_after(&host, "count 1");
+    readings(&home, &["当地时间", "22:00"]);
+    present(&host, Some(Presentation::Expanded));
+    click(&host, &home, "下一组");
+    click(&host, &view_after(&host, "count 1"), "查看城市23天气");
     assert!(has(&view_after(&host, "url latitude=23.00000"), "城市23"));
 }
 
@@ -490,12 +499,12 @@ fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
     assert!(has(&second, "哈尔滨") && has(&second, "-8°"));
     present(&host, Some(Presentation::Compact));
     let snapshot = step(&host, "count 4").unwrap();
-    let closed = &snapshot.views.expanded;
-    assert!(closed.bottom.is_none() && closed.background.is_none());
     assert!(has(&compact(&snapshot, None), "-8°"));
-    present(&host, Some(Presentation::Expanded));
-    let reopened = view_after(&host, "count 4");
+    let reopened = expanded(&snapshot);
     readings(&reopened, &["哈尔滨", "当地时间"]);
+    assert!(movement(&reopened).unwrap().vertical);
+    present(&host, Some(Presentation::Expanded));
+    assert!(step(&host, "count 4").is_none());
     click(&host, &reopened, "查看杭州天气");
     let cached = view_after(&host, "count 4");
     assert!(has(&cached, "18°"));
@@ -527,7 +536,8 @@ fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
     assert!(has(&switched, "宁波") && step(&host, &late).is_none());
     assert!(switched.primitives.iter().all(|p| p.page.is_none()));
     present(&host, None);
-    step(&host, "idle");
+    let hidden = view_after(&host, "idle");
+    assert!(matches!(&button(&hidden, "刷新天气").paint, Paint::Button(b) if !b.loading));
     assert!(step(&host, &late).is_none());
     change(
         &mut host,

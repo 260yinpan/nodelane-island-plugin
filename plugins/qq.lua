@@ -3,8 +3,8 @@
 @id          qq
 @name        QQ 消息
 @description 好友、群、频道、新邮件和运营活动提醒可单独开关，点击提醒在 QQ 中查看
-@version     0.1.1
-@author      Island
+@version     0.1.2
+@author      NodeLane
 @api         1
 @min_host    0.4.2
 @icon        qq.store/icon.png

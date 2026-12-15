@@ -1,6 +1,4 @@
 //! 按插件的实际调用方式，通过 LuaJIT 的 C 加载器加载模块。
-#[path = "stdlib_libs/http_async.rs"]
-mod http_async;
 #[path = "common/modules.rs"]
 mod modules;
 #[path = "common/native.rs"]
@@ -14,11 +12,10 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    os::windows::io::{BorrowedHandle, OwnedHandle},
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -45,7 +42,6 @@ struct IslandApi {
 struct Host {
     begin: AtomicUsize,
     end: AtomicUsize,
-    rejected: OnceLock<mpsc::Sender<OwnedHandle>>,
     events: mpsc::Sender<(String, Option<Vec<u8>>)>,
 }
 
@@ -56,16 +52,6 @@ fn host<'a>(plugin: u64) -> &'a Host {
 }
 
 extern "C" fn post(plugin: u64, event: *const c_char, payload: *const c_char, len: usize) -> c_int {
-    if let Some(rejected) = host(plugin).rejected.get() {
-        // SAFETY: 在调用线程内复制当前线程伪句柄，供测试在分发任何回调前验证线程已退出。
-        let thread = unsafe {
-            BorrowedHandle::borrow_raw(windows::Win32::System::Threading::GetCurrentThread().0)
-        };
-        if let Ok(handle) = thread.try_clone_to_owned() {
-            let _ = rejected.send(handle);
-        }
-        return -1;
-    }
     // SAFETY: island.h requires a terminated event and len readable bytes for a non-null payload.
     let (event, payload) = unsafe {
         let event = CStr::from_ptr(event).to_string_lossy().into_owned();
@@ -116,7 +102,6 @@ impl Fixture {
         let host = Arc::new(Host {
             begin: 0.into(),
             end: 0.into(),
-            rejected: OnceLock::new(),
             events: tx,
         });
         let handle = Arc::as_ptr(&host) as usize;
@@ -254,7 +239,7 @@ fn json_preserves_text_and_array_positions_and_recovers_after_invalid_input() ->
     Ok(())
 }
 
-// A wrong DLL, URL or command line should fail the test even if no peer ever connects.
+// 即使进程启动失败、没有回连，测试也要在限定时间内退出。
 fn accept_peer(listener: &TcpListener) -> io::Result<TcpStream> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -277,138 +262,6 @@ fn accept_peer(listener: &TcpListener) -> io::Result<TcpStream> {
             Err(e) => return Err(e),
         }
     }
-}
-
-fn read_request(stream: &TcpStream) -> io::Result<(String, String, Vec<u8>)> {
-    let mut input = BufReader::new(stream);
-    let mut request = String::new();
-    input.read_line(&mut request)?;
-    let mut headers = String::new();
-    let mut len = 0;
-    loop {
-        let mut line = String::new();
-        if input.read_line(&mut line)? == 0 || line == "\r\n" {
-            break;
-        }
-        if let Some((key, value)) = line.split_once(':')
-            && key.eq_ignore_ascii_case("content-length")
-        {
-            len = value.trim().parse::<usize>().unwrap();
-        }
-        headers.push_str(&line.to_ascii_lowercase());
-    }
-    let mut body = vec![0; len];
-    input.read_exact(&mut body)?;
-    Ok((request, headers, body))
-}
-
-#[test]
-fn http_sends_binary_bodies_headers_and_balances_each_wait() -> Result {
-    let f = Fixture::new()?;
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    f.lua
-        .globals()
-        .set("url", format!("http://{}", listener.local_addr()?))?;
-    let (release, stall) = mpsc::channel::<()>();
-    let server = thread::spawn(move || -> io::Result<()> {
-        for expected in ["GET /?x=1", "POST /upload", "POST /empty", "PATCH /"] {
-            let mut stream = accept_peer(&listener)?;
-            let (line, headers, body) = read_request(&stream)?;
-            assert_eq!(line.trim_end(), format!("{expected} HTTP/1.1"));
-            assert!(headers.contains("x-island: sdk\r\n"));
-            if expected.starts_with("GET") || expected == "POST /empty" {
-                assert!(body.is_empty());
-            } else {
-                assert_eq!(body, b"\0\xfftest");
-            }
-            stream.write_all(b"HTTP/1.1 418 Test\r\nConnection: close\r\nX-Reply: Yes\r\nContent-Length: 3\r\n\r\n\0\xff!")?;
-        }
-        for partial_body in [false, true] {
-            let mut stream = accept_peer(&listener)?;
-            read_request(&stream)?;
-            if partial_body {
-                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\nx")?;
-            }
-            let _ = stall.recv_timeout(Duration::from_secs(8));
-        }
-        Ok(())
-    });
-    f.lua
-        .load(
-            r#"
-        http = require "island.http"
-        opts = { headers = { ["X-Island"] = "SDK" } }
-        function check(r, err)
-            assert(r, err)
-            assert(r.status == 418 and r.body == "\0\255!" and r.headers["x-reply"] == "Yes")
-        end
-        check(http.get(url .. "?x=1#local", opts))
-    "#,
-        )
-        .exec()?;
-    f.pairs(1);
-    f.lua
-        .load(r#"check(http.post(url .. "/upload", "\0\255test", opts))"#)
-        .exec()?;
-    f.pairs(2);
-    f.lua
-        .load(r#"check(http.post(url .. "/empty", opts))"#)
-        .exec()?;
-    f.pairs(3);
-    f.lua.load(r#"check(http.request { url=url, method="PATCH", headers=opts.headers, body="\0\255test" })"#).exec()?;
-    f.pairs(4);
-    for pairs in [5, 6] {
-        let started = Instant::now();
-        f.lua
-            .load(
-                r#"
-        local r, err = http.get(url, {timeout_ms=100})
-        assert(r == nil and err == "timeout", tostring(err))
-        "#,
-            )
-            .exec()?;
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "timeout_ms was not applied"
-        );
-        f.pairs(pairs);
-        release.send(())?;
-    }
-    server.join().unwrap()?;
-    f.lua
-        .load(
-            r#"
-        local r, err = http.get(url, {timeout_ms=300})
-        assert(r == nil and type(err) == "string" and #err > 0)
-        assert(not pcall(http.request, {url=42}))
-        assert(not pcall(http.get, url, {headers={x=23}}))
-        assert(not pcall(http.post, url, false))
-        assert(not pcall(http.get, url, {timeout_ms="100"}))
-    "#,
-        )
-        .exec()?;
-    f.pairs(7);
-    let tls = TcpListener::bind("127.0.0.1:0")?;
-    f.lua
-        .globals()
-        .set("secure", format!("https://{}", tls.local_addr()?))?;
-    let handshake = thread::spawn(move || -> io::Result<()> {
-        let mut record = [0; 5];
-        accept_peer(&tls)?.read_exact(&mut record)?;
-        assert_eq!(record[..2], [0x16, 0x03], "expected a TLS handshake record");
-        Ok(())
-    });
-    f.lua
-        .load(
-            r#"
-        local r, err = http.get(secure, {timeout_ms=1000})
-        assert(r == nil and type(err) == "string")
-    "#,
-        )
-        .exec()?;
-    handshake.join().unwrap()?;
-    f.pairs(8);
-    Ok(())
 }
 
 // A native argv/pipe probe makes these assertions independent of shell parsing, console
@@ -551,7 +404,7 @@ fn process_quotes_captures_times_out_and_spawns_without_waiting() -> Result {
 }
 
 #[test]
-fn standalone_modules_and_short_host_tables() -> Result {
+fn standalone_process_and_short_host_tables() -> Result {
     let f = Fixture::new()?;
     // Only the stable ABI header is readable.
     #[repr(C, align(8))]
@@ -572,12 +425,7 @@ fn standalone_modules_and_short_host_tables() -> Result {
             r#"
         saved = island
         island = nil
-        http = require "island.http"
         p = require "island.process"
-        local r, err = http.get("file:///unused")
-        assert(r == nil and type(err) == "string")
-        local cancel, reason = http.request_async({url="http://unused"}, function() end)
-        assert(cancel == nil and reason == "missing Island native API")
         local child = assert(p.run {"cmd.exe", "/d", "/c", "exit 17"})
         assert(child.code == 17 and not child.ok)
         island = saved
@@ -595,11 +443,9 @@ fn standalone_modules_and_short_host_tables() -> Result {
         f.lua
             .load(
                 r#"
-            for _, name in ipairs({"island.http", "island.process"}) do
-                package.loaded[name] = nil
-                local ok, e = pcall(require, name)
-                assert(not ok and tostring(e):find("ABI 2"))
-            end
+            package.loaded["island.process"] = nil
+            local ok, e = pcall(require, "island.process")
+            assert(not ok and tostring(e):find("ABI 2"))
         "#,
             )
             .exec()?;

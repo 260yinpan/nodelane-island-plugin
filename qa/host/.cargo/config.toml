@@ -3,3 +3,5 @@ LUA_INC = { value = "../../../island/third_party/luajit/src", relative = true, f
 LUA_LIB = { value = "", force = true }
 LUA_LIB_NAME = { value = "lua51", force = true }
 LUA_LINK = { value = "dylib", force = true }
+# 独立联测不读取相邻宿主的配置；禁用 vcpkg 探测，使用 libz-sys 随附的 zlib。
+VCPKGRS_NO_ZLIB = "1"

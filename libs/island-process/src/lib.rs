@@ -1,7 +1,7 @@
 //! Windowless child processes for a single plugin VM.
 
 mod child;
-#[path = "../../island-http/src/lua.rs"]
+#[path = "../../lua.rs"]
 mod lua;
 
 use lua::{Argument, BusyGuard, Lua, STRING, TABLE};

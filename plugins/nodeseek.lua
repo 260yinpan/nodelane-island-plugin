@@ -2,16 +2,18 @@
 ==IslandPlugin==
 @id          nodeseek
 @name        NodeSeek
-@description 在专属网页登录，接收提及、回复、私信、系统通知和标题命中关键词的新帖
-@version     0.1.5
-@author      Island
+@description 每日签到，查看鸡腿和等级，接收提及、回复、私信、系统通知和关键词新帖
+@version     0.1.8
+@author      NodeLane
 @api         1
-@min_host    0.2.0
+@min_host    0.4.2
 @icon        nodeseek.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==
 account = { type = "custom", label = "本机账号", default = {} }
+auto_sign = { type = "toggle", label = "启动自动签到", default = true, description = "启动或登录后先检查今天的签到记录。持续运行时按北京时间跨日签到。" }
+sign_mode = { type = "select", label = "签到方式", default = "random", options = [{ value = "random", label = "试试手气" }, { value = "fixed", label = "固定 5 个鸡腿" }] }
 at = { type = "toggle", label = "@我的", default = true }
 reply = { type = "toggle", label = "回复我的", default = true }
 message = { type = "toggle", label = "私信", default = true, description = "显示发件人和简短正文。已超时的提醒可在待阅中单独清除。" }
@@ -36,9 +38,10 @@ local labels = { at = "@我的", reply = "回复", message = "私信", system = 
 local icons = { reply = "\u{E8BD}", message = "Mail", system = "Bell", posts = "Search" }
 local tints = { at = "#BF99FF", reply = color.positive, message = color.accent, system = color.warning, posts = "#64D2FF" }
 local cfg, slots, alerts = island.settings, {}, {}
+local portraits_after = 0
 local profile, slot, page, act, state, timer, task, notice, clearing
 local gate, authorizing
-local refresh, publish, open, unavailable
+local refresh, publish, open
 local limited = "请求受限，将按网站要求稍后重试"
 local max_wait_s = 366 * 24 * 3600
 
@@ -59,9 +62,14 @@ local function matches(title)
     end
 end
 
+-- 会话编号还用于打开系统消息；本人和系统均不充当其他消息的发件人。
+local function sender(s, row)
+    if row.kind ~= "system" and row.uid ~= s.uid then return row.uid end
+end
+
 local function avatar(s, uid, kind, size, key)
     local photo = uid and s.faces[uid]
-    if photo then return photo[size] end
+    if photo and photo[size] then return photo[size] end
     local tint = tints[kind] or color.accent
     if kind == "at" then return ui.text("@", { key = key, color = tint, style = "title" }) end
     return ui.symbol(icons[kind] or "Bell", { key = key, size = math.min(size, 26), color = tint })
@@ -72,6 +80,33 @@ local function counter(count, key)
         ui.progress(1, { key = key and "counter", color = color.destructive,
             frame = { w = count > 99 and 34 or count > 9 and 26 or 19, h = 19 } }),
         ui.text(count > 99 and "99+" or tostring(count), { style = "caption", color = color.primary, transition = "numeric" }),
+    }
+end
+
+local function today()
+    return math.floor((os.time() + 8 * 3600) / 86400)
+end
+
+local function sign_status(s)
+    if s.checking then return "查询签到中…" end
+    if s.day ~= today() then return "今日待查询" end
+    if s.gain then return "今日签到 +" .. s.gain end
+    if s.signed then return "今日已签到" end
+    if s.sign_retry then return "签到未确认" end
+    return "今日未签到"
+end
+
+local function personal(s, summary)
+    return ui.vstack { align = "start", spacing = 2,
+        ui.hstack { spacing = 7,
+            ui.text(s.name, { key = "member", style = "title" }),
+            ui.text("Lv." .. (s.level or "—"), { style = "caption", color = color.accent, shrink = false }),
+        },
+        ui.hstack { spacing = 9,
+            ui.text("鸡腿 " .. (s.coin or "—"), { style = "label", color = color.warning }),
+            ui.text(sign_status(s), { style = "label", color = s.signed and color.positive or color.secondary }),
+        },
+        ui.text(summary, { style = "subtitle", color = color.secondary }),
     }
 end
 
@@ -111,7 +146,7 @@ local function view(s)
             local row = rows[i]
             local title = (row.unread and "•  " or "") .. row.actor
             group[#group + 1] = ui.button(ui.hstack { frame = { w = "fill" }, padding = { x = 8 }, spacing = 8,
-                avatar(s, row.uid, row.kind, 30),
+                avatar(s, sender(s, row), row.kind, 30),
                 ui.vstack { align = "start", frame = { w = "fill" },
                     ui.text(title), ui.text(row.title, { style = "caption", color = color.secondary }) },
                 ui.text(labels[row.kind], { style = "caption", color = tints[row.kind], shrink = false }),
@@ -135,7 +170,7 @@ local function view(s)
         minimal = ui.zstack { align = "end", photo, total > 0 and ui.progress(1,
             { color = color.destructive, frame = { w = 8, h = 8 } }) or nil },
         expanded = { size = "l", leading = back or avatar(s, s.uid, nil, 56, "avatar"),
-            center = p.titles(s.focus and labels[s.focus] or s.name, summary),
+            center = s.focus and p.titles(labels[s.focus], summary) or personal(s, summary),
             trailing = ui.hstack { spacing = 8,
                 ui.button(ui.symbol("Refresh", { size = 16 }), function() refresh(true) end,
                     { key = "refresh", accessible_name = "刷新消息", loading = s.loading, disabled = gate == "limited" }),
@@ -150,13 +185,13 @@ local function view(s)
 end
 
 local function alert_view(s, row, n)
-    local kind = row.kind
+    local kind, uid = row.kind, sender(s, row)
     local label = labels[kind] .. (row.floor and (" · " .. row.floor .. " 楼") or "")
     if n > 1 then label = label .. " · 共 " .. n .. " 条" end
     return {
-        compact = { leading = ui.hstack { spacing = 6, avatar(s, row.uid, kind, 20), ui.text(row.actor) },
+        compact = { leading = ui.hstack { spacing = 6, avatar(s, uid, kind, 20), ui.text(row.actor) },
             trailing = ui.text(label, { color = tints[kind] }) },
-        expanded = { size = "m", leading = avatar(s, row.uid, kind, 56),
+        expanded = { size = "m", leading = avatar(s, uid, kind, 56),
             center = p.titles(row.actor, "NodeSeek · " .. label),
             trailing = ui.button(ui.symbol("ChevronRight", { color = tints[kind] }), function() open(s, row) end,
                 { key = row.key, accent = tints[kind], accessible_name = "用浏览器打开" .. labels[kind] }),
@@ -165,7 +200,7 @@ local function alert_view(s, row, n)
 end
 
 island.preview(function(r)
-    local s = { name = "山间来信", faces = {}, rows = {} }
+    local s = { name = "山间来信", level = 3, coin = 1286, day = today(), signed = true, gain = 7, faces = {}, rows = {} }
     local examples = { at = "自建相册都有哪些好用的方案？", reply = "小主机的家庭网络配置", message = "周末一起整理一下那份清单吧。",
         system = "你关注的主题有新动态", posts = "家庭影音服务器搭建笔记" }
     if r.channel == "inbox" then
@@ -197,6 +232,7 @@ local function pause()
     if timer then timer:cancel(); timer = nil end
     if task and task.cancel then task.cancel() end
     task = nil
+    if state then state.checking = false end
 end
 
 local function disconnect()
@@ -224,61 +260,87 @@ local function retry_after(reply)
     if value then return ns.retry_after(value) end
 end
 
--- 头像只按已校验的社区编号匿名获取。
+local function update_alert(s, entry)
+    entry.handle:update { view = alert_view(s, entry.row, entry.count) }
+end
+
+-- 头像和 RSS 均为公开资源，不携带站内会话。
+local public_headers = { ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36" }
+
 local function portraits(s)
-    if gate or s.no_portraits then return end
-    local wanted = { [s.uid] = true }
+    if gate or os.time() < portraits_after then return end
+    -- 两个下载槽优先留给本人和当前提醒，同一 UID 只取一次。
+    local wanted, queue = { [s.uid] = true }, { s.uid }
+    local function want(row)
+        local id = sender(s, row)
+        if id and not wanted[id] then wanted[id], queue[#queue + 1] = true, id end
+    end
+    for _, kind in ipairs(kinds) do if alerts[kind] then want(alerts[kind].row) end end
     local shown = 0
     for _, row in ipairs(s.rows) do
         if not s.focus or s.focus == row.kind then
-            if row.uid then wanted[row.uid] = true end
+            want(row)
             shown = shown + 1
             if shown >= (s.focus and 16 or 6) then break end
         end
     end
-    for _, alert in pairs(alerts) do if alert.row.uid then wanted[alert.row.uid] = true end end
-    for id in pairs(s.faces) do if not wanted[id] then s.faces[id] = nil end end
     local pending = 0
     for id, job in pairs(slots) do
         if wanted[id] then pending = pending + 1
         else slots[id] = nil; job.cancel() end
     end
-    for id in pairs(wanted) do
+    -- 下载队列已确定；保留其他分类仍在列表中的头像和失败记录，切回时不重复请求。
+    for _, row in ipairs(s.rows) do
+        local id = sender(s, row)
+        if id then wanted[id] = true end
+    end
+    for id in pairs(s.faces) do if not wanted[id] then s.faces[id] = nil end end
+    for _, id in ipairs(queue) do
         if pending >= 2 then break end
-        if s.faces[id] == nil and not slots[id] and id:match("^%d+$") then
+        if not s.faces[id] and not slots[id] and id:match("^[1-9]%d*$") then
             local job = {}
             job.cancel = http.request_async({
-                url = "https://www.nodeseek.com/avatar/" .. id .. ".png", timeout_ms = 5000,
+                url = "https://www.nodeseek.com/avatar/" .. id .. ".png", timeout_ms = 10000,
+                headers = public_headers,
             }, function(reply)
                 if slots[id] ~= job then return end
-                slots[id], s.faces[id] = nil, false
-                if reply and reply.status == 429 then return unavailable("limited", retry_after(reply)) end
-                if reply and ((reply.status >= 300 and reply.status < 400) or reply.status == 401 or reply.status == 403) then
-                    s.no_portraits = true
-                    return cancel_portraits()
+                slots[id] = nil
+                -- 图片限流只延后后续取图，复用正常同步，不打断消息。
+                local status = reply and reply.status
+                local wait = (status == 429 or status == 503) and retry_after(reply)
+                if status == 429 or (wait and wait > 0) then
+                    local seconds = math.ceil((wait or 60000) / 1000)
+                    portraits_after = math.max(portraits_after, os.time() + math.max(1, seconds))
+                    return
                 end
-                local bytes = reply and reply.status == 200 and reply.body
+                -- .png 地址也会返回 SVG；按响应类型只转一次，所有显示尺寸共用。
+                local mime = status == 200 and reply.headers and reply.headers["content-type"]
+                mime = mime and mime:match("^[^;]*"):lower():match("^%s*(image/[^%s/]+)%s*$")
+                local bytes = mime and reply.body
                 if bytes and #bytes <= 512 * 1024 then
                     local ok, photos = pcall(function()
-                        local result = {}
-                        for _, size in ipairs({20, 22, 30, 56}) do
-                            result[size] = ui.image({ bytes = bytes }, { size = size, corner = size / 2, fit = "cover" })
+                        if mime == "image/svg+xml" then bytes = assert(ns.avatar_png(bytes)) end
+                        local result, own = {}, id == s.uid
+                        for _, size in ipairs(own and {22, 56} or {20, 30, 56}) do
+                            result[size] = ui.image({ bytes = bytes }, { key = own and "avatar" or nil,
+                                size = size, corner = size / 2, fit = "cover" })
                         end
                         return result
                     end)
                     if ok then
                         s.faces[id] = photos
                         for _, alert in pairs(alerts) do
-                            if alert.row.uid == id then
-                                alert.handle:update { view = alert_view(s, alert.row, alert.count) }
-                            end
+                            if sender(s, alert.row) == id then update_alert(s, alert) end
                         end
-                        return publish()
+                        if act then publish() end
+                        return
                     end
                 end
+                -- 网络故障随下轮同步重试，拒绝或坏图等手动刷新。
+                s.faces[id] = { retry = not status or status >= 500 }
                 portraits(s)
             end)
-            if job.cancel then slots[id], pending = job, pending + 1 else s.faces[id] = false end
+            if job.cancel then slots[id], pending = job, pending + 1 else s.faces[id] = { retry = true } end
         end
     end
 end
@@ -325,6 +387,7 @@ end
 
 local function merge(s, source, rows, fresh)
     local added, high, known = {}, {}, {}
+    local updated = false
     for _, row in ipairs(s.rows) do known[row.key] = row end
     for _, row in ipairs(rows) do
         local kind, key = row.kind, identity(row)
@@ -332,7 +395,13 @@ local function merge(s, source, rows, fresh)
         local other = source ~= "message" or (row.receiver == s.uid and row.uid ~= s.uid)
         local match = source ~= "posts" or (last and matches(row.title))
         if enabled(kind) and other and newer(row.id, high[kind] or last) then high[kind] = row.id end
-        if enabled(kind) and other and match and row.unread and newer(row.id, last) and not known[key] then
+        local prior = known[key]
+        -- 同一评论可同时出现在提及和回复中，只按确切评论编号和作者补齐缺失的头像编号。
+        if prior and row.comment_id and prior.actor == row.actor and not sender(s, prior) and sender(s, row) then
+            prior.uid, updated = row.uid, true
+            local entry, photo = alerts[prior.kind], s.faces[row.uid]
+            if entry and entry.row == prior and photo and photo[20] then update_alert(s, entry) end
+        elseif enabled(kind) and other and match and row.unread and newer(row.id, last) and not prior then
             if kind == "system" and not cfg.message then row.title = "打开 NodeSeek 查看系统消息" end
             row.key = key
             known[key] = row
@@ -348,7 +417,7 @@ local function merge(s, source, rows, fresh)
     for _, kind in ipairs(source == "message" and { "message", "system" } or { source }) do
         if enabled(kind) then s.latest[kind] = high[kind] or s.latest[kind] or "0" end
     end
-    if #added == 0 then return false end
+    if #added == 0 then return updated end
     for _, row in ipairs(s.rows) do added[#added + 1] = row end
     s.rows = {}
     local counts = {}
@@ -368,7 +437,7 @@ local function request(kind, cb)
         cb(body and json.decode(body) or nil, err, retry_ms)
     end
     if kind == "posts" then
-        job.cancel = http.request_async({ url = "https://rss.nodeseek.com/", timeout_ms = 8000 }, function(reply)
+        job.cancel = http.request_async({ url = "https://rss.nodeseek.com/", headers = public_headers, timeout_ms = 8000 }, function(reply)
             if task ~= job then return end
             local body = reply and reply.status == 200 and ns.posts(reply.body)
             done(body, not body and "network", retry_after(reply))
@@ -403,9 +472,9 @@ local function suspend(reason, message)
     show_page()
 end
 
-function unavailable(err, retry_ms)
+local function unavailable(err, retry_ms)
     if err == "blocked" then
-        return suspend("verify", "网站要求验证，同步已暂停。完成验证后自动恢复同步。")
+        return suspend("verify", "网站要求验证，已暂停后台同步。若验证后仍出现此提示，网站暂不接受独立 HTTP 请求。")
     elseif err == "expired" then
         return suspend("login", "登录已过期，同步已暂停。请重新登录。")
     elseif err == "unauthorized" then
@@ -428,7 +497,61 @@ function unavailable(err, retry_ms)
     show_page()
 end
 
-function refresh(manual)
+local function stops_batch(reason)
+    return reason == "blocked" or reason == "expired" or reason == "unauthorized" or reason == "limited"
+end
+
+local function reserve_sign(uid, day, explicit)
+    -- 同一专属会话可能先后登录多个账号。发送前持久化当天尝试，重载后也只能手动重试。
+    local key, prefix = slot .. ":sign", day .. ":"
+    local attempts = island.secrets.get(key) or ""
+    if attempts:sub(1, #prefix) ~= prefix then attempts = prefix end
+    if attempts:find(":" .. uid .. ":", 1, true) then return explicit end
+    island.secrets.set(key, attempts .. uid .. ":")
+    return true
+end
+
+local function check_in(s, auto, explicit, done)
+    local day = today()
+    if s.day ~= day then s.signed, s.gain = nil, nil end
+    s.sign_retry = nil
+    if s.gain then return done() end
+    local posted = false
+    s.checking, s.day = true, nil
+    show_page()
+    local function finish(record, err, retry)
+        if stops_batch(err) then return unavailable(err, retry) end
+        s.day, s.checking = day, false
+        if record and record.signed then
+            s.signed, s.gain = true, record.gain
+        end
+        -- 失败只延后签到查询，不阻塞收信。写入不确定时本日只回查，手动签到可再次尝试。
+        if not s.gain and (not record or s.signed or posted) then
+            s.sign_retry = os.time() + 900
+        end
+        done(posted and s.signed and day == today())
+    end
+    local function submitted(receipt, err, retry)
+        if stops_batch(err) then return unavailable(err, retry) end
+        if receipt then s.signed = true end
+        -- 写入后旧余额不再可靠，等回执或本人资料确认。
+        s.coin = receipt and receipt.coin
+        -- 重复签到可能返回 HTTP 500，断线也可能已到账；以本人当天流水补齐结果。
+        if not receipt or not receipt.gain then return request("attendance", finish) end
+        finish(receipt)
+    end
+    request("attendance", function(record, err, retry)
+        if record and record.signed == false and not s.signed and (auto or explicit) and day == today() then
+            local ok, reserved = pcall(reserve_sign, s.uid, day, explicit)
+            if not ok or not reserved then return finish(nil) end
+            posted = true
+            return request(cfg.sign_mode == "fixed" and "sign_fixed" or "sign_random", submitted)
+        end
+        finish(record, err, retry)
+    end)
+end
+
+function refresh(manual, sign_for)
     if not profile or task or clearing then return end
     if authorizing then
         local status = ns.authorization()
@@ -445,16 +568,27 @@ function refresh(manual)
     if gate then return end
     pause()
     if manual and state then state.loading = true; publish() end
-    request("profile", function(account, err, retry_ms)
+    local function batch(account, err, retry_ms, counts)
         if not account or not account.uid then return unavailable(err, retry_ms) end
         local changed = false
-        if not state or state.uid ~= account.uid then
+        -- 刷新或签到后复查发现账号已变，本轮只查询新账号，不能把前一账号的写入意图带过去。
+        local switched = state and state.uid ~= account.uid
+        if not state or switched then
             reset()
             state = { uid = account.uid, rows = {}, latest = {}, faces = {} }
+            -- 与消息列表并行预取；首批结果仍一次发布。
+            portraits(state)
             changed = true
+        else
+            for uid, photo in pairs(state.faces) do
+                if photo.retry ~= nil and (manual or photo.retry) then state.faces[uid] = nil end
+            end
         end
         local s, fresh, failed, results = state, {}, false, {}
         if s.name ~= account.name then s.name, changed = account.name, true end
+        if account ~= s then
+            s.level, s.coin, changed = account.level, account.coin, true
+        end
         local sources = {}
         for _, key in ipairs({ "at", "reply", "message", "posts" }) do
             if enabled(key) or (key == "message" and cfg.system) then sources[#sources + 1] = key end
@@ -466,9 +600,6 @@ function refresh(manual)
                 for _, source in ipairs(sources) do
                     if results[source] then changed = merge(s, source, results[source], fresh) or changed end
                 end
-                if manual then
-                    for uid, photo in pairs(s.faces) do if not photo then s.faces[uid] = nil end end
-                end
                 notice = failed and "部分消息同步失败，将稍后重试"
                     or (enabled("posts") and rss_failures > 0 and "新帖订阅暂不可用，稍后重试" or nil)
                 for _, name in ipairs(kinds) do if fresh[name] then alert(fresh[name]) end end
@@ -476,13 +607,24 @@ function refresh(manual)
                     s.loading, s.status = false, notice
                     publish()
                     show_page()
-                end
+                else portraits(s) end
                 failures = failed and math.min(failures + 1, 4) or 0
                 local rss_only = #sources == 1 and sources[1] == "posts"
-                if #sources > 0 then later(backoff(failures, rss_only and (rss_next - os.time()) * 1000)) end
+                -- 即使所有消息渠道关闭，也只用原有定时器在换日或待确认时唤醒。
+                local now = os.time()
+                local next_check = ((s.day + 1) * 86400 - 8 * 3600)
+                if s.sign_retry then next_check = math.min(next_check, s.sign_retry) end
+                local delay = math.max(1, next_check - now) * 1000
+                if #sources > 0 then delay = math.min(delay, backoff(failures, rss_only and (rss_next - now) * 1000)) end
+                later(delay)
                 return
             end
             if kind == "posts" and os.time() < rss_next then return next_source(i + 1) end
+            -- 计数为零时无需取列表。非零时仍按消息编号核对，避免一读一增导致总数不变而漏报。
+            if counts and counts[kind] == 0 then
+                results[kind] = {}
+                return next_source(i + 1)
+            end
             request(kind, function(result, reason, retry)
                 if result and result.items then
                     results[kind] = result.items
@@ -490,13 +632,39 @@ function refresh(manual)
                 elseif kind == "posts" then
                     rss_failures = math.min(rss_failures + 1, 4)
                     rss_next = os.time() + math.ceil(backoff(rss_failures, retry) / 1000)
-                elseif reason == "blocked" or reason == "expired" or reason == "unauthorized" or reason == "limited" then
+                elseif stops_batch(reason) then
                     return unavailable(reason, retry)
                 else failed = true end
                 next_source(i + 1)
             end)
         end
-        next_source(1)
+        if account == s then return next_source(1) end
+        check_in(s, cfg.auto_sign and not switched, sign_for == s, function(signed_now)
+            -- 签到后可能升级；重新读取余额和等级，不把奖励直接累加到旧快照。
+            if signed_now then
+                -- 复查失败、限流或被设置变更打断时，保留收益并安排只读补查。
+                if s.gain then s.sign_retry = os.time() + 60 end
+                return request("profile", function(current, reason, retry)
+                    if stops_batch(reason) then return unavailable(reason, retry) end
+                    if current then
+                        if current.uid ~= s.uid then return batch(current) end
+                        s.level, s.coin = current.level or s.level, current.coin or s.coin
+                        if s.gain then s.sign_retry = nil end
+                    end
+                    next_source(1)
+                end)
+            end
+            next_source(1)
+        end)
+    end
+    -- 首次同步及手动刷新核对本人资料。定时检查使用当前独占会话，先读未读数。
+    if not state or manual or state.day ~= today() or (state.sign_retry and os.time() >= state.sign_retry) then
+        return request("profile", batch)
+    end
+    if not (cfg.at or cfg.reply or cfg.message or cfg.system) then return batch(state) end
+    request("counts", function(counts, err, retry_ms)
+        if not counts then return unavailable(err, retry_ms) end
+        batch(state, nil, nil, counts)
     end)
 end
 
@@ -584,7 +752,7 @@ local function logout(ctx)
     request("logout", function(ok, err)
         ns.close()
         -- 无效标识没有可访问的会话目录，只移除用户明确要求清除的凭据槽。
-        if not ok and err ~= "invalid" then
+        if (not ok and err ~= "invalid") or not pcall(island.secrets.delete, slot .. ":sign") then
             clearing = "retry"
             notice = marked and "清除未完成，请重试退出并清除" or "清除失败，关闭或重载可能恢复原会话，请先重试"
             return show_page()
@@ -606,14 +774,26 @@ island.preferences { mount = function(ctx)
             on_click = function() login(ctx) end }
         local clear = profile and prefs.action { label = "退出并清除", style = "destructive", loading = clearing == true,
             on_click = function() logout(ctx) end } or nil
-        local info = notice or (state and "已登录，正在通过 HTTP 同步。"
+        local s = state
+        local info = notice or (s and ("已登录 · 等级 Lv." .. (s.level or "—") .. " · 鸡腿 " .. (s.coin or "—") .. " 个")
             or "在独立的 Edge WebView2 窗口登录 NodeSeek，成功后自动同步消息和新帖。")
+        local sign = s and not (s.day == today() and s.signed) and prefs.action {
+            label = "立即签到", loading = s.checking, disabled = gate ~= nil or s.loading,
+            on_click = function()
+                if s ~= state or gate or s.checking or s.loading or (s.day == today() and s.signed) then return end
+                pause()
+                refresh(true, s)
+            end,
+        }
         return prefs.page { tabs = {{ id = "account", title = "社区消息", children = {
             prefs.section { title = state and state.name or "NodeSeek", description = info,
                 actions = clearing and { clear } or { login_action, clear }, children = {
                     prefs.row { title = "专用会话由当前 Windows 用户加密保存",
                         description = "帖子和私信在默认浏览器打开，可能需要单独登录。" },
                 } },
+            prefs.section { title = "每日签到", description = s and sign_status(s) or "登录后可签到",
+                actions = sign and { sign } or nil,
+                children = { prefs.settings_section { keys = { "auto_sign", "sign_mode" } } } },
             prefs.section { title = "计入未读并提醒",
                 description = "退出会清除专用会话、网页资料和本机未读。待阅仍可能包含私信片段，可逐条清除，停用或重载插件也会清除。",
                 children = { prefs.settings_section { keys = { "at", "reply", "message", "system" } } } },
@@ -642,7 +822,7 @@ island.on("settings", function(settings)
         end
         publish()
     end
-    refresh()
+    refresh(cfg.auto_sign and not previous.auto_sign)
 end)
 island.on("island.nodeseek.closed", function()
     if authorizing then refresh() end

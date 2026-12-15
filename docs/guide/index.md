@@ -28,7 +28,7 @@ if (!(Test-Path .\dev\my-status.lua)) { Copy-Item .\sdk\examples\my-status.lua .
 
 **正式版**：接下来[打包并导入示例](publish.md)，跳过源码监听。
 
-**Debug 或 `dev-tools` 构建**：从托盘退出正在运行的 Island，再监听入口的**父目录**：
+**Debug 或 `dev-tools` 构建**：从托盘退出正在运行的 NodeLane Island，再监听入口的**父目录**：
 
 ```powershell
 & $island --dev-plugins .\dev
@@ -38,7 +38,7 @@ if (!(Test-Path .\dev\my-status.lua)) { Copy-Item .\sdk\examples\my-status.lua .
 
 ## 3. 验证更新
 
-1. 打开「Island 插件与偏好 → 插件 → 已安装 → 我的状态」。
+1. 打开「NodeLane Island 插件与偏好 → 插件 → 已安装 → 我的状态」。
 2. 在「设置」把「显示文字」改为「忙碌」。
 3. 切到「渠道与诊断」，核对「当前状态」的预览和桌面读数。
 

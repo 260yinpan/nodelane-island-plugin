@@ -1,5 +1,5 @@
 #[allow(dead_code, reason = "复用 Lua 5.1 绑定与宿主看门狗，仅读取布尔选项")]
-#[path = "../../island-http/src/lua.rs"]
+#[path = "../../lua.rs"]
 mod lua;
 
 use super::{Options, Sampler};

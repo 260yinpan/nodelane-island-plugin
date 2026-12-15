@@ -1,6 +1,6 @@
 use super::*;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::PathBuf,
     time::Duration,
@@ -18,6 +18,7 @@ fn grant(until: u64) -> session::Grant {
         "session",
         &"synthetic-only".encode_utf16().collect::<Vec<_>>(),
         until,
+        "synthetic client/1",
     )
     .unwrap()
 }
@@ -33,10 +34,15 @@ fn rejects_invalid_profiles_and_grants() {
     ] {
         assert!(!session::valid(id));
     }
-    assert!(session::Grant::new("session", &[13], 0).is_err());
-    assert!(session::Grant::new("unrelated", &[65], 0).is_err());
+    for value in [&[13][..], &[65, 0, 66], &[59]] {
+        assert!(session::Grant::new("session", value, 0, "test").is_err());
+    }
+    for agent in ["", " ", "agent\r\nX: injected", "agent\0other"] {
+        assert!(session::Grant::new("session", &[65], 0, agent).is_err());
+    }
+    assert!(session::Grant::new("unrelated", &[65], 0, "test").is_err());
     assert!(matches!(
-        session::Grant::new("session", &[65], 1),
+        session::Grant::new("session", &[65], 1, "test"),
         Err("expired")
     ));
 }
@@ -103,6 +109,26 @@ fn run(id: &str) {
     let (resume, released) = mpsc::channel();
     let responder = thread::spawn(move || {
         for (status, body) in [
+            (
+                "200 OK\r\nSet-Cookie: theme=blue; Path=/; Max-Age=3600\r\nSet-Cookie: token=other; Path=/\r\nSet-Cookie: session=other; Path=/\r\nSet-Cookie: sortBy=postTime; Path=/",
+                r#"<script id="temp-script">eyJ1c2VyIjp7Im1lbWJlcl9pZCI6NywibWVtYmVyX25hbWUiOiJkZW1vIn19</script>"#,
+            ),
+            (
+                "200 OK\r\nSet-Cookie: theme=; Path=/; Max-Age=0",
+                r#"{"data":{"atMe":2,"reply":0,"message":1}}"#,
+            ),
+            ("200 OK", r#"{"success":true,"data":[]}"#),
+            (
+                "200 OK\r\nRetry-After: 1200",
+                r#"{"success":false,"code":429}"#,
+            ),
+            ("502 Bad Gateway", ""),
+            ("200 OK", r#"{"success":true,"gain":5,"current":211}"#),
+            (
+                "500 Internal Server Error",
+                r#"{"success":false,"message":"今天已完成签到，请勿重复操作"}"#,
+            ),
+            ("stale", OK.1),
             OK,
             OK,
             OK,
@@ -122,14 +148,73 @@ fn run(id: &str) {
                 .map_while(Result::ok)
                 .take_while(|l| !l.is_empty())
                 .collect::<Vec<_>>();
+            let mut cookies = lines
+                .iter()
+                .filter(|line| line.to_ascii_lowercase().starts_with("cookie:"));
+            let expected = if body.contains("atMe") {
+                "Cookie: theme=blue; session=synthetic-only"
+            } else {
+                "Cookie: session=synthetic-only"
+            };
+            assert!(cookies.next().unwrap().eq_ignore_ascii_case(expected));
+            assert!(cookies.next().is_none());
             assert!(
                 lines
                     .iter()
-                    .any(|line| line.eq_ignore_ascii_case("Cookie: session=synthetic-only"))
+                    .any(|line| line.eq_ignore_ascii_case("User-Agent: synthetic client/1"))
             );
+            let referer = if lines[0].starts_with("GET /api/notification/message/") {
+                "Referer: https://www.nodeseek.com/notification"
+            } else if lines[0].starts_with("GET /api/account/credit/") {
+                assert_eq!(lines[0], "GET /api/account/credit/page-1 HTTP/1.1");
+                "Referer: https://www.nodeseek.com/credit"
+            } else {
+                "Referer: https://www.nodeseek.com/"
+            };
+            if lines[0].contains("/api/attendance") {
+                let random = status.starts_with("502");
+                assert_eq!(
+                    lines[0],
+                    format!("POST /api/attendance?random={random} HTTP/1.1")
+                );
+                for expected in [
+                    "Origin: https://www.nodeseek.com",
+                    "Content-Length: 0",
+                    "X-Requested-With: XMLHttpRequest",
+                ] {
+                    assert!(lines.iter().any(|h| h.eq_ignore_ascii_case(expected)));
+                }
+            }
+            assert!(lines.iter().any(|line| line.eq_ignore_ascii_case(referer)));
+            if body.contains("atMe") {
+                assert_eq!(lines[0], "GET /api/notification/unread-count HTTP/1.1");
+            }
+            if lines[0].starts_with("GET / ") {
+                assert!(
+                    lines
+                        .iter()
+                        .any(|line| line.starts_with("Accept: text/html"))
+                );
+                assert!(
+                    !lines
+                        .iter()
+                        .any(|line| line.starts_with("X-Requested-With:"))
+                );
+            }
             if status == "wait" {
                 started.send(()).unwrap();
                 released.recv_timeout(Duration::from_secs(5)).unwrap();
+                continue;
+            }
+            if status == "stale" {
+                started.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(5)).unwrap();
+                write!(socket, "HTTP/1.1 200 OK\r\nConnection: close\r\nSet-Cookie: theme=stale; Path=/; Max-Age=3600\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+                started.send(()).unwrap();
                 continue;
             }
             let (status, len) = match status {
@@ -145,10 +230,42 @@ fn run(id: &str) {
         }
     });
     let (w, rx) = worker(&profile);
-    for _ in 0..3 {
-        assert_eq!(call(&w, &rx, "at"), Ok(r#"{"items":[]}"#.into()));
+    assert_eq!(
+        call(&w, &rx, "profile"),
+        Ok(r#"{"name":"demo","uid":"7"}"#.into())
+    );
+    assert_eq!(session::load(&profile).unwrap().cookies.lines().count(), 1);
+    assert_eq!(
+        call(&w, &rx, "counts"),
+        Ok(r#"{"at":2,"message":1,"reply":0}"#.into())
+    );
+    assert_eq!(session::load(&profile).unwrap().cookies.lines().count(), 0);
+    assert_eq!(
+        call(&w, &rx, "attendance"),
+        Ok(r#"{"signed":false}"#.into())
+    );
+    assert_eq!(call(&w, &rx, "attendance"), Err(("limited", Some(1200000))));
+    // 随机签到的 502 不应触发自动重发，下一次 POST 必须是明确选择的固定模式。
+    assert_eq!(call(&w, &rx, "sign_random"), Err(("network", None)));
+    assert_eq!(
+        call(&w, &rx, "sign_fixed"),
+        Ok(r#"{"coin":211,"gain":5,"signed":true}"#.into())
+    );
+    assert_eq!(call(&w, &rx, "sign_fixed"), Err(("network", None)));
+    // 在收完响应但还未提交结果时撤销。下一请求和重载均不能继承该响应的 Cookie。
+    assert!(w.request("at".into()));
+    waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+    {
+        let mut state = w.state.lock().unwrap();
+        resume.send(()).unwrap();
+        waiting.recv_timeout(Duration::from_secs(6)).unwrap();
+        state.cancel();
+    }
+    for kind in ["at", "reply", "message"] {
+        assert_eq!(call(&w, &rx, kind), Ok(r#"{"items":[]}"#.into()));
         assert_eq!(w.authorization(), None);
     }
+    assert_eq!(session::load(&profile).unwrap().cookies.lines().count(), 0);
     assert_eq!(call(&w, &rx, "at"), Err(("limited", Some(7000))));
     assert_eq!(call(&w, &rx, "at"), Err(("blocked", None)));
     w.stop();

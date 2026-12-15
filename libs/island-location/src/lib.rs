@@ -1,7 +1,7 @@
 //! 由插件消息泵读取一次 Windows 定位，不向系统注册可能晚于 DLL 卸载的回调。
 
 #[allow(dead_code, reason = "复用 Lua 5.1 绑定和宿主 ABI 校验")]
-#[path = "../../island-http/src/lua.rs"]
+#[path = "../../lua.rs"]
 mod lua;
 
 use lua::{Function, Lua};

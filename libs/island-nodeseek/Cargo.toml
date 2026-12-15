@@ -9,19 +9,22 @@ crate-type = ["cdylib"]
 
 [dependencies]
 base64 = "0.22"
+curl = { version = "0.4.51", default-features = false, features = ["ssl", "static-curl", "http2", "poll_7_68_0"] }
+curl-sys = { version = "0.4.91", default-features = false }
 roxmltree = "0.21"
 serde_json = "1"
 webview2-com = "=0.39.1"
 windows = { version = "=0.62.2", features = [
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
-    "Win32_Networking_WinHttp",
+    "Win32_Graphics_Imaging",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
-    "Win32_System_SystemInformation",
     "Win32_System_Threading",
-    "Win32_System_Time",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

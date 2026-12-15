@@ -3,9 +3,10 @@
 @id          bilibili
 @name        哔哩哔哩
 @description 扫码登录 B 站，查看通知详情、本机未读与每日签到
-@version     0.1.6
-@author      Island
+@version     0.1.7
+@author      NodeLane
 @api         1
+@min_host    0.4.2
 @icon        bilibili.store/icon.png
 ==/IslandPlugin==
 
@@ -618,7 +619,7 @@ local api, im = "https://api.bilibili.com/x/", "https://api.vc.bilibili.com/"
 local sessions = im .. "session_svr/v1/session_svr/"
 local web = "&build=0&mobi_app=web"
 
--- HTTP 模块最多八个在途请求；同步只占四个，给头像、签到等操作留余量。
+-- 插件将每批消息同步限制为四路并发，避免集中请求 B 站接口。
 local function batch(tasks, done)
     local index, remaining = 0, #tasks
     if remaining == 0 then return done() end

@@ -30,12 +30,13 @@ Pop-Location
 
 将 `plugins/<id>.lua` 所需的 DLL 登记到[打包清单](scripts/pack.ps1)的 `$modules`。`sdk/examples/` 不参加批量发行。
 
+在仓库根目录运行以下命令，一次打包全部官方插件。CLI 默认使用 Windows 凭据管理器中的签名身份。
+
 ```powershell
-.\scripts\pack.ps1 -Key D:\keys\author.ed25519 -Only battery,devices,privacy,timer
-.\scripts\pack.ps1 -Only bilibili,media,network,nodeseek,resources,translate,weather
+.\scripts\pack.ps1
 ```
 
-按上一版签名身份分批打包，换签会隔离已保存的插件凭据。`-Key` 指向仓库外的 32 字节 Ed25519 原始种子，省略时使用 CLI 在 Windows 凭据管理器中的身份。省略 `-Only` 打包全部插件；`-Cli` 默认使用相邻宿主的 `target\release\island-cli.exe`。
+`-Only` 仅打包指定的插件 ID，多个 ID 用逗号分隔。`-Key` 可指定仓库外的 32 字节 Ed25519 原始种子文件。`-Cli` 默认使用相邻宿主的 `target\release\island-cli.exe`。
 
 发行内容变化时提高 `@version`。`plugins/<id>.store/` 中放入 `icon.png` 和实际运行宿主预览得到的 `expanded.png`。先把截图上传至 `https://island.nodelane.net/store/<id>/<version>/expanded.png`，更新同级 `screenshots.json` 的直链和替代文本，再打包。CLI 获取线上原图并签入摘要，`packages` 联测与本地原图核对。
 

@@ -3,8 +3,8 @@
 @id          media
 @name        正在播放
 @description 系统媒体播控、音量与同步歌词
-@version     0.2.4
-@author      Island
+@version     0.2.5
+@author      NodeLane
 @api         1
 @icon        media.store/icon.png
 ==/IslandPlugin==

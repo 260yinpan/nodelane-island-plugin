@@ -7,7 +7,7 @@ use std::{
 };
 
 pub fn install_stdlib(lib: &Path) -> io::Result<()> {
-    const NAMES: [&str; 4] = ["utf8", "http", "json", "process"];
+    const NAMES: [&str; 3] = ["utf8", "json", "process"];
     static DIR: LazyLock<PathBuf> = LazyLock::new(|| cdylib::build(&NAMES, false));
     fs::create_dir_all(lib)?;
     for name in NAMES {

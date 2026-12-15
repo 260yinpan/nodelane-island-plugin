@@ -5,6 +5,7 @@ use base64::{
 };
 use roxmltree::{Document, ParsingOptions};
 use serde_json::{Value, json};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const ORIGIN: &str = "https://www.nodeseek.com";
 const INVALID: &str = "invalid";
@@ -29,10 +30,34 @@ fn text(v: &Value) -> Option<&str> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
+fn integer(v: &Value) -> Option<i32> {
+    v.as_i64()
+        .and_then(|v| v.try_into().ok())
+        .or_else(|| v.as_str()?.parse().ok())
+}
+
+pub fn sign(kind: &str) -> bool {
+    matches!(kind, "sign_random" | "sign_fixed")
+}
+
+pub fn request_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "profile" | "counts" | "at" | "reply" | "message" | "attendance"
+    ) || sign(kind)
+}
+
 pub fn url(kind: &str, id: Option<&str>, floor: Option<&str>) -> Option<String> {
     let path = match (kind, id, floor) {
         ("login", None, None) => "/signIn.html",
         ("profile", None, None) => "/",
+        ("attendance", page, None) => {
+            let page = number(page.unwrap_or("1")).filter(|p| (1..=10).contains(p))?;
+            return Some(format!("{ORIGIN}/api/account/credit/page-{page}"));
+        }
+        ("sign_random", None, None) => "/api/attendance?random=true",
+        ("sign_fixed", None, None) => "/api/attendance?random=false",
+        ("counts", None, None) => "/api/notification/unread-count",
         ("at", None, None) => "/api/notification/at-me/list?page=1",
         ("reply", None, None) => "/api/notification/reply-to-me/list?page=1",
         ("message", None, None) => "/api/notification/message/list?page=1",
@@ -98,7 +123,72 @@ fn profile(html: &str) -> Result<Value, &'static str> {
     let user = &config["user"];
     let uid = id(&user["member_id"]).ok_or("expired")?;
     let name = text(&user["member_name"]).ok_or(INVALID)?;
-    Ok(json!({"uid": uid, "name": clean(name, 48)}))
+    let mut account = json!({"uid": uid, "name": clean(name, 48)});
+    if let Some(level) = integer(&user["rank"])
+        .or_else(|| integer(&user["level"]))
+        .filter(|n| *n >= 0)
+    {
+        account["level"] = json!(level);
+    }
+    if let Some(coin) = integer(&user["coin"]) {
+        account["coin"] = json!(coin);
+    }
+    Ok(account)
+}
+
+// 官网流水用 UTC 时间，签到按北京时间零点换日，与系统当前时区无关。
+fn day(seconds: u64) -> u64 {
+    (seconds + 8 * 3600) / 86400
+}
+
+fn ledger_day(v: &Value) -> Option<u64> {
+    let t = v.as_str()?.strip_suffix('Z')?;
+    let t = if let Some((stamp, ms)) = t.split_once('.') {
+        if ms.len() != 3 || number(ms).is_none() {
+            return None;
+        }
+        stamp
+    } else {
+        t
+    };
+    let pattern = b"0000-00-00T00:00:00";
+    if t.len() != pattern.len()
+        || !t.bytes().zip(pattern).all(|(c, &p)| {
+            if p == b'0' {
+                c.is_ascii_digit()
+            } else {
+                c == p
+            }
+        })
+    {
+        return None;
+    }
+    // curl_getdate 接受 YYYYMMDD HH:MM:SS GMT，不识别 ISO 8601 的 T 与毫秒。
+    super::transport::unix_seconds(&format!("{} {} GMT", t[..10].replace('-', ""), &t[11..]))
+        .map(day)
+}
+
+fn attendance(root: &Value, today: u64) -> Result<Value, &'static str> {
+    // 只查本人的倒序流水；其他收入和余额都不是签到收益，零鸡腿也是已签到。
+    let rows = root["data"].as_array().ok_or(INVALID)?;
+    for row in rows {
+        let row_day = ledger_day(&row[3]).ok_or(INVALID)?;
+        if row_day < today {
+            return Ok(json!({"signed":false}));
+        }
+        let reason = text(&row[2]).ok_or(INVALID)?;
+        if row_day > today {
+            return Err(INVALID);
+        }
+        if reason.contains("签到收益") && reason.contains("鸡腿") {
+            let gain = integer(&row[0]).filter(|n| *n >= 0).ok_or(INVALID)?;
+            return Ok(json!({"signed":true, "gain":gain}));
+        }
+    }
+    if rows.len() >= 20 {
+        return Ok(json!({"more":true}));
+    }
+    Ok(json!({"signed":false}))
 }
 
 fn notification(kind: &str, row: &Value) -> Option<Value> {
@@ -117,12 +207,17 @@ fn notification(kind: &str, row: &Value) -> Option<Value> {
             "title": clean(text(&row["content"]).unwrap_or("[非文字消息]"), 100),
         }));
     }
-    let actor = text(&row["commenter_name"]).or_else(|| text(&row["username"]))?;
+    // 两种列表字段成对读取，不能把单独出现的会员编号当作评论者编号。
+    let (actor, uid) = if let Some(name) = text(&row["commenter_name"]) {
+        (name, id(&row["commenter_id"]))
+    } else {
+        (text(&row["username"])?, id(&row["member_id"]))
+    };
     let title = text(&row["title"]).or_else(|| text(&row["post_title"]))?;
     Some(json!({
         "id": id(&row["id"])?, "kind": kind, "unread": unread,
         "actor": clean(actor, 48), "title": clean(title, 128),
-        "uid": id(&row["commenter_id"]).or_else(|| id(&row["member_id"])),
+        "uid": uid,
         "post": id(&row["post_id"])?, "floor": id(&row["floor_id"]),
         "comment_id": id(&row["comment_id"]),
     }))
@@ -181,18 +276,38 @@ fn items(rows: impl Iterator<Item = Option<Value>>) -> Result<Value, &'static st
     Ok(json!({"items": items}))
 }
 
+fn counts(root: &Value) -> Result<Value, &'static str> {
+    // 未读数可能在顶层或下一层。三组必须来自同一对象，缺字段不能当成零。
+    let objects = root.as_object().ok_or(INVALID)?;
+    for row in std::iter::once(root).chain(objects.values()) {
+        let count = |names: &[&str]| {
+            names.iter().find_map(|name| {
+                let v = row.get(name)?;
+                v.as_u64()
+                    .or_else(|| number(v.as_str()?))
+                    .and_then(|n| u32::try_from(n).ok())
+            })
+        };
+        if let (Some(at), Some(reply), Some(message)) = (
+            count(&["atMe", "at_me", "mention"]),
+            count(&["reply", "replyCount"]),
+            count(&["message", "messages", "msg"]),
+        ) {
+            return Ok(json!({"at": at, "reply": reply, "message": message}));
+        }
+    }
+    Err(INVALID)
+}
+
 pub fn parse(kind: &str, body: &[u8]) -> Result<Value, &'static str> {
     if body.len() > LIMIT {
         return Err(INVALID);
     }
-    let key = match kind {
+    match kind {
         "profile" => return profile(std::str::from_utf8(body).map_err(|_| INVALID)?),
         "posts" => return posts(std::str::from_utf8(body).map_err(|_| INVALID)?),
-        "at" => "atList",
-        "reply" => "replyList",
-        "message" => "msgArray",
-        _ => return Err(INVALID),
-    };
+        _ => {}
+    }
     let root: Value = serde_json::from_slice(body).map_err(|_| INVALID)?;
     if root["success"] == false {
         return Err(match id(&root["code"]).as_deref() {
@@ -202,6 +317,32 @@ pub fn parse(kind: &str, body: &[u8]) -> Result<Value, &'static str> {
             _ => INVALID,
         });
     }
+    let key = match kind {
+        "attendance" if root["success"] == true => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| INVALID)?;
+            return attendance(&root, day(now.as_secs()));
+        }
+        "sign_random" | "sign_fixed" if root["success"] == true => {
+            let mut receipt = json!({"signed": true});
+            if let Some(gain) = integer(&root["gain"])
+                .or_else(|| integer(&root["amount"]))
+                .filter(|n| *n >= 0)
+            {
+                receipt["gain"] = json!(gain);
+            }
+            if let Some(coin) = integer(&root["current"]).or_else(|| integer(&root["coin"])) {
+                receipt["coin"] = json!(coin);
+            }
+            return Ok(receipt);
+        }
+        "counts" => return counts(&root),
+        "at" => "atList",
+        "reply" => "replyList",
+        "message" => "msgArray",
+        _ => return Err(INVALID),
+    };
     let rows = [&root[key], &root["data"][key], &root["data"]]
         .into_iter()
         .find_map(Value::as_array)
@@ -250,7 +391,7 @@ mod tests {
 
     #[test]
     fn profile_returns_only_display_fields_and_fails_closed() {
-        let data = json!({"user":{"member_id":"42","member_name":"示例","email":"hidden@example.test","token":"synthetic"}}).to_string();
+        let data = json!({"user":{"member_id":"42","member_name":"示例","rank":"3","coin":0,"email":"hidden@example.test","token":"synthetic"}}).to_string();
         for engine in [STANDARD, STANDARD_NO_PAD] {
             let html = format!(
                 r#"<script id="temp-script" type="data">{}</script>"#,
@@ -258,7 +399,7 @@ mod tests {
             );
             assert_eq!(
                 parse("profile", html.as_bytes()).unwrap(),
-                json!({"uid":"42","name":"示例"})
+                json!({"uid":"42","name":"示例","level":3,"coin":0})
             );
         }
         assert_eq!(
@@ -272,6 +413,83 @@ mod tests {
         assert_eq!(
             parse("profile", br#"<script id="temp-script">!</script>"#),
             Err(INVALID)
+        );
+    }
+
+    #[test]
+    fn attendance_uses_beijing_midnight_and_only_returns_the_daily_gain() {
+        let today = day(1_735_689_600); // 2025-01-01 00:00 UTC
+        let yesterday = json!([5, 230, "签到收益5个鸡腿", "2024-12-31T15:59:59.999Z"]);
+        let reward = json!(["+7", 237, "签到收益7个鸡腿", "2024-12-31T16:00:00.000Z"]);
+        let comment = json!([1, 238, "回帖奖励", "2025-01-01T15:59:59Z"]);
+        let check = |rows: Value| attendance(&json!({"data":rows}), today);
+        assert_eq!(
+            check(json!([comment, reward, yesterday])),
+            Ok(json!({"signed":true,"gain":7}))
+        );
+        assert_eq!(
+            check(json!([comment, yesterday])),
+            Ok(json!({"signed":false}))
+        );
+        assert_eq!(check(json!([])), Ok(json!({"signed":false})));
+        assert_eq!(check(json!(vec![comment; 20])), Ok(json!({"more":true})));
+        assert_eq!(
+            check(json!([[0, 230, "签到收益0个鸡腿", "2025-01-01T10:00:00Z"]])),
+            Ok(json!({"signed":true,"gain":0}))
+        );
+        assert_eq!(
+            check(json!([[2, 230, "鸡腿", "2025-01-01T16:00:00Z"]])),
+            Err(INVALID)
+        );
+        assert_eq!(check(json!([[2, 230, "鸡腿", "bad date"]])), Err(INVALID));
+        assert_eq!(check(json!([{}])), Err(INVALID));
+        assert_eq!(parse("attendance", br#"{"data":[]}"#), Err(INVALID));
+        assert_eq!(url("attendance", Some("11"), None), None);
+    }
+
+    #[test]
+    fn only_confirmed_sign_ins_have_a_receipt_and_balance_is_not_gain() {
+        assert_eq!(
+            parse(
+                "sign_random",
+                br#"{"success":true,"gain":7,"current":809,"secret":1}"#
+            ),
+            Ok(json!({"signed":true,"gain":7,"coin":809}))
+        );
+        assert_eq!(
+            parse("sign_fixed", br#"{"success":true,"current":4071}"#),
+            Ok(json!({"signed":true,"coin":4071}))
+        );
+        assert_eq!(
+            parse("sign_fixed", br#"{"success":false,"gain":5}"#),
+            Err(INVALID)
+        );
+        assert_eq!(
+            parse("sign_random", br#"{"success":false,"code":"429"}"#),
+            Err("limited")
+        );
+    }
+
+    #[test]
+    fn counts_accept_known_shapes_and_reject_partial_or_invalid_responses() {
+        for raw in [
+            r#"{"reply":1,"atMe":0,"message":2,"hidden":"discard"}"#,
+            r#"{"data":{"replyCount":"1","at_me":"0","msg":"2"}}"#,
+        ] {
+            assert_eq!(
+                parse("counts", raw.as_bytes()),
+                Ok(json!({"reply":1,"at":0,"message":2}))
+            );
+        }
+        for raw in [
+            r#"{"reply":1,"atMe":0}"#,
+            r#"{"reply":1,"atMe":0,"message":-1}"#,
+        ] {
+            assert_eq!(parse("counts", raw.as_bytes()), Err(INVALID));
+        }
+        assert_eq!(
+            parse("counts", br#"{"success":false,"code":401}"#),
+            Err("expired")
         );
     }
 
@@ -291,6 +509,10 @@ mod tests {
                 }]})
             );
         }
+        let mut row = json!({"id":1,"post_id":8,"title":"帖子","username":"会员","member_id":9});
+        assert_eq!(notification("at", &row).unwrap()["uid"], "9");
+        row["commenter_name"] = json!("评论者");
+        assert!(notification("reply", &row).unwrap()["uid"].is_null());
     }
 
     #[test]
