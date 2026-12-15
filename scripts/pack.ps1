@@ -23,6 +23,7 @@ $modules = [ordered]@{
     network = @('network')
     nodeseek = @('http', 'json', 'nodeseek')
     privacy = @()
+    qq = @()
     resources = @('resources')
     timer = @()
     translate = @('clipboard', 'http', 'json', 'selection', 'utf8')

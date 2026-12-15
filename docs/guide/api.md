@@ -9,6 +9,7 @@
 | 发布内容、监听事件、读写设置 | 宿主全局表 `island` |
 | 组合桌面内容 | `island.ui` 或 `require "island.presentation"` |
 | 编辑偏好 | `island.prefs` 或 `require "island.forms"` |
+| 接收指定应用的新系统通知 | `island.notifications.watch`（`@min_host 0.4.1`，用户按来源开启） |
 | 请求网络、运行进程、读系统状态 | 插件[随包携带的模块](../modules/index.md)，例如 `island.http` |
 | 从工作线程投递事件 | [原生桥接](../examples/native.md) `IslandApi`，ABI 2 |
 
