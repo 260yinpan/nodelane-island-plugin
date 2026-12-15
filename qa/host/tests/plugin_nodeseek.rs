@@ -8,7 +8,7 @@ mod preview;
 mod support;
 
 use island_core::{
-    activity::{ActivityId, HostCommand},
+    activity::{ActivityId, ActivitySnapshot, ExpandedSize, HostCommand},
     arbiter::Owner,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint},
     prefs::{ActionId, PrefsNode},
@@ -99,15 +99,19 @@ fn step(host: &PluginHost, input: &str) -> Vec<HostCommand> {
     }
 }
 
-fn inbox(commands: &[HostCommand]) -> Layout {
-    let v = commands
+fn inbox_activity(commands: &[HostCommand]) -> &ActivitySnapshot {
+    commands
         .iter()
         .rev()
         .find_map(|cmd| match cmd {
-            HostCommand::Upsert(s) => Some(&s.views),
+            HostCommand::Upsert(s) if s.id.id.as_ref() == "inbox" => Some(s.as_ref()),
             _ => None,
         })
-        .expect("未显示账号");
+        .expect("未显示账号")
+}
+
+fn inbox(commands: &[HostCommand]) -> Layout {
+    let v = &inbox_activity(commands).views;
     layout::expanded(v, v.expanded.size, 1280., &Monospace)
 }
 
@@ -204,7 +208,7 @@ fn window_closed(host: &PluginHost) {
 fn background_checks_use_counts_then_only_unread_lists() {
     let f = files(SIGNED);
     let mut host = f.start();
-    empty_round(&host);
+    assert!(!inbox_activity(&empty_round(&host)).active);
     step(&host, "timer 60000");
     step(&host, "absent profile");
     step(&host, QUIET);
@@ -216,10 +220,9 @@ fn background_checks_use_counts_then_only_unread_lists() {
         step(&host, r#"counts {"at":0,"reply":0,"message":1}"#);
         step(&host, "absent at");
         step(&host, "absent reply");
-        assert_eq!(
-            channels(&step(&host, &MESSAGE.replace("99", id))),
-            ["message"]
-        );
+        let cmds = step(&host, &MESSAGE.replace("99", id));
+        assert_eq!(channels(&cmds), ["message"]);
+        assert!(inbox_activity(&cmds).active);
     }
     step(&host, "timer 60000");
     assert!(has(
@@ -242,9 +245,8 @@ fn old_unread_has_no_alert_and_new_comments_are_combined() {
     let cmds = step(&host, MESSAGE);
     assert!(channels(&cmds).is_empty());
     assert!(has(&inbox(&cmds), "1 条未读"));
-    let HostCommand::Upsert(activity) = &cmds[0] else {
-        panic!("没有社区消息")
-    };
+    let activity = inbox_activity(&cmds);
+    assert!(activity.active);
     let ViewKind::Pager { open_from, .. } = &activity.views.expanded.bottom.as_ref().unwrap().kind
     else {
         panic!("没有最近消息")
@@ -270,8 +272,18 @@ fn old_unread_has_no_alert_and_new_comments_are_combined() {
     assert_eq!(faces(&minimal), [0]);
     assert_eq!(faces(&inbox(&cmds)), [0]);
     step(&host, "face2 403");
-    click(&host, &inbox(&cmds), "reply");
-    click(&host, &inbox(&step(&host, "absent posts")), "back");
+    let mut overview = inbox(&cmds);
+    for kind in ["at", "posts"] {
+        click(&host, &overview, kind);
+        let empty = step(&host, "absent posts");
+        let card = &inbox_activity(&empty).views.expanded;
+        assert_eq!(card.size, ExpandedSize::S);
+        assert!(card.bottom.is_none());
+        let view = inbox(&empty);
+        assert!(has(&view, "暂无未读消息"));
+        click(&host, &view, "back");
+        overview = inbox(&step(&host, "absent posts"));
+    }
     step(&host, "absent face2");
     step(&host, "timer 60000");
     let cmds = messages(&host, COUNTS, MESSAGE);
@@ -290,10 +302,15 @@ fn old_unread_has_no_alert_and_new_comments_are_combined() {
     assert!(repeat.is_empty(), "原帖跳转和重复回执无需重绘");
     assert!(has(&rows, "1 条未读"));
     click(&host, &rows, "read");
-    let read = inbox(&step(&host, "absent posts"));
+    let cmds = step(&host, "absent posts");
+    let read = inbox(&cmds);
     assert!(has(&read, "暂无未读消息"));
+    assert!(inbox_activity(&cmds).active, "私信仍未读");
     click(&host, &read, "back");
-    assert!(has(&inbox(&step(&host, "absent posts")), "1 条未读"));
+    let overview = inbox(&step(&host, "absent posts"));
+    assert!(has(&overview, "1 条未读"));
+    click(&host, &overview, "read");
+    assert!(!inbox_activity(&step(&host, "absent posts")).active);
     assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
 }
 

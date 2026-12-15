@@ -3,7 +3,7 @@
 @id          nodeseek
 @name        NodeSeek
 @description 每日签到，查看鸡腿和等级，接收提及、回复、私信、系统通知和关键词新帖
-@version     0.1.8
+@version     0.1.9
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -162,14 +162,14 @@ local function view(s)
         s.focus = nil
         publish()
     end, { key = "back", accessible_name = "返回消息" })
-    local bottom = pages[1] or ui.text(s.focus == "posts" and not enabled("posts") and "在设置中添加新帖标题关键词" or "暂无这类消息",
-        { color = color.secondary })
+    local bottom = #pages > 1 and ui.pager(pages) or pages[1]
     return {
+        active = total > 0,
         compact = { leading = ui.hstack { spacing = 6, photo, ui.text("NodeSeek", { key = "name" }) },
             trailing = total > 0 and counter(total, "summary") or ui.symbol("Mail", { size = 16, key = "summary", color = color.secondary }) },
         minimal = ui.zstack { align = "end", photo, total > 0 and ui.progress(1,
             { color = color.destructive, frame = { w = 8, h = 8 } }) or nil },
-        expanded = { size = "l", leading = back or avatar(s, s.uid, nil, 56, "avatar"),
+        expanded = { size = bottom and "l" or "s", leading = back or avatar(s, s.uid, nil, 56, "avatar"),
             center = s.focus and p.titles(labels[s.focus], summary) or personal(s, summary),
             trailing = ui.hstack { spacing = 8,
                 ui.button(ui.symbol("Refresh", { size = 16 }), function() refresh(true) end,
@@ -179,7 +179,7 @@ local function view(s)
                     publish()
                 end, { key = "read", disabled = unread == 0, accessible_name = s.focus and "本机此类已读" or "本机全部已读" }),
             },
-            bottom = #pages > 1 and ui.pager(pages) or bottom,
+            bottom = bottom,
         },
     }
 end
