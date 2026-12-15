@@ -26,7 +26,9 @@
 | `message` | `items` 内为会话发送者 `actor`、发送者编号 `uid`、接收者编号 `receiver`、短摘要及系统通知 |
 | `logout` | 空对象 `{}` |
 
-头像和公开 RSS 通过宿主内置的 `island.http`（libcurl）匿名读取，两者只设置完整的 Chrome User-Agent，不携带站内会话。头像地址为 `https://www.nodeseek.com/avatar/{uid}.png`，超时 10 秒。仅解码状态为 200、`Content-Type` 为 `image/*` 且不超过 512 KiB 的响应。媒体类型忽略大小写和分号后的参数。
+提及、回复、私信、系统通知和 RSS 新帖的 `created_at` 为 Unix 秒、站点已格式化的中文相对时间或 `null`。无时区的站内日期按北京时间解析；新帖取 RSS 的 `pubDate`。
+
+头像、公开原帖和 RSS 通过宿主内置的 `island.http`（libcurl）匿名读取，使用完整的 Chrome User-Agent，不携带站内会话。头像地址为 `https://www.nodeseek.com/avatar/{uid}.png`，超时 10 秒。仅解码状态为 200、`Content-Type` 为 `image/*` 且不超过 512 KiB 的响应。媒体类型忽略大小写和分号后的参数。
 
 `image/svg+xml` 头像在插件线程调用一次 `ns.avatar_png(bytes)`，成功返回 140×140 PNG 字节串，失败返回 `nil, "invalid"`。输入限 64 KiB，支持静态几何、图内渐变和裁剪，不加载外部资源或执行脚本。Direct2D 忽略蒙版。其他图片字节直接交给 `ui.image`。
 
@@ -40,6 +42,8 @@
 
 串行读取时跨批次复用工作线程和网络会话。`ns.close()` 取消进行中的请求、丢弃未领取的回执并回收线程，释放临时会话，保留本机持久授权。
 
-`ns.posts(body)` 仅解析 `island.http` 无凭据取得的公开 RSS 字节，成功返回含 `items` 的 JSON 字符串，失败返回 `nil, "invalid"`。只保留标题、作者、帖子编号等摘要，忽略外部链接。
+`ns.posts(body)` 仅解析 `island.http` 无凭据取得的公开 RSS 字节，成功返回含 `items` 的 JSON 字符串，失败返回 `nil, "invalid"`。只保留标题、作者、帖子编号和发布时间等摘要，忽略外部链接。
+
+RSS 缺少楼主编号。对命中的新帖，匿名读取 `https://www.nodeseek.com/post-{post}-1`，将原帖 HTML（限 1 MiB）和 RSS 的 `post`、`actor` 传给 `ns.post_uid(html, post, actor)`。仅当帖子编号和楼主昵称都相符时返回楼主编号字符串，否则返回 `nil, "invalid"`。原帖查询与头像下载共用两个并发槽，按编号复用头像。
 
 [随包模块](index.md)

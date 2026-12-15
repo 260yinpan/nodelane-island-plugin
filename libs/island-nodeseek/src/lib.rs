@@ -209,6 +209,17 @@ extern "C-unwind" fn avatar_png(lua: Lua) -> c_int {
     1
 }
 
+extern "C-unwind" fn post_uid(lua: Lua) -> c_int {
+    let (Ok(html), Ok(post), Ok(actor)) = (lua.text(1), lua.text(2), lua.text(3)) else {
+        return lua.failure("invalid");
+    };
+    let Some(uid) = site::post_uid(&html, &post, &actor) else {
+        return lua.failure("invalid");
+    };
+    lua.push_bytes(uid.as_bytes());
+    1
+}
+
 extern "C-unwind" fn posts(lua: Lua) -> c_int {
     let Ok(body) = lua.bytes(1) else {
         return lua.failure("invalid");
@@ -234,6 +245,7 @@ extern "C-unwind" fn luaopen_island_nodeseek(lua: Lua) -> c_int {
         (c"poll", poll),
         (c"abort", abort),
         (c"avatar_png", avatar_png),
+        (c"post_uid", post_uid),
         (c"posts", posts),
         (c"close", close),
     ]);

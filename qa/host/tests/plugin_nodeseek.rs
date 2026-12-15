@@ -8,7 +8,9 @@ mod preview;
 mod support;
 
 use island_core::{
-    activity::{ActivityId, ActivitySnapshot, ExpandedSize, HostCommand},
+    activity::{
+        ActivityId, ActivitySnapshot, AlertEndReason, AlertSnapshot, ExpandedSize, HostCommand,
+    },
     arbiter::Owner,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint},
     prefs::{ActionId, PrefsNode},
@@ -131,19 +133,26 @@ fn faces(v: &Layout) -> Vec<u8> {
         .collect()
 }
 
-fn check_sender(cmds: &[HostCommand], kind: &str, name: &str, expected: &[u8]) {
-    let v = cmds
+fn alert<'a>(cmds: &'a [HostCommand], kind: &str) -> &'a AlertSnapshot {
+    let alert = cmds
         .iter()
         .find_map(|cmd| match cmd {
-            HostCommand::Alert(a) if &*a.channel == kind => Some(&a.views),
+            HostCommand::Alert(a) if &*a.channel == kind => Some(a.as_ref()),
             _ => None,
         })
         .expect("缺少提醒");
+    assert!(alert.clickable);
+    alert
+}
+
+fn check_sender(cmds: &[HostCommand], kind: &str, name: &str, expected: &[u8]) {
+    let v = &alert(cmds, kind).views;
     for view in [
         layout::compact(v, 1280., CompactKind::Single, None, &Monospace),
         layout::expanded(v, v.expanded.size, 1280., &Monospace),
     ] {
         assert!(has(&view, name));
+        assert!(view.buttons().next().is_none());
         assert_eq!(faces(&view), expected, "{kind}: {name}");
     }
 }
@@ -291,21 +300,24 @@ fn old_unread_has_no_alert_and_new_comments_are_combined() {
     assert!(has(&inbox(&cmds), "2 条未读"));
     click(&host, &inbox(&cmds), "at");
     let rows = inbox(&step(&host, "absent posts"));
-    assert!(has(&rows, "冬夜星图"));
+    assert!(has(&rows, "冬夜星图") && has(&rows, "1 条未读"));
+    step(&host, "fail-open");
     click(&host, &rows, "comment:123");
+    let failed = inbox(&step(&host, "opened"));
+    assert!(has(&failed, "无法打开默认浏览器") && has(&failed, "•  星夜"));
+    click(&host, &failed, "comment:123");
+    let cmds = step(&host, "opened post:500:13");
+    let read = inbox(&cmds);
+    assert!(has(&read, "暂无未读消息") && !has(&read, "•  星夜"));
+    assert!(inbox_activity(&cmds).active, "私信仍未读");
+    click(&host, &read, "comment:123");
     assert!(step(&host, "opened post:500:13").is_empty());
     window_closed(&host);
     step(&host, "absent profile");
     step(&host, "webviews 0");
     step(&host, "timer 60000");
     let repeat = messages(&host, COUNTS, MESSAGE);
-    assert!(repeat.is_empty(), "原帖跳转和重复回执无需重绘");
-    assert!(has(&rows, "1 条未读"));
-    click(&host, &rows, "read");
-    let cmds = step(&host, "absent posts");
-    let read = inbox(&cmds);
-    assert!(has(&read, "暂无未读消息"));
-    assert!(inbox_activity(&cmds).active, "私信仍未读");
+    assert!(repeat.is_empty(), "重复回执不能恢复已读消息");
     click(&host, &read, "back");
     let overview = inbox(&step(&host, "absent posts"));
     assert!(has(&overview, "1 条未读"));
@@ -399,6 +411,7 @@ fn keyword_posts_are_newer_than_baseline_and_use_literal_titles() {
     let mut host = f.start();
     empty_round(&host);
     assert!(channels(&step(&host, POSTS)).is_empty());
+    step(&host, "absent post101");
     for (id, title, expected) in [
         ("102", "vps 云", false),
         ("103", "VPS [云] 笔记", true),
@@ -415,6 +428,10 @@ fn keyword_posts_are_newer_than_baseline_and_use_literal_titles() {
             channels(&cmds),
             if expected { vec!["posts"] } else { vec![] }
         );
+        if expected {
+            assert!(step(&host, "post103 403").is_empty());
+        }
+        step(&host, &format!("absent post{id}"));
     }
     // 订阅与登录会话独立，RSS 失败不能暂停私信。
     step(&host, "timer 60000");
@@ -427,6 +444,66 @@ fn keyword_posts_are_newer_than_baseline_and_use_literal_titles() {
     );
     step(&host, "absent posts");
     step(&host, "webviews 0");
+    assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
+}
+
+#[test]
+fn keyword_posts_reuse_sender_avatars_and_only_the_opened_post_is_read() {
+    let f = files(&format!("{SIGNED}\n{NO_MESSAGES}\nkeywords = ['vps']"));
+    let mut host = f.start();
+    step(&host, PROFILE);
+    step(&host, POSTS);
+    step(&host, "face1 pixel");
+    step(&host, "timer 60000");
+    let posts = step(
+        &host,
+        r#"posts {"items":[
+        {"id":"103","actor":"小云","kind":"posts","post":"103","title":"VPS 甲","unread":true,"created_at":1799999700},
+        {"id":"102","actor":"小云","kind":"posts","post":"102","title":"VPS 乙","unread":true}
+    ]}"#,
+    );
+    check_sender(&posts, "posts", "小云", &[]);
+    // 两个原帖的 temp-script 都指向小云（UID 7），先返回的旧帖拿到头像。
+    step(
+        &host,
+        "post102 eyJwYWdlVHlwZSI6InBvc3QiLCJwb3N0RGF0YSI6eyJwb3N0SWQiOjEwMiwib3AiOnsidWlkIjo3LCJuYW1lIjoi5bCP5LqRIn19fQ==",
+    );
+    assert!(channels(&step(&host, "face7 pixel")).is_empty());
+    let filled = step(
+        &host,
+        "post103 eyJwYWdlVHlwZSI6InBvc3QiLCJwb3N0RGF0YSI6eyJwb3N0SWQiOjEwMywib3AiOnsidWlkIjo3LCJuYW1lIjoi5bCP5LqRIn19fQ==",
+    );
+    step(&host, "absent face7");
+    check_sender(&filled, "posts", "小云", &[7]);
+    assert_eq!(faces(&inbox(&filled)), [1, 7, 7]);
+    let a = alert(&filled, "posts");
+    let expanded = layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
+    assert!(has(&expanded, "共 2 条") && has(&expanded, "5 分钟前"));
+    assert!(has(
+        &layout::compact(&a.views, 1280., CompactKind::Single, None, &Monospace),
+        "5 分钟前"
+    ));
+    assert!(host.route(StageEvent::AlertEnded(
+        a.id.clone(),
+        a.revision,
+        AlertEndReason::Activated
+    )));
+    let list = inbox(&step(&host, "opened post:103"));
+    assert!(has(&list, "1 条未读"));
+    click(&host, &list, "posts");
+    let category = inbox(&step(&host, "absent face7"));
+    click(&host, &category, "posts:102");
+    assert!(!inbox_activity(&step(&host, "opened post:102")).active);
+    step(&host, "timer 60000");
+    step(&host, &POSTS.replace("101", "104"));
+    // 楼主为本人时也复用已加载的头像，不拿本人的头像替代其他作者。
+    let own = step(
+        &host,
+        "post104 eyJwYWdlVHlwZSI6InBvc3QiLCJwb3N0RGF0YSI6eyJwb3N0SWQiOjEwNCwib3AiOnsidWlkIjoxLCJuYW1lIjoi5bCP5LqRIn19fQ==",
+    );
+    check_sender(&own, "posts", "小云", &[1]);
+    assert_eq!(faces(&inbox(&own)), [1, 7, 7]);
+    step(&host, "absent face1");
     assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
 }
 
@@ -447,34 +524,34 @@ fn private_messages_respect_recipient_and_recover_after_failure() {
         {"id":"2","actor":"自己","uid":"1","receiver":"1","title":"自己","unread":true,"kind":"message"},
         {"id":"3","actor":"已读","uid":"2","receiver":"1","title":"已读","unread":false,"kind":"message"},
         {"id":"4","actor":"丢失","uid":"2","title":"未知","unread":true,"kind":"message"},
-        {"id":"5","actor":"小鸟","uid":"3","receiver":"1","title":"记得带伞","unread":true,"kind":"message"},
+        {"id":"5","actor":"小鸟","uid":"3","receiver":"1","title":"记得带伞","unread":true,"kind":"message","created_at":1799992800},
         {"id":"6","actor":"系统通知","uid":"4","receiver":"1","title":"社区活动","unread":true,"kind":"system"}
     ]}"#,
     );
     assert_eq!(channels(&cmds), ["at", "message", "system"]);
-    let message = cmds
-        .iter()
-        .find_map(|c| match c {
-            HostCommand::Alert(s) if &*s.channel == "message" => Some(s),
-            _ => None,
-        })
-        .unwrap();
+    let message = alert(&cmds, "message");
     let v = layout::expanded(
         &message.views,
         message.views.expanded.size,
         1280.,
         &Monospace,
     );
-    assert!(has(&v, "小鸟") && has(&v, "记得带伞"));
+    assert!(has(&v, "小鸟") && has(&v, "记得带伞") && has(&v, "2 小时前"));
     assert!(has(&inbox(&cmds), "3 条未读"));
-    let open = v.buttons().next().unwrap();
-    assert!(host.route(StageEvent::Click {
-        owner: Owner::Alert(message.id.clone()),
-        node: open.id.clone(),
-        path: open.path.clone(),
-        toggle: None,
-    }));
-    assert!(step(&host, "opened message:3").is_empty());
+    assert!(v.buttons().next().is_none());
+    let system = alert(&cmds, "system");
+    assert!(host.route(StageEvent::AlertEnded(
+        system.id.clone(),
+        system.revision,
+        AlertEndReason::Timeout
+    )));
+    assert!(step(&host, "opened").is_empty());
+    assert!(host.route(StageEvent::AlertEnded(
+        message.id.clone(),
+        message.revision,
+        AlertEndReason::Activated
+    )));
+    assert!(has(&inbox(&step(&host, "opened message:3")), "2 条未读"));
     step(&host, "webviews 0");
     click(&host, &inbox(&cmds), "refresh");
     let swap = step(&host, r#"profile {"uid":"4","name":"晚霞"}"#);

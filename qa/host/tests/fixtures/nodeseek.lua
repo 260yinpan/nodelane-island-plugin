@@ -7,7 +7,7 @@ local function schedule(id, fn)
 end
 local guid = "10101010-1234-1234-1234-1234567890ab"
 local waiting, now, daily = nil, 1800000000, false
-local attempts
+local attempts, fail_open
 os.time = function() return now end
 island.secrets.get = function(slot)
     if slot:sub(-5) == ":sign" then return attempts end
@@ -45,8 +45,10 @@ package.loaded["island.http"] = {
         if opts.url == "https://rss.nodeseek.com/" then
             return schedule("posts", done)
         end
-        local id = assert(opts.url:match("^https://www%.nodeseek%.com/avatar/([1-9]%d*)%.png$"))
         assert(opts.timeout_ms == 10000)
+        local post = opts.url:match("^https://www%.nodeseek%.com/post%-([1-9]%d*)%-1$")
+        if post then return schedule("post" .. post, done) end
+        local id = assert(opts.url:match("^https://www%.nodeseek%.com/avatar/([1-9]%d*)%.png$"))
         return schedule("face" .. id, done)
     end,
 }
@@ -65,6 +67,7 @@ island.on("step", function(input)
         if arg ~= "" then attempts = arg end
     elseif op == "attempts" then assert((attempts or "") == arg)
     elseif op == "opened" then assert(target == arg); target = ""
+    elseif op == "fail-open" then fail_open = true
     elseif op == "webviews" then assert(tonumber(arg) == opened)
     elseif op == "authorized" then assert(auth == "accepted" and worker)
     elseif op == "waiting" then assert(waiting == (arg == "yes"))
@@ -79,7 +82,7 @@ island.on("step", function(input)
         queue[op] = nil
         if op == "timer" then assert(tonumber(arg) == delay); done()
         elseif op:match("^face") and arg == "503 plain" then done({status=503})
-        elseif (op == "posts" or op:match("^face")) and tonumber(arg) then
+        elseif (op:match("^post") or op:match("^face")) and tonumber(arg) then
             done({status=tonumber(arg),headers={["retry-after"]="1200"}})
         elseif op:match("^face") then
             local mime, body = "image/png", arg
@@ -94,6 +97,7 @@ island.on("step", function(input)
             end
             done({status=200,headers={["content-type"]=mime},body=body})
         elseif op == "posts" then done({status=200,body=arg})
+        elseif op:match("^post%d+$") then done({status=200,body='<script id="temp-script">' .. arg .. '</script>'})
         elseif arg:sub(1,1) == "{" then done(arg)
         elseif arg:match("^limited %d+$") then done(nil,"limited",tonumber(arg:sub(9)))
         else done(nil, arg) end
@@ -101,10 +105,12 @@ island.on("step", function(input)
     island.activity { id = "receipt" }
 end)
 return {
-    -- 只有 SVG 用例需要解码器，避免并行回放时所有 VM 同时加载原生网络模块。
+    -- 仅解析原帖或 SVG 时加载真实模块，避免所有 VM 同时加载网络模块。
+    post_uid = function(...) return require("island_nodeseek").post_uid(...) end,
     avatar_png = function(bytes) return require("island_nodeseek").avatar_png(bytes) end,
     open = function(profile, kind, id, floor)
         assert(#profile == 39 and profile:match("^v2:"))
+        if fail_open then fail_open = false; return nil, "unavailable" end
         target = kind .. (id and (":" .. id) or "") .. (floor and (":" .. floor) or "")
         if kind == "login" or kind == "verify" then
             auth, worker, opened = "pending", true, opened + 1

@@ -101,8 +101,8 @@ fn clean(s: &str, limit: usize) -> String {
     text
 }
 
-fn profile(html: &str) -> Result<Value, &'static str> {
-    // shortcut: 只识别首页当前的 temp-script 标记，站点改版时同步更新解析与夹具。
+fn page_data(html: &str) -> Result<Value, &'static str> {
+    // shortcut: 只识别官网当前的 temp-script 标记，站点改版时同步更新解析与夹具。
     let Some((_, script)) = html.split_once("<script id=\"temp-script\"") else {
         return Err(if html.contains("/signIn.html") {
             "expired"
@@ -119,7 +119,27 @@ fn profile(html: &str) -> Result<Value, &'static str> {
         .decode(raw)
         .or_else(|_| STANDARD_NO_PAD.decode(raw))
         .map_err(|_| INVALID)?;
-    let config: Value = serde_json::from_slice(&decoded).map_err(|_| INVALID)?;
+    serde_json::from_slice(&decoded).map_err(|_| INVALID)
+}
+
+pub fn post_uid(html: &str, post: &str, actor: &str) -> Option<String> {
+    if html.len() > LIMIT {
+        return None;
+    }
+    let page = page_data(html).ok()?;
+    let data = &page["postData"];
+    // RSS 没有用户编号。只认同一帖的楼主，不能误用评论者、当前登录者或同名用户。
+    if page["pageType"] != "post"
+        || id(&data["postId"])? != post
+        || clean(text(&data["op"]["name"])?, 48) != actor
+    {
+        return None;
+    }
+    id(&data["op"]["uid"])
+}
+
+fn profile(html: &str) -> Result<Value, &'static str> {
+    let config = page_data(html)?;
     let user = &config["user"];
     let uid = id(&user["member_id"]).ok_or("expired")?;
     let name = text(&user["member_name"]).ok_or(INVALID)?;
@@ -141,8 +161,7 @@ fn day(seconds: u64) -> u64 {
     (seconds + 8 * 3600) / 86400
 }
 
-fn ledger_day(v: &Value) -> Option<u64> {
-    let t = v.as_str()?.strip_suffix('Z')?;
+fn iso_seconds(t: &str) -> Option<u64> {
     let t = if let Some((stamp, ms)) = t.split_once('.') {
         if ms.len() != 3 || number(ms).is_none() {
             return None;
@@ -165,7 +184,38 @@ fn ledger_day(v: &Value) -> Option<u64> {
     }
     // curl_getdate 接受 YYYYMMDD HH:MM:SS GMT，不识别 ISO 8601 的 T 与毫秒。
     super::transport::unix_seconds(&format!("{} {} GMT", t[..10].replace('-', ""), &t[11..]))
-        .map(day)
+}
+
+fn ledger_day(v: &Value) -> Option<u64> {
+    iso_seconds(v.as_str()?.strip_suffix('Z')?).map(day)
+}
+
+fn message_time(v: &Value) -> Option<Value> {
+    if let Some(n) = v.as_u64().or_else(|| number(text(v)?)) {
+        return match n {
+            1_000_000_000..=9_999_999_999 => Some(n.into()),
+            1_000_000_000_000..=9_999_999_999_999 => Some((n / 1000).into()),
+            _ => None,
+        };
+    }
+    let raw = text(v).filter(|s| s.len() <= 32)?;
+    if let Some(utc) = raw.strip_suffix('Z') {
+        return iso_seconds(utc).map(Value::from);
+    }
+    // 部分通知已由站点格式化为相对时间；无时区的站内日期按北京时间解释。
+    if raw == "刚刚"
+        || ["秒前", "分钟前", "小时前", "天前", "周前", "个月前", "年前"]
+            .iter()
+            .any(|unit| {
+                raw.strip_suffix(unit)
+                    .is_some_and(|n| n.len() <= 5 && number(n.trim_end_matches(' ')).is_some())
+            })
+    {
+        return Some(raw.into());
+    }
+    iso_seconds(&raw.replacen(' ', "T", 1))?
+        .checked_sub(8 * 3600)
+        .map(Value::from)
 }
 
 fn attendance(root: &Value, today: u64) -> Result<Value, &'static str> {
@@ -193,6 +243,9 @@ fn attendance(root: &Value, today: u64) -> Result<Value, &'static str> {
 
 fn notification(kind: &str, row: &Value) -> Option<Value> {
     let unread = row["viewed"] == false || row["viewed"] == 0 || row["viewed"] == "0";
+    let created_at = ["created_at", "createdAt", "time", "sent_at", "last_time"]
+        .into_iter()
+        .find_map(|key| message_time(&row[key]));
     if kind == "message" {
         let actor = text(&row["sender_name"])?;
         let kind = if actor == "系统通知" {
@@ -202,7 +255,7 @@ fn notification(kind: &str, row: &Value) -> Option<Value> {
         };
         return Some(json!({
             "id": id(&row["max_id"]).or_else(|| id(&row["id"]))?,
-            "kind": kind, "unread": unread, "uid": id(&row["sender_id"])?,
+            "kind": kind, "unread": unread, "created_at": created_at, "uid": id(&row["sender_id"])?,
             "receiver": id(&row["receiver_id"])?, "actor": clean(actor, 48),
             "title": clean(text(&row["content"]).unwrap_or("[非文字消息]"), 100),
         }));
@@ -215,7 +268,7 @@ fn notification(kind: &str, row: &Value) -> Option<Value> {
     };
     let title = text(&row["title"]).or_else(|| text(&row["post_title"]))?;
     Some(json!({
-        "id": id(&row["id"])?, "kind": kind, "unread": unread,
+        "id": id(&row["id"])?, "kind": kind, "unread": unread, "created_at": created_at,
         "actor": clean(actor, 48), "title": clean(title, 128),
         "uid": uid,
         "post": id(&row["post_id"])?, "floor": id(&row["floor_id"]),
@@ -261,6 +314,7 @@ fn post(item: roxmltree::Node<'_, '_>) -> Option<Value> {
     let post = number(post).filter(|n| *n > 0)?.to_string();
     Some(json!({
         "id": post, "post": post, "kind": "posts", "unread": true,
+        "created_at": field("pubDate").filter(|s| s.len() <= 128).and_then(super::transport::unix_seconds),
         "actor": clean(field("creator").unwrap_or("NodeSeek"), 48), "title": clean(field("title")?, 256),
     }))
 }
@@ -417,6 +471,23 @@ mod tests {
     }
 
     #[test]
+    fn post_uid_uses_only_the_matching_original_poster() {
+        let html = |uid: Value| {
+            let page = json!({"pageType":"post","user":{"member_id":11},"postData":{
+                "postId":19,"op":{"uid":uid,"name":"楼主"},"comments":[{"poster":{"uid":12}}]
+            }});
+            let data = STANDARD.encode(page.to_string());
+            format!(r#"<script id="temp-script">{data}</script>"#)
+        };
+        let valid = html(json!(7));
+        assert_eq!(post_uid(&valid, "19", "楼主").as_deref(), Some("7"));
+        assert_eq!(post_uid(&valid, "18", "楼主"), None);
+        assert_eq!(post_uid(&valid, "19", "其他人"), None);
+        assert_eq!(post_uid(&html(json!("../7")), "19", "楼主"), None);
+        assert_eq!(post_uid("<html>verification</html>", "19", "楼主"), None);
+    }
+
+    #[test]
     fn attendance_uses_beijing_midnight_and_only_returns_the_daily_gain() {
         let today = day(1_735_689_600); // 2025-01-01 00:00 UTC
         let yesterday = json!([5, 230, "签到收益5个鸡腿", "2024-12-31T15:59:59.999Z"]);
@@ -494,9 +565,25 @@ mod tests {
     }
 
     #[test]
+    fn message_timestamps_preserve_site_time_and_reject_unrelated_text() {
+        for stamp in [
+            json!("2026-12-15T13:03:14.000Z"),
+            json!("2026-12-15 21:03:14"),
+            json!(1797339794000_u64),
+            json!("1797339794"),
+        ] {
+            assert_eq!(message_time(&stamp), Some(json!(1797339794)));
+        }
+        assert_eq!(message_time(&json!("5分钟前")), Some(json!("5分钟前")));
+        assert_eq!(message_time(&json!("其他内容")), None);
+        assert_eq!(message_time(&json!("1\n小时前")), None);
+        assert_eq!(message_time(&json!(12)), None);
+    }
+
+    #[test]
     fn notification_ids_keep_precision_and_do_not_expose_extra_fields() {
         let row = json!({"id":9007199254740993u64,"post_id":"8","floor_id":11,"comment_id":74,
-            "commenter_name":"小陈","commenter_id":49,"title":"新话题","viewed":0,"extra":"secret"});
+            "commenter_name":"小陈","commenter_id":49,"title":"新话题","created_at":"5分钟前","viewed":0,"extra":"secret"});
         for (kind, body) in [
             ("at", json!({"data":[row]})),
             ("reply", json!({"data":{"replyList":[row]}})),
@@ -505,7 +592,7 @@ mod tests {
                 parse(kind, body.to_string().as_bytes()).unwrap(),
                 json!({"items":[{
                     "kind":kind,"id":"9007199254740993","post":"8","floor":"11","comment_id":"74",
-                    "actor":"小陈","uid":"49","title":"新话题","unread":true
+                    "actor":"小陈","uid":"49","title":"新话题","created_at":"5分钟前","unread":true
                 }]})
             );
         }
@@ -520,7 +607,7 @@ mod tests {
         let body = json!({"msgArray":[
             {"max_id":"80","sender_id":7,"sender_name":"收件人未知","content":"忽略"},
             {"max_id":"81","sender_id":7,"receiver_id":9,"sender_name":"陈".repeat(60),
-             "content":format!("{}private-tail", "⛅".repeat(100)), "viewed":false},
+             "content":format!("{}private-tail", "⛅".repeat(100)), "created_at":"2026-12-15T13:03:14.000Z","viewed":false},
             {"max_id":82,"sender_id":8,"receiver_id":"9","sender_name":"系统通知",
              "content":"正在\n维\u{202e}护","viewed":1}
         ]});
@@ -530,8 +617,10 @@ mod tests {
         assert_eq!(items[0]["actor"], format!("{}…", "陈".repeat(48)));
         assert_eq!(items[0]["title"], format!("{}…", "⛅".repeat(100)));
         assert_eq!(items[0]["receiver"], "9");
+        assert_eq!(items[0]["created_at"], 1797339794);
         assert_eq!(items[0]["unread"], true);
         assert_eq!(items[1]["title"], "正在 维 护");
+        assert!(items[1]["created_at"].is_null());
         assert_eq!(items[1]["kind"], "system");
         assert_eq!(items[1]["unread"], false);
     }
@@ -540,6 +629,7 @@ mod tests {
     fn rss_uses_titles_only_and_rejects_foreign_or_malformed_links() {
         let rss = r#"<rss xmlns:dc="urn:test"><channel>
           <item><title>中文 &amp; 测试</title><description>其他内容</description>
+            <pubDate>Tue, 15 Dec 2026 13:03:14 GMT</pubDate>
             <dc:creator><![CDATA[作者]]></dc:creator><link>https://www.nodeseek.com/post-19-1</link></item>
           <item><title>伪造</title><link>https://www.nodeseek.com.example.org/post-4-1</link></item>
           <item><title>跳转</title><link>https://www.nodeseek.com/post-2-1?url=bad</link></item>
@@ -547,7 +637,7 @@ mod tests {
         assert_eq!(
             parse("posts", rss.as_bytes()).unwrap(),
             json!({"items":[{
-                "id":"19","post":"19","kind":"posts","title":"中文 & 测试","actor":"作者","unread":true
+                "id":"19","post":"19","kind":"posts","title":"中文 & 测试","actor":"作者","created_at":1797339794,"unread":true
             }]})
         );
         assert_eq!(

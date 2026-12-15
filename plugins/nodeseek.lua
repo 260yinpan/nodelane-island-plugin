@@ -3,7 +3,7 @@
 @id          nodeseek
 @name        NodeSeek
 @description 每日签到，查看鸡腿和等级，接收提及、回复、私信、系统通知和关键词新帖
-@version     0.1.9
+@version     0.2.0
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -43,6 +43,7 @@ local profile, slot, page, act, state, timer, task, notice, clearing
 local gate, authorizing
 local refresh, publish, open
 local limited = "请求受限，将按网站要求稍后重试"
+local open_failed = "无法打开默认浏览器"
 local max_wait_s = 366 * 24 * 3600
 
 local function show_page()
@@ -62,9 +63,9 @@ local function matches(title)
     end
 end
 
--- 会话编号还用于打开系统消息；本人和系统均不充当其他消息的发件人。
+-- 系统会话编号只用于跳转。公开原帖可以确认楼主是本人。
 local function sender(s, row)
-    if row.kind ~= "system" and row.uid ~= s.uid then return row.uid end
+    if row.kind == "posts" or (row.kind ~= "system" and row.uid ~= s.uid) then return row.uid end
 end
 
 local function avatar(s, uid, kind, size, key)
@@ -184,17 +185,28 @@ local function view(s)
     }
 end
 
+local function age(created)
+    -- 站点有时直接返回相对时间；缺失时不把本轮同步当成发送时间。
+    if type(created) ~= "number" then return created end
+    local seconds = os.time() - created
+    if seconds < 60 then return "刚刚" end
+    if seconds < 3600 then return math.floor(seconds / 60) .. " 分钟前" end
+    if seconds < 86400 then return math.floor(seconds / 3600) .. " 小时前" end
+    return math.floor(seconds / 86400) .. " 天前"
+end
+
 local function alert_view(s, row, n)
     local kind, uid = row.kind, sender(s, row)
     local label = labels[kind] .. (row.floor and (" · " .. row.floor .. " 楼") or "")
     if n > 1 then label = label .. " · 共 " .. n .. " 条" end
+    local elapsed = age(row.created_at)
+    local timestamp = elapsed and ui.text(elapsed, { style = "caption", color = color.tertiary, shrink = false })
     return {
         compact = { leading = ui.hstack { spacing = 6, avatar(s, uid, kind, 20), ui.text(row.actor) },
-            trailing = ui.text(label, { color = tints[kind] }) },
+            trailing = ui.hstack { spacing = 6, ui.text(label, { color = tints[kind] }), timestamp } },
         expanded = { size = "m", leading = avatar(s, uid, kind, 56),
             center = p.titles(row.actor, "NodeSeek · " .. label),
-            trailing = ui.button(ui.symbol("ChevronRight", { color = tints[kind] }), function() open(s, row) end,
-                { key = row.key, accent = tints[kind], accessible_name = "用浏览器打开" .. labels[kind] }),
+            trailing = timestamp,
             bottom = ui.text(row.title, { style = "subtitle", color = color.primary, lines = 2 }) },
     }
 end
@@ -211,7 +223,7 @@ island.preview(function(r)
     end
     local kind = r.channel
     if examples[kind] then
-        local row = { actor = kind == "system" and "社区通知" or "夏日微风", title = examples[kind], kind = kind, key = kind .. ":1" }
+        local row = { actor = kind == "system" and "社区通知" or "夏日微风", title = examples[kind], kind = kind, created_at = os.time() - 120 }
         return { view = alert_view(s, row, 1), accent = tints[kind] }
     end
 end)
@@ -264,15 +276,25 @@ local function update_alert(s, entry)
     entry.handle:update { view = alert_view(s, entry.row, entry.count) }
 end
 
--- 头像和 RSS 均为公开资源，不携带站内会话。
+local function set_sender(s, row, uid)
+    row.uid = uid
+    local entry, photo = alerts[row.kind], s.faces[uid]
+    if entry and entry.row == row and photo and photo[20] then update_alert(s, entry) end
+end
+
+-- 头像、原帖和 RSS 均为公开资源，不携带站内会话。
 local public_headers = { ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36" }
 
 local function portraits(s)
     if gate or os.time() < portraits_after then return end
-    -- 两个下载槽优先留给本人和当前提醒，同一 UID 只取一次。
+    -- RSS 没有 UID。未解析的新帖用消息自身占用同一队列的一个槽，拿到编号后按 UID 去重。
+    local function key(row)
+        if row.kind == "posts" and not row.uid then return row end
+        return sender(s, row)
+    end
     local wanted, queue = { [s.uid] = true }, { s.uid }
     local function want(row)
-        local id = sender(s, row)
+        local id = key(row)
         if id and not wanted[id] then wanted[id], queue[#queue + 1] = true, id end
     end
     for _, kind in ipairs(kinds) do if alerts[kind] then want(alerts[kind].row) end end
@@ -291,17 +313,19 @@ local function portraits(s)
     end
     -- 下载队列已确定；保留其他分类仍在列表中的头像和失败记录，切回时不重复请求。
     for _, row in ipairs(s.rows) do
-        local id = sender(s, row)
+        local id = key(row)
         if id then wanted[id] = true end
     end
     for id in pairs(s.faces) do if not wanted[id] then s.faces[id] = nil end end
     for _, id in ipairs(queue) do
         if pending >= 2 then break end
-        if not s.faces[id] and not slots[id] and id:match("^[1-9]%d*$") then
+        local post = type(id) == "table" and id.post
+        if not s.faces[id] and not slots[id] and (post or id):match("^[1-9]%d*$") then
+            local path = post and ("post-" .. post .. "-1") or ("avatar/" .. id .. ".png")
             local job = {}
             job.cancel = http.request_async({
-                url = "https://www.nodeseek.com/avatar/" .. id .. ".png", timeout_ms = 10000,
-                headers = public_headers,
+                url = "https://www.nodeseek.com/" .. path, timeout_ms = 10000,
+                headers = public_headers, accept_encoding = "",
             }, function(reply)
                 if slots[id] ~= job then return end
                 slots[id] = nil
@@ -313,6 +337,16 @@ local function portraits(s)
                     portraits_after = math.max(portraits_after, os.time() + math.max(1, seconds))
                     return
                 end
+                if post then
+                    local uid = status == 200 and ns.post_uid(reply.body, post, id.actor)
+                    if uid then
+                        set_sender(s, id, uid)
+                        if s.faces[uid] then return publish() end
+                    else
+                        s.faces[id] = { retry = not status or status >= 500 }
+                    end
+                    return portraits(s)
+                end
                 -- .png 地址也会返回 SVG；按响应类型只转一次，所有显示尺寸共用。
                 local mime = status == 200 and reply.headers and reply.headers["content-type"]
                 mime = mime and mime:match("^[^;]*"):lower():match("^%s*(image/[^%s/]+)%s*$")
@@ -321,8 +355,8 @@ local function portraits(s)
                     local ok, photos = pcall(function()
                         if mime == "image/svg+xml" then bytes = assert(ns.avatar_png(bytes)) end
                         local result, own = {}, id == s.uid
-                        for _, size in ipairs(own and {22, 56} or {20, 30, 56}) do
-                            result[size] = ui.image({ bytes = bytes }, { key = own and "avatar" or nil,
+                        for _, size in ipairs(own and {20, 22, 30, 56} or {20, 30, 56}) do
+                            result[size] = ui.image({ bytes = bytes }, { key = own and (size == 22 or size == 56) and "avatar" or nil,
                                 size = size, corner = size / 2, fit = "cover" })
                         end
                         return result
@@ -359,18 +393,24 @@ function open(s, row)
     if s ~= state or not profile or clearing then return end
     local target = row.post and "post" or "message"
     if not ns.open(profile, target, row.post or row.uid, row.floor) then
-        s.status = "无法打开默认浏览器"
-        publish()
+        s.status = open_failed
+    elseif row.unread or s.status == open_failed then
+        -- 系统受理跳转后，只读掉合并提醒实际打开的那一条。
+        row.unread, s.status = false, notice
+    else
+        return
     end
+    publish()
 end
 
-local function alert(entry)
+local function alert(s, entry)
     local row = entry.row
     local kind = row.kind
     if alerts[kind] then alerts[kind].handle:dismiss() end
     alerts[kind] = entry
     entry.handle = island.alert { id = row.key, channel = kind, accent = tints[kind],
-        view = alert_view(state, row, entry.count), on_end = function()
+        view = alert_view(s, row, entry.count), on_click = function() open(s, row) end,
+        on_end = function()
             if alerts[kind] == entry then alerts[kind] = nil end
         end }
 end
@@ -398,9 +438,8 @@ local function merge(s, source, rows, fresh)
         local prior = known[key]
         -- 同一评论可同时出现在提及和回复中，只按确切评论编号和作者补齐缺失的头像编号。
         if prior and row.comment_id and prior.actor == row.actor and not sender(s, prior) and sender(s, row) then
-            prior.uid, updated = row.uid, true
-            local entry, photo = alerts[prior.kind], s.faces[row.uid]
-            if entry and entry.row == prior and photo and photo[20] then update_alert(s, entry) end
+            set_sender(s, prior, row.uid)
+            updated = true
         elseif enabled(kind) and other and match and row.unread and newer(row.id, last) and not prior then
             if kind == "system" and not cfg.message then row.title = "打开 NodeSeek 查看系统消息" end
             row.key = key
@@ -602,7 +641,7 @@ function refresh(manual, sign_for)
                 end
                 notice = failed and "部分消息同步失败，将稍后重试"
                     or (enabled("posts") and rss_failures > 0 and "新帖订阅暂不可用，稍后重试" or nil)
-                for _, name in ipairs(kinds) do if fresh[name] then alert(fresh[name]) end end
+                for _, name in ipairs(kinds) do if fresh[name] then alert(s, fresh[name]) end end
                 if changed or s.loading or s.status ~= notice then
                     s.loading, s.status = false, notice
                     publish()
