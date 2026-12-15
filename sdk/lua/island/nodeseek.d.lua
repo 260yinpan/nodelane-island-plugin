@@ -4,7 +4,7 @@ local ns = {}
 
 ---@alias NodeSeekFailure "unauthorized"|"expired"|"network"|"blocked"|"limited"|"invalid"|"unavailable"|"timeout"|"busy"
 
----用户主动登录或验证时打开专属授权页，结束时发送 island.nodeseek.closed。原帖、私信等走默认浏览器。
+---仅在用户选择登录或验证并同步时打开专属授权页。识别到本人资料后自动关窗，结束时发送 island.nodeseek.closed。原帖、私信等走默认浏览器。
 ---@param profile string # v2: 加偏好页 ctx.new_id()，仅存入本插件凭据槽。
 ---@param target? "login"|"verify"|"post"|"at"|"reply"|"message"
 ---@param id? string|integer # 帖子编号或私信用户编号。

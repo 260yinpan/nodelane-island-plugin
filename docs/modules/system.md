@@ -19,6 +19,15 @@ island.on("unload", function() watch:cancel() end)
 
 **`island.power`**：随包文件 `island/power.dll`。收到事件后调用 `status()` 读取电池是否存在、供电、充电与节电状态。系统报告电量时提供 `percent`（0–100），能估算剩余放电时间时提供 `remaining_seconds`（正整数秒）。失败返回 `nil, err`。
 
+## 单次定位
+
+`require "island.location"` 加载 `island/location.dll`，加载本身不访问位置。只在用户使用定位功能时调用 `request()`，返回请求 `req` 或 `nil, err`。模块检查 Windows 现有权限，只在已允许时读取一个点，不订阅位置变化。仅接受卫星、Wi-Fi 和蜂窝网络来源；坐标在返回 Lua 前四舍五入到 0.1°。
+
+- 用 `island.every` 每 250 ms 调用一次 `req:poll()`。取点由 WinRT 限时 15 秒，延迟轮询仍可读取已完成的结果。未完成时无返回值；成功返回含 `latitude` 和 `longitude` 的表，失败返回 `nil, err`。
+- `err` 为 `denied`（未授权）、`unavailable`（超时或不可用）或 `closed`（请求已结束）。拿到结果即停表。放弃、关闭偏好或卸载时停表并调用 `req:cancel()`，可重复取消。
+
+用法见[天气](../examples/weather.md)。预览只用样例，不能在加载、预览或构建视图时申请定位。
+
 ## 资源采样
 
 `island.resources` 对应 `island/resources.dll`。`open(options?)` 创建独立采样器，`cpu`、`gpu`、`memory`、`disk` 默认全开。

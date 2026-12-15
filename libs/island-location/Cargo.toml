@@ -1,0 +1,16 @@
+[package]
+name = "island-location"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+windows = { version = "=0.62.2", features = [
+    "Devices_Geolocation",
+    "Security_Authorization_AppCapabilityAccess",
+    "Win32_Foundation",
+] }
+windows-future = "=0.3.2"

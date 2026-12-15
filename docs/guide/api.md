@@ -8,8 +8,9 @@
 | --- | --- |
 | 发布内容、监听事件、读写设置 | 宿主全局表 `island` |
 | 组合桌面内容 | `island.ui` 或 `require "island.presentation"` |
+| 从岛上打开本插件设置 | 在控件操作或提醒的 `on_click` 回调中调用 `island.open_settings()`（`@min_host 0.4.2`） |
 | 编辑偏好 | `island.prefs` 或 `require "island.forms"` |
-| 接收指定应用的新系统通知 | `island.notifications.watch`（`@min_host 0.4.1`，用户按来源开启） |
+| 接收指定应用的新系统通知 | `island.notifications.watch`（`0.4.1` 起）；`0.4.2` 增加 `item.avatar`、`item.has_inline_image`，具体来源可用 `default_enabled`、`activation_keys` 和 `activation_origins` 声明默认接收、分类标记和原通知点击入口 |
 | 请求网络、运行进程、读系统状态 | 插件[随包携带的模块](../modules/index.md)，例如 `island.http` |
 | 从工作线程投递事件 | [原生桥接](../examples/native.md) `IslandApi`，ABI 2 |
 
@@ -21,7 +22,7 @@
 
 - 持续状态用 `island.activity`，用 `act:set` 浅合并状态，`:finish()` 结束。
 - [划词翻译](../examples/translate.md)等需要在指针附近显示的临时内容用 `island.transient`（宿主 0.2.0 起）。沿用 Activity 渠道和预览，同时提供 Compact 和 Expanded。在 `on_expand` 中处理点击，`:update()` 就地更新，`:dismiss()` 撤回。
-- 一次提醒用 `island.alert`，同时提供 Compact 和 Expanded 内容。用 `:update()` 更新，`:dismiss()` 撤回。
+- 一次提醒用 `island.alert`，同时提供 Compact 和 Expanded 内容。用 `:update()` 更新，`:dismiss()` 撤回。`@min_host 0.4.2` 起可传 `on_click` 响应整条点击，见 [QQ 消息](../examples/qq.md)。
 - 在 `==Channels==` 声明常驻策略 `resident` 和打扰等级 `level`。省略时 Activity 使用 `default`，Alert 使用 `alert`。
 - 事件更新状态，`view` 只构建视图。同一对象和操作保持 Key，切换目标时换 Key。动效交给宿主。
 - `island.preview(fn)` 复用同一构建函数。请求从入队起限时 300 ms，可能早于偏好页挂载。不要发请求或执行动作，未实现的渠道返回 `nil`。

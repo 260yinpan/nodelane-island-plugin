@@ -3,7 +3,7 @@
 @id          nodeseek
 @name        NodeSeek
 @description 在专属网页登录，接收提及、回复、私信、系统通知和标题命中关键词的新帖
-@version     0.1.4
+@version     0.1.5
 @author      Island
 @api         1
 @min_host    0.2.0
@@ -387,9 +387,9 @@ end
 local function suspend(reason, message)
     disconnect()
     gate, authorizing, notice = reason, false, message
-    local status = reason == "verify" and "需验证" or reason == "login" and "需重新登录" or "请确认登录"
+    local status = reason == "verify" and "需验证" or reason == "login" and "需重新登录" or "需登录"
     local detail = reason == "verify" and "请完成网站验证" or reason == "login" and "请重新登录"
-        or "请确认登录并允许同步"
+        or "请登录并同步"
     act = island.activity { id = "inbox", channel = "inbox", accent = color.warning, priority = 35,
         view = function()
             local warning = ui.symbol("Warning", { size = 18, color = color.warning })
@@ -405,11 +405,11 @@ end
 
 function unavailable(err, retry_ms)
     if err == "blocked" then
-        return suspend("verify", "网站要求验证，同步已暂停。请完成验证并允许同步。")
+        return suspend("verify", "网站要求验证，同步已暂停。完成验证后自动恢复同步。")
     elseif err == "expired" then
         return suspend("login", "登录已过期，同步已暂停。请重新登录。")
     elseif err == "unauthorized" then
-        return suspend("confirm", "尚未确认登录，请登录后允许同步。")
+        return suspend(err, "尚未登录，请登录并同步。")
     elseif err == "limited" then
         gate, notice = "limited", limited
         pause()
@@ -437,9 +437,10 @@ function refresh(manual)
             return
         end
         if status ~= "accepted" then
-            return suspend(gate, status == "cancelled" and "未确认授权，同步已暂停" or "无法完成授权，请检查 WebView2 运行时后重试")
+            return suspend(gate, status == "cancelled" and "已取消登录，同步已暂停" or "无法完成授权，请检查 WebView2 运行时后重试")
         end
-        authorizing, gate, notice = false, nil, nil
+        authorizing, gate, notice = false, nil, "登录成功，正在同步…"
+        show_page()
     end
     if gate then return end
     pause()
@@ -562,7 +563,7 @@ local function login(ctx)
     gate = gate == "verify" and "verify" or "login"
     if ns.open(profile, gate) then
         authorizing = true
-        notice = "请在专属网页点「完成登录并允许同步」。直接关窗不会授权。"
+        notice = "请在专属网页完成登录或验证。登录后自动关闭窗口并同步，提前关窗可取消。"
         later(60000)
     else return suspend(gate, "无法打开专属网页，请检查 WebView2 运行时") end
     show_page()
@@ -600,13 +601,13 @@ end
 island.preferences { mount = function(ctx)
     page = ctx.session
     return { view = function()
-        local label = gate == "verify" and "完成验证" or (profile and "重新登录" or "网页登录")
+        local label = gate == "verify" and "验证并同步" or (profile and "重新登录并同步" or "登录并同步")
         local login_action = not clearing and prefs.action { label = label, style = "primary", disabled = authorizing or gate == "limited",
             on_click = function() login(ctx) end }
         local clear = profile and prefs.action { label = "退出并清除", style = "destructive", loading = clearing == true,
             on_click = function() logout(ctx) end } or nil
         local info = notice or (state and "已登录，正在通过 HTTP 同步。"
-            or "使用独立的 Edge WebView2 窗口登录 NodeSeek。点「完成登录并允许同步」后，插件才会同步消息和新帖。")
+            or "在独立的 Edge WebView2 窗口登录 NodeSeek，成功后自动同步消息和新帖。")
         return prefs.page { tabs = {{ id = "account", title = "社区消息", children = {
             prefs.section { title = state and state.name or "NodeSeek", description = info,
                 actions = clearing and { clear } or { login_action, clear }, children = {

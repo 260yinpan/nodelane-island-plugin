@@ -3,14 +3,23 @@
 @id          network
 @name        网络速度
 @description 主接口网速、出口 IP 与国家或地区、近 24 小时和累计流量
-@version     0.2.3
+@version     0.2.4
 @author      Island
 @api         1
-@min_host    0.4.0
+@min_host    0.4.2
 @icon        network.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==
+[style]
+type = "select"
+label = "紧凑样式"
+default = "inline"
+options = [
+    { value = "inline", label = "左右排列" },
+    { value = "stacked", label = "上下排列" },
+]
+
 [online_ip]
 type = "toggle"
 label = "展开时查询外网 IP 和国家或地区"
@@ -110,11 +119,15 @@ end
 
 local function speed(icon, tint, rate)
     local value, unit = measure(rate, "B/s")
+    local label = { value .. " ", { text = unit, color = color.secondary } }
     -- 数字和单位一次替换，固定宽度避免单位升档时推动相邻单元。
-    return ui.hstack { spacing = 4,
-        ui.symbol(icon, { key = icon, size = p.size.icon, color = tint }),
-        text({value .. " ", {text = unit, color = color.secondary}}, "metric", color.primary, icon .. ":rate", 62),
-    }
+    local function row(style, size, width)
+        return ui.hstack { spacing = 4,
+            ui.symbol(icon, { key = icon, size = size, color = tint }),
+            text(label, style, color.primary, icon .. ":rate", width),
+        }
+    end
+    return row("metric", p.size.icon, 62), island.settings.style == "stacked" and row("caption", 10, 52)
 end
 
 -- 经纬网只绘制一次，出口变化时只替换地址和位置。
@@ -285,10 +298,12 @@ local function connection(s)
 end
 
 local function view(s, preview)
-    local up = speed("Upload", s.row and blue or color.tertiary, s.up)
-    local down = speed("Download", s.row and mint or color.tertiary, s.down)
+    local up, small_up = speed("Upload", s.row and blue or color.tertiary, s.up)
+    local down, small_down = speed("Download", s.row and mint or color.tertiary, s.down)
     return {
-        compact = { leading = up, trailing = down },
+        -- 两行平分 Compact 的 24 DIP，高频读数与展开体共用 Key。
+        compact = small_up and { leading = ui.vstack { frame = { w = "fit" }, spacing = 0, small_up, small_down } }
+            or { leading = up, trailing = down },
         minimal = ui.symbol("Globe", { key = "network", color = s.row and color.accent or color.tertiary }),
         expanded = {
             size = "xl",

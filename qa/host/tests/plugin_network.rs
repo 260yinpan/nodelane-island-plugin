@@ -246,6 +246,55 @@ fn send(host: &PluginHost, name: &str, message: &str) {
     ));
 }
 
+fn setting(host: &mut PluginHost, key: &str, value: impl Into<toml::Value>) {
+    let mut settings = host.plugins()[0].settings.clone();
+    settings[key] = value.into();
+    // SAFETY: 热应用时仍只加载本仓库插件和测试夹具。
+    assert_eq!(
+        unsafe { host.update_settings("network", settings, None) }.unwrap(),
+        SettingsUpdate::Applied
+    );
+}
+
+#[test]
+fn stacked_rates_stay_aligned_and_narrow_across_units_and_outages() {
+    let f = simulated();
+    let mut host = f.start();
+    let idle = snapshot(&host);
+    // 首帧发布时可能尚未注册设置监听；收到采样回执后再热切换。
+    send(&host, "sample", "1 A 192.0.2.8 4000001 999009000000");
+    let inline = snapshot(&host);
+    setting(&mut host, "style", "stacked");
+    let active = snapshot(&host);
+    assert_eq!(active.views.expanded, inline.views.expanded);
+    assert_eq!(active.views.minimal, inline.views.minimal);
+    send(&host, "sample", "offline");
+    let offline = snapshot(&host);
+
+    let segment = CompactKind::Segment {
+        first: true,
+        last: false,
+    };
+    for kind in [CompactKind::Single, segment] {
+        let compact =
+            |s: &ActivitySnapshot| layout::compact(&s.views, 240., kind, None, &Monospace);
+        let view = compact(&active);
+        assert!(view.size.width < compact(&inline).size.width);
+        assert_eq!(compact(&idle).size, compact(&inline).size);
+        assert_eq!(view.size, compact(&offline).size);
+        let [up, down] = [("Upload", "1 B/s"), ("Download", "999 GB/s")].map(|(icon, value)| {
+            let key = format!("{icon}:rate");
+            assert_eq!(reading(&view, &key, None), value);
+            let arrow = primitive(&view, icon).rect;
+            let rate = primitive(&view, &key).rect;
+            assert_eq!(arrow.center().1, rate.center().1);
+            assert_eq!(arrow.x, view.size.width - rate.right());
+            rate
+        });
+        assert!(up.x == down.x && up.bottom() <= down.y);
+    }
+}
+
 fn check(s: &ActivitySnapshot, rates: [&str; 2], totals: [&str; 2]) -> Layout {
     let compact = layout::compact(&s.views, 1280., CompactKind::Single, None, &Monospace);
     let large = expanded(s);
@@ -554,12 +603,7 @@ fn expanded_only_lookup_handles_failure_manual_refresh_cache_settings_and_late_r
     assert!(has(&next(), "查询中…"));
 
     for enabled in [false, true] {
-        let settings = toml::Table::from_iter([("online_ip".into(), enabled.into())]);
-        // SAFETY: 热应用时仍只加载本仓库插件和测试夹具。
-        assert_eq!(
-            unsafe { host.update_settings("network", settings, None) }.unwrap(),
-            SettingsUpdate::Applied
-        );
+        setting(&mut host, "online_ip", enabled);
         let view = expanded(&snapshot(&host));
         assert!(view.buttons().next().is_none());
         assert!(has(

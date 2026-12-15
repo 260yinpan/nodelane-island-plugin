@@ -1,4 +1,4 @@
-//! 真实 LuaJIT、JSON 模块和偏好会话，网络与十五分钟刷新时钟由夹具控制。
+//! 真实 LuaJIT、JSON 模块和偏好会话；定位、网络和时钟均可离线回放。
 #[path = "common/cdylib.rs"]
 mod cdylib;
 #[path = "common/preview.rs"]
@@ -60,9 +60,37 @@ island.after = function(ms, fn)
     assert(ms == 900000)
     return { cancel = schedule("timer", fn) }
 end
+-- 业务夹具不装定位 DLL，连首次授权也只走脚本替身。
+local fix, reply, attempts, denied = nil, nil, 0
+package.loaded["island.location"] = { request = function()
+    assert(not fix)
+    attempts = attempts + 1
+    if denied then return nil, "denied" end
+    fix = {
+        poll = function(self)
+            assert(self == fix)
+            if reply == "pending" then return end
+            local lat, lon = reply:match("^(%S+) (%S+)$")
+            if not lat then return nil, reply end
+            return { latitude = tonumber(lat), longitude = tonumber(lon) }
+        end,
+        cancel = function(self) assert(self == fix); fix = nil end,
+    }
+    return fix
+end }
+island.every = function(ms, fn)
+    assert(ms == 250 and fix)
+    return { cancel = schedule("fix", fn) }
+end
 island.on("step", function(input)
     local id, data = input:match("^(%S+)%s*(.*)$")
-    if id == "idle" then assert(not next(pending))
+    if id == "idle" then assert(not next(pending) and not fix)
+    elseif id == "deny" then denied = true
+    elseif id == "attempts" then assert(attempts == tonumber(data))
+    elseif id == "fix" or id == "!fix" then
+        reply = data
+        local tasks = id == "fix" and pending or late
+        assert(tasks.fix)()
     elseif id == "url" then assert(urls[#urls]:find(data, 1, true))
     elseif id == "count" then assert(#urls == tonumber(data))
     else
@@ -510,17 +538,24 @@ fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
 }
 
-fn rows(session: &PrefsSession) -> Vec<PrefsNode> {
+fn section(session: &PrefsSession) -> (Vec<PrefsNode>, Action) {
     // SAFETY: 会话持有唤醒事件，直到本次有界等待结束。
     let wake = unsafe { WaitForSingleObject(HANDLE(session.wake_handle().as_raw_handle()), 5000) };
     assert_eq!(wake, WAIT_OBJECT_0);
     let Some(PrefsUpdate::Page(page)) = session.try_take() else {
         panic!("天气偏好加载失败")
     };
-    let PrefsNode::Section { children, .. } = page.tabs[0].children[0].content() else {
+    let PrefsNode::Section {
+        children, actions, ..
+    } = page.tabs[0].children[0].content()
+    else {
         panic!("缺少选城区")
     };
-    children.clone()
+    (children.clone(), actions[0].clone())
+}
+
+fn rows(session: &PrefsSession) -> Vec<PrefsNode> {
+    section(session).0
 }
 
 fn city_action(row: &PrefsNode) -> &Action {
@@ -537,19 +572,25 @@ fn city_action(row: &PrefsNode) -> &Action {
     action
 }
 
-#[test]
-fn location_is_opt_in_and_search_replies_are_scoped_to_the_preferences_session() {
-    let f = files("", false);
+type Saved = (Vec<toml::Value>, Option<island_script::Removal>);
+
+fn editable(f: &Fixture) -> (PluginHost, mpsc::Receiver<Saved>) {
     let spec = discover(&f.dir).unwrap().plugins.remove(0);
     let root = f.dir.clone();
     let (tx, rx) = mpsc::channel();
     let mut router = PluginRouter::default();
     router.set_draft_writer(move |draft| {
         assert!(draft.secrets.is_empty());
-        let config = toml::toml! { plugins.weather.settings = (draft.settings.clone()) };
+        let mut settings = discover(&root).unwrap().plugins.remove(0).settings;
+        if settings["location_tried"].as_bool() == Some(true) {
+            assert!(!draft.settings.contains_key("location_tried"));
+        }
+        settings.extend(draft.settings);
+        assert_eq!(settings["location_tried"].as_bool(), Some(true));
+        let config = toml::toml! { plugins.weather.settings = (settings.clone()) };
         fs::write(root.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
         let loaded = discover(&root).unwrap().plugins.remove(0).settings;
-        assert_eq!(loaded, draft.settings);
+        assert_eq!(loaded, settings);
         let cities = loaded["cities"].as_array().unwrap();
         tx.send((cities.clone(), draft.remove)).unwrap();
         Ok(loaded)
@@ -557,12 +598,206 @@ fn location_is_opt_in_and_search_replies_are_scoped_to_the_preferences_session()
     let mut host = PluginHost::with_router(router).unwrap();
     // SAFETY: 临时插件目录只含本仓库脚本和测试模块。
     unsafe { host.load(spec, None) }.unwrap();
+    (host, rx)
+}
+
+fn echo_marker(f: &Fixture, host: &mut PluginHost, session: &PrefsSession) {
+    // 首次标记写回会在定位结果到达前重建同代 VM 的偏好页。
+    let settings = discover(&f.dir).unwrap().plugins.remove(0).settings;
+    // SAFETY: 更新只使用同一隔离夹具写回的设置。
+    unsafe { host.update_settings("weather", settings, None) }.unwrap();
+    rows(session);
+    step(host, "fix pending");
+    assert!(session.try_take().is_none());
+}
+
+#[test]
+fn location_dll_loads_and_unloads_without_requesting_access() {
+    let f = Fixture::new();
+    let dir = f.dir.join("plugins/island");
+    fs::create_dir(&dir).unwrap();
+    fs::copy(
+        cdylib::build(&["location"], false).join("island_location.dll"),
+        dir.join("location.dll"),
+    )
+    .unwrap();
+    f.plugin(
+        "weather",
+        r#"
+        assert(type(require("island.location").request) == "function")
+        island.activity { id = "ready" }
+    "#,
+    );
+    let mut host = f.start();
+    assert!(matches!(next(&host), HostCommand::Upsert(s) if s.id.id.as_ref() == "ready"));
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
+fn first_setup_saves_a_fixed_place_and_only_manual_relocation_changes_it() {
+    let f = files("", false);
+    let (mut host, rx) = editable(&f);
     preview::check(&host, "weather", "forecast", "杭州");
-    present(&host, Some(Presentation::Compact));
-    assert!(has(&view_after(&host, "idle"), "请在插件偏好中选择城市"));
-    let search = |count| {
+    step(&host, "attempts 0");
+    let session = host.router().open_preferences("weather").unwrap().unwrap();
+    assert_eq!(section(&session).1.label, "取消定位");
+    assert!(rx.try_recv().unwrap().0.is_empty());
+    let loading = step(&host, "attempts 1").unwrap();
+    readings(&expanded(&loading), &["正在获取位置…", "添加城市"]);
+    assert!(has(&compact(&loading, None), "定位中"));
+    echo_marker(&f, &mut host, &session);
+    assert!(rx.try_recv().is_err());
+    let fixed = view_after(&host, "fix 30.3 120.2");
+    assert!(has(&fixed, "上次定位"));
+    let (_, update) = section(&session);
+    assert_eq!(update.label, "重新定位");
+    let (first, _) = rx.try_recv().unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["latitude"].as_float(), Some(30.3));
+    assert_eq!(first[0]["longitude"].as_float(), Some(120.2));
+    step(&host, "count 0");
+    present(&host, Some(Presentation::Expanded));
+    step(&host, "url latitude=30.30000&longitude=120.20000");
+    readings(&view_after(&host, REPORT), &["上次定位", "18°"]);
+    step(&host, "timer");
+    step(&host, "attempts 1");
+    assert!(session.action(update.on_click, None));
+    rows(&session);
+    step(&host, "fix -33.9 151.2");
+    rows(&session);
+    let (second, _) = rx.try_recv().unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0]["id"], first[0]["id"]);
+    step(&host, "url latitude=-33.90000&longitude=151.20000");
+    assert!(step(&host, &format!("!{REPORT}")).is_none());
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
+fn denied_location_is_not_retried_on_restart_and_abandoned_requests_never_save() {
+    let f = files("", false);
+    let (mut host, rx) = editable(&f);
+    step(&host, "deny");
+    let session = host.router().open_preferences("weather").unwrap().unwrap();
+    let (page, _) = section(&session);
+    assert!(rx.try_recv().unwrap().0.is_empty());
+    assert!(matches!(page[1].content(), PrefsNode::Input { .. }));
+    assert!(
+        matches!(page[2].content(), PrefsNode::Action(a) if a.label == "搜索城市" && !a.disabled)
+    );
+    assert!(
+        matches!(page[3].content(), PrefsNode::Callout { title, action: Some(action), .. }
+            if title.contains("Windows 未允许定位") && action.label == "位置设置")
+    );
+    step(&host, "attempts 1");
+    step(&host, "idle");
+    step(&host, "count 0");
+    assert!(rx.try_recv().is_err());
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+
+    let (mut host, rx) = editable(&f);
+    step(&host, "idle");
+    let retry = || {
         let session = host.router().open_preferences("weather").unwrap().unwrap();
-        let input = rows(&session);
+        let (_, locate) = section(&session);
+        assert_eq!(locate.label, "使用电脑定位");
+        assert!(session.action(locate.on_click, None));
+        assert_eq!(section(&session).1.label, "取消定位");
+        session
+    };
+    drop(retry());
+    step(&host, "idle");
+    let session = retry();
+    assert!(has(&view_after(&host, "attempts 2"), "正在获取位置…"));
+    assert!(step(&host, "!fix 30.3 120.2").is_none());
+    step(&host, "fix unavailable");
+    let (_, action) = section(&session);
+    assert!(session.action(action.on_click, None));
+    rows(&session);
+    step(&host, "attempts 3");
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn setup_requires_a_durable_marker_before_touching_location() {
+    let f = files("", false);
+    let host = f.start();
+    step(&host, "idle");
+    let session = host.router().open_preferences("weather").unwrap().unwrap();
+    let (page, locate) = section(&session);
+    assert!(matches!(page[1].content(), PrefsNode::Input { .. }));
+    assert!(session.action(locate.on_click, None));
+    let page = rows(&session);
+    assert!(
+        matches!(page[3].content(), PrefsNode::Callout { title, .. } if title.contains("无法保存"))
+    );
+    step(&host, "attempts 0");
+}
+
+#[test]
+fn setup_skips_saved_cities_and_external_edits_beat_manual_relocation() {
+    let f = files(CITIES, false);
+    let (mut host, saved) = editable(&f);
+    step(&host, "idle");
+    let session = host.router().open_preferences("weather").unwrap().unwrap();
+    let (_, locate) = section(&session);
+    step(&host, "attempts 0");
+    assert!(session.action(locate.on_click, None));
+    let (page, cancel) = section(&session);
+    assert_eq!(cancel.label, "取消定位");
+    assert_eq!(saved.try_recv().unwrap().0.len(), 3);
+    assert!(matches!(page[1].content(), PrefsNode::Collection { .. }));
+    echo_marker(&f, &mut host, &session);
+    // 点击重建前的取消按钮也必须生效，不能把旧动作当成新的定位请求。
+    assert!(session.action(cancel.on_click, None));
+    let (page, locate) = section(&session);
+    assert!(matches!(page[1].content(), PrefsNode::Input { .. }));
+    step(&host, "idle");
+    assert!(session.action(locate.on_click, None));
+    rows(&session);
+    // 顺序和 ID 都没变，改名也不是标记回声。
+    let mut edit = discover(&f.dir).unwrap().plugins.remove(0).settings;
+    edit.get_mut("cities").unwrap()[0]["name"] = "宁波".into();
+    // SAFETY: 本次更新只重用隔离目录中的受信任脚本和 DLL。
+    unsafe { host.update_settings("weather", edit, None) }.unwrap();
+    rows(&session);
+    assert!(has(&view_after(&host, "fix 30.3 120.2"), "宁波"));
+    step(&host, "idle");
+    assert!(saved.try_recv().is_err());
+}
+
+#[test]
+fn manual_search_takes_priority_over_location_and_replies_are_scoped_to_the_session() {
+    let f = files("", false);
+    let (mut host, rx) = editable(&f);
+    preview::check(&host, "weather", "forecast", "杭州");
+    let (open, requests) = mpsc::channel();
+    assert!(
+        host.router()
+            .set_host_action_handler(move |action| open.send(action).unwrap())
+    );
+    present(&host, Some(Presentation::Expanded));
+    click(&host, &view_after(&host, "attempts 0"), "添加城市");
+    let island_script::HostAction::Settings(id) =
+        requests.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("未打开插件设置")
+    };
+    assert_eq!(&*id, "weather");
+    let search = |count| {
+        let session = host.router().open_preferences(&id).unwrap().unwrap();
+        let mut input = rows(&session);
+        if count == 0 {
+            assert!(rx.try_recv().unwrap().0.is_empty());
+            assert_eq!(input.len(), 1);
+            let manual = city_action(&input[0]);
+            assert_eq!(manual.label, "手动选城");
+            assert!(session.action(manual.on_click.clone(), None));
+            input = rows(&session);
+            step(&host, "idle");
+        }
+        step(&host, "attempts 1");
         let PrefsNode::Input { on_change, .. } = input[1].content() else {
             panic!("缺少输入框")
         };
@@ -600,7 +835,10 @@ fn location_is_opt_in_and_search_replies_are_scoped_to_the_preferences_session()
     assert!(removed.is_none());
     assert_eq!(saved[0]["name"].as_str(), Some("杭州"));
     assert_eq!(saved[0]["longitude"].as_float(), Some(120.16142));
-    step(&host, "url latitude=30.29365&longitude=120.16142");
+    let view = view_after(&host, "url latitude=30.29365&longitude=120.16142");
+    assert!(has(&view, "杭州") && !has(&view, "添加城市"));
+    assert!(step(&host, "!fix 39.9 116.4").is_none());
+    assert!(rx.try_recv().is_err());
     drop(s);
     let s = search(3);
     step(&host, response);
@@ -648,6 +886,17 @@ fn location_is_opt_in_and_search_replies_are_scoped_to_the_preferences_session()
     remove(&last[0], 0);
     let (empty, removed) = rx.try_recv().unwrap();
     assert!(empty.is_empty() && removed.is_some());
-    step(&host, "idle");
+    button(&view_after(&host, "idle"), "添加城市");
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
+
+    let (restarted, saved) = editable(&f);
+    step(&restarted, "idle");
+    let session = restarted
+        .router()
+        .open_preferences("weather")
+        .unwrap()
+        .unwrap();
+    assert_eq!(section(&session).1.label, "使用电脑定位");
+    step(&restarted, "attempts 0");
+    assert!(saved.try_recv().is_err());
 }

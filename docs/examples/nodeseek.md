@@ -2,9 +2,9 @@
 
 ## 登录与授权
 
-1. 在「插件 → 已安装 → NodeSeek → 社区消息」点「网页登录」。若提示登录资料需清除，请先点「退出并清除」，成功后再点「网页登录」。
-2. 在专属窗口的 [NodeSeek 官网](https://www.nodeseek.com/)完成登录和站点要求的验证，确认账号正确后点「完成登录并允许同步」。直接关窗会保持暂停。
-3. 允许同步后，插件通过原生 HTTP 查询消息。仅在手动登录或验证时使用 Microsoft Edge WebView2，后台同步、退出和清除均不会启动浏览器。
+1. 在「插件 → 已安装 → NodeSeek → 社区消息」点「登录并同步」。若提示登录资料需清除，请先点「退出并清除」。
+2. 在专属窗口的 [NodeSeek 官网](https://www.nodeseek.com/)完成登录和站点要求的验证。识别到已登录的账号后，窗口自动关闭并开始同步。提前关窗可取消。
+3. 插件通过原生 HTTP 查询消息。仅在手动登录或验证时使用 Microsoft Edge WebView2，后台同步、退出和清除均不会启动浏览器。
 
 ## 消息与新帖
 
@@ -23,6 +23,6 @@
 
 点「退出并清除」会撤回当前展示、清空本机未读并清除专用会话和专属网页资料。默认浏览器的登录状态不受影响。若提示清理失败，请重试。已经超时进入待阅的提醒需逐条清除，停用或重载插件也会清除。
 
-这是社区插件，站点改版可能影响读取。实现参考 [Nodyssey](https://github.com/5151561/nodyssey) 和 [NodeSeek Expansion Tool](https://github.com/qh1314520/NodeSeek-Expansion-Tool) 对通知和新帖的分类。
+这是社区插件，站点改版可能影响读取。登录状态判断参考 [NodeSeek 开源桌面客户端](https://github.com/Like0325-ZYFDB/nodeseek-client/blob/87161ba24d36b5a16ad21af8277e6bbc54a74bbc/core/app.js#L156-L187)，通知和新帖分类参考 [Nodyssey](https://github.com/5151561/nodyssey) 和 [NodeSeek Expansion Tool](https://github.com/qh1314520/NodeSeek-Expansion-Tool)。
 
 [发行插件](plugins.md) · [NodeSeek 随包模块](../modules/nodeseek.md)

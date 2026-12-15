@@ -45,6 +45,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-location"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-future",
+]
+
+[[package]]
 name = "island-media"
 version = "0.1.0"
 dependencies = [

@@ -27,7 +27,7 @@ $modules = [ordered]@{
     resources = @('resources')
     timer = @()
     translate = @('clipboard', 'http', 'json', 'selection', 'utf8')
-    weather = @('http', 'json')
+    weather = @('http', 'json', 'location')
 }
 
 # 分批沿用原签名身份，避免更新后无法读取已保存的插件凭据。

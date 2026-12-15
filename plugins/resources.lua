@@ -3,10 +3,10 @@
 @id          resources
 @name        资源占用
 @description 查看 CPU、GPU、内存和磁盘负载、各逻辑处理器频率及高占用进程
-@version     0.2.3
+@version     0.2.4
 @author      Island
 @api         1
-@min_host    0.4.0
+@min_host    0.4.2
 @icon        resources.store/icon.png
 ==/IslandPlugin==
 
@@ -95,7 +95,7 @@ end
 
 local function meters(s, first, last, number_gap)
     if first > last then return end
-    local row = { spacing = number_gap and p.gap.controls or 2 * p.gap.inline }
+    local row = { spacing = number_gap and p.gap.controls or p.gap.inline, frame = { w = "fit" } }
     for i = first, last do
         local id = s.items[i]
         local v = s.data[id]
@@ -344,10 +344,8 @@ end
 
 local function view(s, preview)
     local count, number_gap = #s.items, s.style == "percent" and p.gap.inline
-    -- 纯圆环同槽居中：独占和并排时宿主的槽间距不同，不能拿它分隔中间两环。
-    local split = number_gap and math.ceil(count / 2) or count
-    local leading = meters(s, 1, split, number_gap)
-    if split == count then leading = ui.hstack { spacing = 0, ui.spacer(0), leading, ui.spacer(0) } end
+    -- 单 Slot 按内容收拢；只有带百分比的第三、四项才需要另一个 Slot。
+    local split = number_gap and math.min(count, 2) or count
     -- Minimal 保留最忙的可用一项；同一资源在三个呈现中复用 Key。
     local peak = s.items[1]
     for _, id in ipairs(s.items) do
@@ -365,7 +363,7 @@ local function view(s, preview)
         bottom = idle_pages
     end
     return {
-        compact = { leading = leading, trailing = meters(s, split + 1, count, number_gap) },
+        compact = { leading = meters(s, 1, split, number_gap), trailing = meters(s, split + 1, count, number_gap) },
         minimal = ring(peak, s.data[peak]),
         expanded = {
             size = "xl",

@@ -58,8 +58,8 @@ fn preview(host: &PluginHost) -> ActivityViews {
         .views
 }
 
-fn configure(host: &mut PluginHost, enabled: &[&str]) {
-    let mut settings = toml::Table::from_iter([("style".into(), "percent".into())]);
+fn configure(host: &mut PluginHost, style: &str, enabled: &[&str]) {
+    let mut settings = toml::Table::from_iter([("style".into(), style.into())]);
     for id in IDS {
         settings.insert(id.into(), enabled.contains(&id).into());
     }
@@ -108,24 +108,8 @@ fn check_preview(views: &ActivityViews) {
     let small = compact(views);
     let large = expanded(views);
     let minimal = layout::minimal(views, None, &Monospace);
-    assert_eq!(small.size, Size::new(168., 34.));
+    assert_eq!(small.size, Size::new(118., 34.));
     assert_eq!(text(&small), ["C", "G", "M", "D"]);
-    // 相邻插件加入后，宿主会缩小两个 Slot 的间隔，四环仍要等距。
-    let segment = layout::compact(
-        views,
-        1280.,
-        CompactKind::Segment {
-            first: true,
-            last: false,
-        },
-        None,
-        &Monospace,
-    );
-    for compact in [&small, &segment] {
-        let x = IDS.map(|id| primitive(compact, id).rect.x);
-        assert_eq!(x[1] - x[0], x[2] - x[1]);
-        assert_eq!(x[2] - x[1], x[3] - x[2]);
-    }
     assert_eq!(minimal.size, Size::new(26., 26.));
     assert_eq!(text(&minimal), ["G"]);
     assert_eq!(large.size, Size::new(480., 260.));
@@ -359,6 +343,42 @@ fn open(host: &PluginHost, s: &ActivitySnapshot, key: &str) -> (Stage<Monospace>
 }
 
 #[test]
+fn compact_fits_the_selected_meters() {
+    let files = simulated();
+    let mut host = files.start();
+    snapshot(&host);
+    let middle = CompactKind::Segment {
+        first: false,
+        last: false,
+    };
+    // 每项分别核对独占和并排中间单元；仅检查环间距会漏掉两端的弹性空白。
+    for (style, widths) in [
+        ("rings", [(34., 38.), (62., 66.), (90., 94.), (118., 122.)]),
+        (
+            "percent",
+            [(80., 78.), (150., 148.), (232., 216.), (302., 286.)],
+        ),
+    ] {
+        for (i, (single, shared)) in widths.into_iter().enumerate() {
+            let ids = &IDS[..=i];
+            configure(&mut host, style, ids);
+            let s = snapshot(&host);
+            for (kind, width) in [(CompactKind::Single, single), (middle, shared)] {
+                let row = layout::compact(&s.views, 1280., kind, None, &Monospace);
+                assert_eq!(row.size.width, width, "{style} {ids:?} {kind:?}");
+                if style == "rings" {
+                    for pair in ids.windows(2) {
+                        let a = primitive(&row, pair[0]).rect;
+                        let b = primitive(&row, pair[1]).rect;
+                        assert_eq!(b.x - a.right(), 6.);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn compact_meters_open_by_key_and_refresh_keeps_the_turned_page() {
     let files = simulated();
     let mut host = files.start();
@@ -366,14 +386,19 @@ fn compact_meters_open_by_key_and_refresh_keeps_the_turned_page() {
     for id in IDS {
         open(&host, &rings, id);
     }
-    configure(&mut host, &IDS);
+    configure(&mut host, "percent", &IDS);
     let percent = snapshot(&host);
     for id in IDS {
         open(&host, &percent, id);
         open(&host, &percent, &format!("{id}:pct"));
     }
 
-    configure(&mut host, &["gpu", "disk"]);
+    configure(&mut host, "rings", &["gpu", "disk"]);
+    let pair = snapshot(&host);
+    for id in ["gpu", "disk"] {
+        open(&host, &pair, id);
+    }
+    configure(&mut host, "percent", &["gpu", "disk"]);
     let subset = snapshot(&host);
     assert!(matches!(
         primitive(&expanded(&subset.views), "pages").paint,
@@ -459,7 +484,7 @@ fn live_resources_sample_apply_settings_and_unload() {
     assert!(
         matches!(&primitive(&live, "cpu:pct").paint, Paint::Text(t) if t.text.content.ends_with('%'))
     );
-    configure(&mut host, &IDS);
+    configure(&mut host, "percent", &IDS);
     let changed = compact(&snapshot(&host).views);
     assert_eq!(text(&changed).len(), 8);
     assert!(text(&changed)[1].ends_with('%'), "切换样式不应清空基线");
@@ -482,7 +507,7 @@ fn live_resources_sample_apply_settings_and_unload() {
         assert!(pct.rect.x >= ring.rect.right() && pct.rect.right() <= values.size.width);
     }
     for id in IDS {
-        configure(&mut host, &[id]);
+        configure(&mut host, "percent", &[id]);
         let single = snapshot(&host);
         let small = compact(&single.views);
         assert_eq!(text(&small).len(), 2);
@@ -492,14 +517,14 @@ fn live_resources_sample_apply_settings_and_unload() {
             1
         );
     }
-    configure(&mut host, &[]);
+    configure(&mut host, "percent", &[]);
     assert_eq!(
         support::next(&host),
         HostCommand::End(ActivityId::new("resources", "usage"))
     );
     assert!(host.recv_timeout(Duration::from_millis(1200)).is_none());
     assert_eq!(text(&compact(&preview(&host))).len(), 8);
-    configure(&mut host, &["cpu"]);
+    configure(&mut host, "percent", &["cpu"]);
     assert_eq!(text(&compact(&snapshot(&host).views)), ["C", "—"]);
     assert!(text(&compact(&snapshot(&host).views))[1].ends_with('%'));
     assert_eq!(host.unload("resources"), UnloadResult::Exited);

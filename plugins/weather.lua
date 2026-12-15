@@ -2,16 +2,17 @@
 ==IslandPlugin==
 @id          weather
 @name        天气
-@description 切换关注的城市，查看天气、体感、逐时和未来 6 天的气温与降水预报
-@version     0.1.4
+@description 通过电脑定位或手动选城，查看天气、体感、逐时和未来 6 天的气温与降水预报
+@version     0.1.5
 @author      Island
 @api         1
-@min_host    0.3.0
+@min_host    0.4.2
 @icon        weather.store/icon.png
 ==/IslandPlugin==
 
 ==Settings==
 cities = { type = "custom", label = "天气城市", default = [] }
+location_tried = { type = "custom", label = "已尝试电脑定位", default = false }
 ==/Settings==
 
 ==Channels==
@@ -314,13 +315,15 @@ local function chart(d, daily)
     return ui.hstack(cols)
 end
 
-local function source()
-    -- 只打开固定的署名链接，不接受服务端返回的 URL。
+local function open(url)
+    -- 只由下方两处固定的署名和系统设置链接调用，不接受服务端返回的 URL。
     local ffi = require "ffi"
     ffi.cdef[[intptr_t __stdcall ShellExecuteA(void *, const char *, const char *, const char *, const char *, int);]]
-    if ffi.load("shell32").ShellExecuteA(nil, "open", "https://open-meteo.com/", nil, nil, 1) <= 32 then
-        act:set { source_error = true }
-    end
+    return ffi.load("shell32").ShellExecuteA(nil, "open", url, nil, nil, 1) > 32
+end
+
+local function source()
+    if not open("https://open-meteo.com/") then act:set { source_error = true } end
 end
 
 local function details(d)
@@ -411,7 +414,10 @@ local function view(s)
     local city, d = s.cities[s.index], s.data
     if not city then
         return p.activity { size = "s", icon = "Location", color = sky_blue, title = "天气",
-            subtitle = "请在插件偏好中选择城市", status = ui.text("选城市") }
+            subtitle = s.locating and "正在获取位置…" or "电脑定位或手动选城",
+            status = ui.text(s.locating and "定位中" or "选城市"),
+            trailing = ui.button(ui.text("添加城市"), island.open_settings,
+                { key = "add-city", accessible_name = "添加城市", accent = sky_blue, frame = { w = 88, h = 36 } }) }
     end
     local title = city.name
     for i, other in ipairs(s.cities) do
@@ -493,7 +499,7 @@ local function city(value)
 end
 
 local function cities(value)
-    local list, indices, by_id = {}, {}, {}
+    local list, indices, by_id, located = {}, {}, {}
     if type(value) ~= "table" then return list, indices, by_id end
     for _, item in ipairs(value) do
         local key = location(city(item))
@@ -501,10 +507,11 @@ local function cities(value)
             local place = { id = item.id, name = item.name, region = label(item.region) or nil,
                 latitude = item.latitude, longitude = item.longitude }
             list[#list + 1] = place
+            if item.located == true and not located then located, place.located = #list, true end
             indices[key], by_id[item.id] = #list, place
         end
     end
-    return list, indices, by_id
+    return list, indices, by_id, located
 end
 
 local visible, pending, timer
@@ -557,10 +564,10 @@ activate = function(list, index)
 end
 
 local function apply(value)
-    local list, indices = cities(value)
+    local list, indices, _, located = cities(value)
     for key in pairs(cache) do if not indices[key] then cache[key] = nil end end
-    local s = act.state
-    activate(list, indices[location(s.cities[s.index])] or 1)
+    local current = act.state.cities[act.state.index]
+    activate(list, current and current.located and located or indices[location(current)] or 1)
 end
 
 act = island.activity {
@@ -583,22 +590,105 @@ island.on("unload", stop)
 local prefs = island.prefs
 local function mount(ctx)
     local query, results, notice, search = "", {}
+    local fix, tick, denied
+    local function cancel_location()
+        if not fix then return end
+        tick:cancel()
+        fix:cancel()
+        fix, tick = nil, nil
+        if act.state.locating then act:set { locating = false } end
+    end
     local function reset()
+        cancel_location()
         if search then search(); search = nil end
-        notice, results = nil, {}
+        notice, denied, results = nil, nil, {}
     end
     local function save(items, removed)
-        local ok = pcall(ctx.config.commit, { settings = { cities = items },
+        cancel_location()
+        -- 已经手选过的用户删除最后一项，也不应重新触发自动定位。
+        local settings = { cities = items }
+        if ctx.settings.location_tried ~= true then settings.location_tried = true end
+        local ok = pcall(ctx.config.commit, { settings = settings,
             remove = removed and { title = removed, slots = {} } or nil })
         if ok then
             reset()
             query = ""
             apply(ctx.settings.cities)
-        else notice = "无法保存城市，请重试" end
+        else notice, denied = "无法保存城市，请重试", nil end
         ctx.session:set {}
     end
+    local function empty(items) return type(items) == "table" and not next(items) end
+    local function privacy()
+        if not open("ms-settings:privacy-location") then
+            notice, denied = "请在 Windows 设置 → 隐私和安全性 → 位置中开启定位", nil
+            ctx.session:set {}
+        end
+    end
+    local function locate()
+        reset()
+        local before = ctx.settings.cities
+        -- 自动和手动共用首次标记，写入失败时不能访问位置。
+        if ctx.settings.location_tried ~= true then
+            local ok = pcall(ctx.config.commit, { settings = { location_tried = true } })
+            if not ok or ctx.settings.location_tried ~= true then
+                notice = "无法保存设置，请手动选城"
+                return ctx.session:set {}
+            end
+        end
+        -- 标记写回会重建城市表（包括已有城市的首次手动定位），只接受内容未变的回声。
+        local function unchanged()
+            local items = ctx.settings.cities
+            if items == before then return true end
+            if type(items) ~= "table" or type(before) ~= "table" or #items ~= #before then return false end
+            if #items == 0 then return empty(items) and empty(before) end
+            for i, a in ipairs(before) do
+                local b = items[i]
+                if not city(a) or not city(b) or a.id ~= b.id or a.name ~= b.name or a.region ~= b.region
+                    or a.located ~= b.located or a.latitude ~= b.latitude or a.longitude ~= b.longitude then return false end
+            end
+            before = items
+            return true
+        end
+        if not ctx.session:is_open() then return end
+        if not unchanged() then return ctx.session:set {} end
+        local function failed(err)
+            denied = err == "denied"
+            notice = denied and "Windows 未允许定位，仍可手动选城" or "暂时无法定位，请重试或手动选城"
+            ctx.session:set {}
+        end
+        local ok, gps = pcall(require, "island.location")
+        if not ok then return failed() end
+        local job, err = gps.request()
+        if not job then return failed(err) end
+        fix = job
+        tick = island.every(250, function()
+            if fix ~= job or not ctx.session:is_open() then return end
+            if ctx.settings.location_tried ~= true or not unchanged() then
+                cancel_location()
+                return ctx.session:set {}
+            end
+            local point, reason = job:poll()
+            if not point and not reason then return end
+            cancel_location()
+            if not point then return failed(reason) end
+            local list, indices, _, index = cities(ctx.settings.cities)
+            local duplicate = indices[location(point)]
+            if duplicate and duplicate ~= index then
+                notice = "此地点已在关注列表中"
+                return ctx.session:set {}
+            end
+            -- 只更新同一个固定地点，保留排序和实体身份，不保存移动轨迹。
+            point.id, point.located = index and list[index].id or ctx.new_id(), true
+            point.name, point.region = "上次定位", os.date("%Y-%m-%d %H:%M")
+            list[index or #list + 1] = point
+            save(list)
+        end)
+        if empty(before) then act:set { locating = true } end
+        ctx.session:set {}
+    end
+    if ctx.settings.location_tried == false and empty(ctx.settings.cities) then locate() end
     local function collection(list, by_id)
-        if #list == 0 then return prefs.row { title = "未选择城市", icon = "Location" } end
+        if #list == 0 then return prefs.row { title = "未选择城市", icon = "Location", visible = not fix } end
         local rows = {}
         for i, place in ipairs(list) do
             rows[i] = prefs.entity_item {
@@ -649,17 +739,25 @@ local function mount(ctx)
     end
     return {
         actions = {
+            locate = locate, privacy = privacy,
+            cancel = function() cancel_location(); ctx.session:set {} end,
             edit = function(text) reset(); query = text; ctx.session:set {} end,
             search = lookup,
         },
         view = function()
-            local list, indices, by_id = cities(ctx.settings.cities)
+            local list, indices, by_id, located = cities(ctx.settings.cities)
+            -- 输入在失焦时才提交，定位期间先提供切换入口，避免结果覆盖编辑中的文字。
             local rows = {
+                prefs.row { visible = fix ~= nil, title = "正在获取电脑位置…", icon = "Location",
+                    trailing = prefs.action { label = "手动选城", style = "subtle", on_click = "cancel" } },
                 collection(list, by_id),
-                prefs.text { id = "query", label = "城市名称", value = query, placeholder = "例如 杭州", on_change = "edit" },
-                prefs.action { label = "搜索城市", icon = "Search", on_click = "search", loading = search ~= nil },
+                prefs.text { visible = not fix, id = "query", label = "城市名称", value = query, placeholder = "例如 杭州", on_change = "edit" },
+                prefs.action { visible = not fix, label = "搜索城市", icon = "Search", on_click = "search", loading = search ~= nil },
             }
-            if notice then rows[#rows + 1] = prefs.callout { title = notice, tone = "warning" } end
+            if notice then
+                rows[#rows + 1] = prefs.callout { title = notice, tone = "warning",
+                    action = denied and prefs.action { label = "位置设置", on_click = "privacy" } or nil }
+            end
             for _, item in ipairs(results) do
                 local added = indices[location(item)] ~= nil
                 rows[#rows + 1] = prefs.row { title = item.name, description = label(item.region) or nil,
@@ -672,8 +770,10 @@ local function mount(ctx)
             end
             return prefs.page { tabs = {{ id = "weather", title = "天气城市", children = {
                 prefs.section { title = "关注的城市", children = rows,
-                    description = "拖动排序，启动时显示第一座城市。向 Open-Meteo 搜索时只发送搜索词，查询天气只用当前城市中心坐标，不读取设备位置。" },
-                prefs.section { title = "数据来源", description = "免费接口仅限非商业使用。天气值已取整或换算，雨量合计降雨与阵雨。", children = {
+                    actions = { prefs.action { label = fix and "取消定位" or located and "重新定位" or "使用电脑定位",
+                        icon = fix and "Dismiss" or "Location", on_click = fix and "cancel" or "locate" } },
+                    description = "拖动排序，启动时显示第一项。电脑定位只保存大致位置，不随设备移动而更新。" },
+                prefs.section { title = "数据来源", description = "向 Open-Meteo 搜索时只发送搜索词，查询天气只发送城市中心或大致位置。免费接口仅限非商业使用。天气值已取整或换算，雨量合计降雨与阵雨。", children = {
                     prefs.link { label = "天气数据 · Open-Meteo", url = "https://open-meteo.com/" },
                     prefs.link { label = "地名数据 · GeoNames", url = "https://www.geonames.org/" },
                     prefs.link { label = "署名许可 · CC BY 4.0", url = "https://creativecommons.org/licenses/by/4.0/" },

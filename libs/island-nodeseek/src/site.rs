@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 const ORIGIN: &str = "https://www.nodeseek.com";
 const INVALID: &str = "invalid";
+pub(crate) const LIMIT: usize = 1024 * 1024;
 const MAX_ITEMS: usize = 100;
 
 fn number(s: &str) -> Option<u64> {
@@ -181,7 +182,7 @@ fn items(rows: impl Iterator<Item = Option<Value>>) -> Result<Value, &'static st
 }
 
 pub fn parse(kind: &str, body: &[u8]) -> Result<Value, &'static str> {
-    if body.len() > 1024 * 1024 {
+    if body.len() > LIMIT {
         return Err(INVALID);
     }
     let key = match kind {

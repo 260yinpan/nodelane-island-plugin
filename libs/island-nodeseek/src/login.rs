@@ -1,5 +1,5 @@
-//! 专属官网登录页。只有点击宿主窗口上的授权按钮时，才处理当前站点的会话。
-use super::{Bridge, session, wake};
+//! 仅在用户发起登录并同步后，从专属官网窗口识别登录结果。
+use super::{Bridge, session, site, wake};
 use std::{
     cell::{Cell, RefCell},
     path::Path,
@@ -13,15 +13,17 @@ use windows::{
             CloseHandle, E_ACCESSDENIED, E_FAIL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT,
             WPARAM,
         },
-        Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject},
         System::{
-            Com::CoTaskMemFree,
+            Com::{CoTaskMemFree, IStream},
             LibraryLoader::GetModuleHandleW,
             Threading::{
                 GetCurrentThreadId, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
             },
         },
-        UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+        UI::{
+            Shell::{IStream_Read, IStream_Size},
+            WindowsAndMessaging::*,
+        },
     },
     core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result as WinResult, w},
 };
@@ -33,7 +35,6 @@ pub(super) static ENVIRONMENTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 thread_local! {
-    static APPROVE: Cell<bool> = const { Cell::new(false) };
     static CLOSED_WINDOW: Cell<bool> = const { Cell::new(false) };
     static RESIZED: Cell<bool> = const { Cell::new(false) };
 }
@@ -52,14 +53,6 @@ unsafe extern "system" fn procedure(
                 let _ = ShowWindow(window, SW_HIDE);
             }
             WM_SIZE => RESIZED.set(true),
-            WM_COMMAND
-                if wparam.0 == 1
-                    && IsWindowVisible(window).as_bool()
-                    && GetDlgItem(Some(window), 1)
-                        .is_ok_and(|button| button.0 as isize == lparam.0) =>
-            {
-                APPROVE.set(true)
-            }
             _ => return DefWindowProcW(window, message, wparam, lparam),
         }
         wake(GetCurrentThreadId());
@@ -69,7 +62,6 @@ unsafe extern "system" fn procedure(
 
 struct Frame {
     window: HWND,
-    button: HWND,
     class: HSTRING,
     instance: HINSTANCE,
 }
@@ -92,14 +84,13 @@ impl Frame {
             }
             let mut frame = Self {
                 window: HWND::default(),
-                button: HWND::default(),
                 class,
                 instance,
             };
             frame.window = CreateWindowExW(
                 Default::default(),
                 &frame.class,
-                w!("NodeSeek · www.nodeseek.com"),
+                w!("NodeSeek · 登录后自动同步 · www.nodeseek.com"),
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -110,27 +101,6 @@ impl Frame {
                 Some(instance),
                 None,
             )?;
-            frame.button = CreateWindowExW(
-                Default::default(),
-                w!("BUTTON"),
-                w!("完成登录并允许同步"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                0,
-                0,
-                0,
-                0,
-                Some(frame.window),
-                Some(HMENU(1 as _)),
-                Some(instance),
-                None,
-            )?;
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            SendMessageW(
-                frame.button,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)),
-            );
             Ok(frame)
         }
     }
@@ -206,9 +176,6 @@ impl View {
         // SAFETY: 使用当前父窗口客户区大小，坐标为物理像素。
         unsafe {
             GetClientRect(frame.window, &mut bounds)?;
-            let bar = (GetDpiForWindow(frame.window) as i32 * 44 / 96).min(bounds.bottom);
-            MoveWindow(frame.button, 0, 0, bounds.right, bar, true)?;
-            bounds.top = bar;
             self.0.SetBounds(bounds)
         }
     }
@@ -235,12 +202,20 @@ impl Drop for BrowserExit {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Login {
+    Waiting,
+    SignedIn,
+    Saving,
+    Failed,
+}
+
 pub(super) struct Page {
     view: View,
     frame: Frame,
     _env: ICoreWebView2Environment,
     _exit: BrowserExit,
-    confirming: bool,
+    login: Rc<Cell<Login>>,
     completed: Rc<RefCell<Option<Approval>>>,
 }
 
@@ -250,7 +225,6 @@ impl Page {
             return Err(E_ACCESSDENIED.into());
         }
         CLOSED_WINDOW.set(false);
-        APPROVE.set(false);
         let path = session::browser_folder(id).map_err(|_| E_ACCESSDENIED)?;
         let env = environment(&path)?;
         if !bridge.opening() {
@@ -262,6 +236,7 @@ impl Page {
         unsafe {
             let core = view.0.CoreWebView2()?;
             restrict(&env, &core)?;
+            let login = detect_login(&core)?;
             let mut pid = 0;
             core.BrowserProcessId(&mut pid)?;
             let exit = BrowserExit(OpenProcess(PROCESS_SYNCHRONIZE, false, pid)?);
@@ -281,7 +256,7 @@ impl Page {
                 frame,
                 _env: env,
                 _exit: exit,
-                confirming: false,
+                login,
                 completed: Rc::default(),
             })
         }
@@ -294,13 +269,16 @@ impl Page {
         if RESIZED.take() && self.view.resize(&self.frame).is_err() {
             return Some(Err("unavailable"));
         }
-        if APPROVE.take() && !self.confirming {
-            self.confirming = true;
-            if self.confirm().is_err() {
-                return Some(Err("unavailable"));
+        // 只认首次成功，页面接连跳转时也只发起一次保存。
+        match self.login.get() {
+            Login::Waiting => None,
+            Login::Failed => Some(Err("unavailable")),
+            Login::SignedIn => {
+                self.login.set(Login::Saving);
+                self.confirm().err().map(|_| Err("unavailable"))
             }
+            Login::Saving => self.completed.borrow_mut().take(),
         }
-        self.completed.borrow_mut().take()
     }
 
     fn confirm(&self) -> WinResult<()> {
@@ -315,7 +293,7 @@ impl Page {
             wake(unsafe { GetCurrentThreadId() });
             Ok(())
         }));
-        // SAFETY: 仅在独立原生按钮确认后处理本插件专属官网页面的当前授权。
+        // SAFETY: 仅在本人登录的页面已识别后，复核当前窗口仍处于官网。
         unsafe {
             let core = self.view.0.CoreWebView2()?;
             let mut source = PWSTR::null();
@@ -323,7 +301,6 @@ impl Page {
             if !navigation(&take_pwstr(source)) {
                 return Err(E_ACCESSDENIED.into());
             }
-            SetWindowTextW(self.frame.button, w!("正在保存本机授权…"))?;
             core.cast::<ICoreWebView2_2>()?
                 .CookieManager()?
                 .GetCookies(w!("https://www.nodeseek.com/"), &handler)
@@ -392,6 +369,77 @@ fn resource(uri: &str) -> bool {
         || matches!(uri, "about:blank" | "about:srcdoc")
         || uri.starts_with("https://challenges.cloudflare.com/")
         || uri.starts_with("https://brunhild.challenges.cloudflare.com/")
+}
+
+fn signed_in(stream: Option<IStream>) -> WinResult<bool> {
+    let stream = stream.ok_or(E_FAIL)?;
+    // SAFETY: 与站内同步共用响应上限，缓冲区覆盖本次同步读取的全部字节。
+    unsafe {
+        let size = IStream_Size(&stream)?;
+        if size == 0 || size > site::LIMIT as u64 {
+            return Err(E_FAIL.into());
+        }
+        let mut body = vec![0; size as usize];
+        IStream_Read(&stream, body.as_mut_ptr().cast(), size as u32)?;
+        Ok(site::parse("profile", &body).is_ok())
+    }
+}
+
+fn detect_login(web: &ICoreWebView2) -> WinResult<Rc<Cell<Login>>> {
+    let login = Rc::new(Cell::new(Login::Waiting));
+    let state = login.clone();
+    // 官网初始化后会移除 temp-script。直接复用同步时的本人资料解析，不读表单，也不另发请求。
+    // SAFETY: 只在所属 STA 读取当前官网顶层文档的响应流，回调的状态不跨窗口复用。
+    unsafe {
+        web.cast::<ICoreWebView2_2>()?
+            .add_WebResourceResponseReceived(
+                &WebResourceResponseReceivedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let request = args.Request()?;
+                    let mut text = PWSTR::null();
+                    request.Uri(&mut text)?;
+                    if !navigation(&take_pwstr(text)) {
+                        return Ok(());
+                    }
+                    request
+                        .Headers()?
+                        .GetHeader(w!("Sec-Fetch-Dest"), &mut text)?;
+                    if take_pwstr(text) != "document" {
+                        return Ok(());
+                    }
+                    let response = args.Response()?;
+                    let mut status = 0;
+                    response.StatusCode(&mut status)?;
+                    if status != 200 {
+                        return Ok(());
+                    }
+                    let ready = state.clone();
+                    let handler = WebResourceResponseViewGetContentCompletedHandler::create(
+                        Box::new(move |result, stream| {
+                            // 游客和验证页继续等待；文档读取失败须结束本次尝试，让用户能重试。
+                            if matches!(ready.get(), Login::Waiting) {
+                                ready.set(match result.and_then(|_| signed_in(stream)) {
+                                    Ok(false) => return Ok(()),
+                                    Ok(true) => Login::SignedIn,
+                                    Err(_) => Login::Failed,
+                                });
+                                wake(GetCurrentThreadId());
+                            }
+                            Ok(())
+                        }),
+                    );
+                    if response.GetContent(&handler).is_err()
+                        && matches!(state.get(), Login::Waiting)
+                    {
+                        state.set(Login::Failed);
+                        wake(GetCurrentThreadId());
+                    }
+                    Ok(())
+                })),
+                &mut 0,
+            )?;
+    }
+    Ok(login)
 }
 
 #[test]

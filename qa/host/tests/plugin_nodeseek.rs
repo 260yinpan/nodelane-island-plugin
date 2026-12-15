@@ -387,6 +387,28 @@ fn editable(f: &Fixture) -> PluginHost {
 }
 
 #[test]
+fn login_completion_starts_sync_without_waiting_for_the_timer() {
+    let f = files("");
+    let mut host = editable(&f);
+    let page = host.router().open_preferences("nodeseek").unwrap().unwrap();
+    assert!(page.action(account(&page, "自动同步", 0), None));
+    account(&page, "自动关闭窗口", 1);
+    step(&host, "authorization unavailable");
+    window_closed(&host);
+    step(&host, "absent profile");
+    assert!(page.action(account(&page, "无法完成授权", 0), None));
+    account(&page, "自动关闭窗口", 1);
+    step(&host, "authorization accepted");
+    window_closed(&host);
+    account(&page, "登录成功，正在同步", 1);
+    step(&host, "pending profile");
+    step(&host, "absent timer");
+    empty_round(&host);
+    account(&page, "已登录", 1);
+    assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
+}
+
+#[test]
 fn previews_use_no_credentials_and_logout_ignores_late_callbacks() {
     let f = files("");
     let mut host = editable(&f);
@@ -409,7 +431,7 @@ fn previews_use_no_credentials_and_logout_ignores_late_callbacks() {
     step(&host, "timer 60000");
     step(&host, "absent profile");
     step(&host, "authorization accepted");
-    // 登录结束事件丢失时定时复核，仍需明确授权。
+    // 登录结束事件丢失时定时复核，仍须有原生模块的成功回执。
     step(&host, "timer 60000");
     empty_round(&host);
     step(&host, "authorized");
@@ -436,7 +458,7 @@ fn access_errors_discard_partial_results_and_stop_until_user_action() {
     for (error, status) in [
         ("expired", "请重新登录"),
         ("blocked", "请完成网站验证"),
-        ("unauthorized", "请确认登录"),
+        ("unauthorized", "请登录并同步"),
     ] {
         let f = files(SIGNED);
         let mut host = f.start();
@@ -446,7 +468,7 @@ fn access_errors_discard_partial_results_and_stop_until_user_action() {
         step(&host, AT);
         let commands = step(&host, &format!("reply {error}"));
         assert!(channels(&commands).is_empty());
-        assert!(commands.iter().any(|c| matches!(c, HostCommand::End(_))));
+        // 同 ID 的结束和暂停快照允许合并，最终只能显示暂停原因，不能残留账号内容。
         let paused = inbox(&commands);
         assert!(has(&paused, status) && !has(&paused, "微光") && !has(&paused, "冬夜星图"));
         configure(&mut host, &["at"], false);

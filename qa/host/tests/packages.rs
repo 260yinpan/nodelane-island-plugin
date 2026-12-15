@@ -80,11 +80,15 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
     }
     assert!(!ids.is_empty());
     let mut missing = ids.clone();
+    // 正式插件可以默认接收通知。按签名身份显式关闭，预览联测不读本机消息。
+    let mut config = String::from("[notification_sources]\n");
     for file in fs::read_dir(source.join("packages"))? {
         let file = file?;
         let bytes = package::read_file(&file.path())?;
         let verified = package::verify_package(&bytes)?;
         let r = &verified.release;
+        let fingerprint = package::sha256(verified.key.as_bytes());
+        config.push_str(&format!("\"{}@Island-key-{fingerprint}\" = []\n", r.id));
         assert!(missing.remove(&r.id), "重复或无源码的包：{}", r.id);
         assert_eq!(
             file.file_name().to_str().unwrap(),
@@ -137,6 +141,8 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
         )?);
     }
     assert!(missing.is_empty(), "缺少签名包：{missing:?}");
+    fs::create_dir_all(&paths.config_dir)?;
+    fs::write(paths.config_dir.join("config.toml"), config)?;
     let routes = PluginRouter::default();
     // SAFETY: 临时目录只包含本仓库受信任的发行包，未配置开发目录。
     let host = unsafe { Supervisor::start(paths, routes.clone(), |_| true) }?;
@@ -201,6 +207,9 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
                 .wait()
                 .unwrap_or_else(|e| panic!("{}/{name}: {e:?}", spec.id));
         }
+    }
+    for plugin in routes.diagnostics().plugins {
+        assert!(plugin.notification_sources.values().all(|enabled| !enabled));
     }
     for id in &ids {
         assert!(managed::uninstall(&root, id)?);

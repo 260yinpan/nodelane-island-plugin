@@ -6,7 +6,7 @@
 
 首次登录时将 `v2:` 与偏好页 `ctx.new_id()` 生成的 GUID 拼接为 `profile`。插件私有凭据槽保存该随机标识，以及必要的限流等待时间和待清理标记。换签名或换开发路径后无法从旧凭据槽恢复。无效授权资料只能由用户主动清除，清除后不会自动登录。配置、日志和异步回执均不应携带登录信息。
 
-- 用户点击登录或验证，分别调用 `ns.open(profile, "login")` 或 `ns.open(profile, "verify")`。专属窗口使用 WebView2 的系统网络设置。顶层只允许站内导航，子框架和资源另允许[验证组件](https://developers.cloudflare.com/turnstile/get-started/mobile-implementation/)需要的 `about:blank`、`about:srcdoc` 和 Cloudflare 验证域名。禁用下载、新窗口、自动填充和保存密码。用户点击页面外的“完成登录并允许同步”后，模块才接受本站授权。直接关闭网页表示取消。
+- 用户点击「登录并同步」或「验证并同步」，分别调用 `ns.open(profile, "login")` 或 `ns.open(profile, "verify")`。专属窗口使用 WebView2 的系统网络设置。顶层只允许站内导航，子框架和资源另允许[验证组件](https://developers.cloudflare.com/turnstile/get-started/mobile-implementation/)需要的 `about:blank`、`about:srcdoc` 和 Cloudflare 验证域名。禁用下载、新窗口、自动填充和保存密码。官网顶层页面返回有效的本人资料时自动完成授权并关窗；登录页、游客页或验证页不算成功，提前关窗表示取消。
 - `ns.authorization()` 返回 `pending`、`accepted`、`cancelled`、`unavailable` 或尚无结果时的 `nil`。`ns.is_open()` 表示正在打开或显示授权页。页面结束时发送无载荷事件 `island.nodeseek.closed`，仅在确认 `accepted` 后启动同步。
 - 原生授权与专属网页资料存放在 `%LOCALAPPDATA%\Island\state\nodeseek\<标识摘要>`。长期授权由当前 Windows 用户的 DPAPI 保护，受专属标识和站点有效期约束。站点仅给出的临时授权随工作线程退出失效。不会访问默认浏览器的用户资料。
 - 用户点原帖时调用 `ns.open(profile, "post", post, floor)`，私信用 `ns.open(profile, "message", uid)`。省略楼层或私信用户时分别进入主题首页或私信列表。`"at"`、`"reply"` 对应其他两类列表。仅接受数字编号，不接受任意网址。默认浏览器只收到站内 HTTPS 链接，使用它自己的登录，可能需另行登录。成功受理返回 `1`，失败返回 `nil, err`。

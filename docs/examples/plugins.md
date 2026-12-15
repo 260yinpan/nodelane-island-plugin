@@ -8,14 +8,14 @@
 | `bilibili` | `island/http.dll`、`island/bilibili.dll` | 扫码登录、分类提醒、本机通知记录和主站每日签到 |
 | `devices` | `island/devices.dll` | 对同一设备消抖，只报告真实变化；电量未知时只显示连接结果 |
 | `media` | `island/media.dll` | 播控、翻页歌词和系统主音量 |
-| `network` | `island/network.dll` | 网速、外网查询、流量趋势 |
+| `network` | `island/network.dll` | 宿主 0.4.2 起。上传和下载速度可左右或上下排列，展开查看外网信息和流量趋势 |
 | [`nodeseek`](nodeseek.md) | `island/http.dll`、`island/json.dll`、`island/nodeseek.dll` | 在专属窗口登录后通过 WinHTTP 检查提及、回复、私信和系统通知，按标题关键词监控新帖 |
-| `resources` | `island/resources.dll` | CPU、GPU、内存、磁盘可独立开关，全关后停止采样 |
+| `resources` | `island/resources.dll` | 宿主 0.4.2 起。CPU、GPU、内存和磁盘可独立开关，选中的圆环越少，Compact 越窄 |
 | `privacy` | 无 | 用 FFI 聚合传感器来源。隐藏应用名的设置也适用于预览 |
-| `qq` | 无 | 订阅 QQ 的 Windows 通知，用私聊与其他消息、群聊、有人@我 三个 Alert 渠道显示，按通知 ID 更新或撤回在途提醒 |
+| [`qq`](qq.md) | 无 | 默认接收好友、群、频道、新邮件和运营活动五类 QQ 系统通知，显示通知头像，点击整条提醒打开对应目标 |
 | `timer` | 无 | 用 FFI 计时。到期后「再来一次」和关闭是两个动作 |
 | [`translate`](translate.md) | `island/clipboard.dll`、`island/http.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll` | 划词后点击胶囊，使用免密钥的 Google 网页翻译或 DeepL 官方 API，滚动查看长译文并按需复制全文 |
-| [`weather`](weather.md) | `island/http.dll`、`island/json.dll` | 手动添加和切换城市，查看实况、逐时和未来六天预报，展开后全幅背景随昼夜和天气变化 |
+| [`weather`](weather.md) | `island/http.dll`、`island/json.dll`、`island/location.dll` | 首次选城尝试电脑定位，也可手动搜索；查看实况、逐时和未来六天预报，展开后全幅背景随昼夜和天气变化 |
 
 商店和安装后的 `@icon` 共用 `plugins/<id>.store/icon.png`，均为 256 × 256 PNG。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，QQ 使用 Windows 客户端图标。其余九枚由 `gpt-image-2.6-sunburst` 成组生成后分切、调色。
 
@@ -55,17 +55,19 @@
 
 ## 资源和网速
 
-![资源占用和网络速度的两种 Compact 样式与翻页详情](plugin-monitors.png)
+![资源占用的两种圆环样式、左右排列的网速和两个插件的翻页详情](plugin-monitors.png)
 
-两个插件要求宿主 0.4.0 以上。读数每秒直接换字，展开和翻页保留动效。展开后滚轮、上下拖动或 PageUp / PageDown 可切页。
+两个插件的读数每秒直接更新，展开和翻页保留动效。展开后可用滚轮、上下拖动或 PageUp / PageDown 切页。
 
-**资源**：点 Compact 中的圆环或百分比直接展开对应页。圆环达 60% 变橙，85% 变红。展开后同心环从外到内对应顶行各项。灰环或 `—` 表示无读数。
+**资源**：「紧凑样式」默认为「圆环」，也可选「圆环和百分比」。点 Compact 中的圆环或百分比直接展开对应页。圆环达 60% 变橙，85% 变红。展开后同心环从外到内对应顶行各项。灰环或 `—` 表示无读数。
 
 - CPU 页显示频率、可用的封装功耗、负载分布与高占用进程。点「逻辑处理器」分组查看各项占用和频率，橙色表示系统请求频率。
 - GPU 页显示最忙引擎的趋势和显存构成。内存页展示用量、可用容量与私有工作集排名。磁盘页分别显示读写速度和趋势。末页显示开机时间及可用的功率读数。
 - 只在展开时采集处理器明细和进程排名，不保存进程名。关闭某项即移除对应页，全部关闭后停止采样。
 
-**网速**（宿主 0.4.0 起）：顶行保留出口 IP、国家或地区和实时速率。蓝色表示上传，绿色表示下载。首页并列显示近 24 小时和总流量，每柱为一小时的收发量。第二页显示累计构成，第三页显示最近 30 次采样的峰值与趋势。柱形画布和两条趋势线用 `transition = "none"` 按采样更新，柱高变化时不淡换整图，折线最右侧始终是最新读数。
+**网速**：「紧凑样式」默认为「左右排列」，左侧显示上传速度，右侧显示下载速度。改为「上下排列」后，上方用蓝色显示上传速度，下方用绿色显示下载速度。
+
+展开后顶行保留出口 IP、国家或地区和实时速率。蓝色表示上传，绿色表示下载。首页并列显示近 24 小时和总流量，每柱为一小时的收发量。第二页显示累计构成，第三页显示最近 30 次采样的峰值与趋势。柱形画布和两条趋势线用 `transition = "none"` 按采样更新，柱高变化时不淡换整图，折线最右侧始终是最新读数。
 
 末页显示当前网卡、内网 IPv4 或 IPv6 地址和收发均速。均速用最近 30 次有效采样的字节数除以实际时长，切网后重新计算。仪表显示实时下载占本机下行链路速率的比例，不代表运营商套餐带宽。链路速率未知时显示 `—`。点右上角的刷新图标重新查询外网信息。
 

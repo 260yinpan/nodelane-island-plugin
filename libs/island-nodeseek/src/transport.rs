@@ -20,7 +20,6 @@ pub(crate) use winhttp::{Cancel, Pending, channel};
 use winhttp::{Request, Response};
 
 type Reply = Result<Vec<u8>, (&'static str, Option<u64>)>;
-const LIMIT: usize = 1024 * 1024;
 const TIMEOUT_MS: i32 = 12000;
 
 #[cfg(test)]
@@ -63,7 +62,7 @@ impl Client {
             disable: WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES,
             body_status: Some(200),
         };
-        let reply = self.0.send(req, pending, LIMIT).map_err(|error| {
+        let reply = self.0.send(req, pending, site::LIMIT).map_err(|error| {
             let reason = if error.code() == HRESULT::from_win32(ERROR_WINHTTP_TIMEOUT) {
                 "timeout"
             } else if error.code() == HRESULT::from_win32(ERROR_WINHTTP_OPERATION_CANCELLED) {

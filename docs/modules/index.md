@@ -11,6 +11,7 @@
 | [文本、复制与进程](tools.md) | `island.utf8`、`island.clipboard`、`island.process` |
 | [文本选区](selection.md) | `island.selection` |
 | [播放、音量与歌词](media.md) | `island.media` |
+| [Windows 单次定位](system.md#单次定位) | `island.location` |
 | [电源、设备与系统采样](system.md) | `island.power`、`island.devices`、`island.resources`、`island.network` |
 
 ## 装配调试目录
