@@ -2,11 +2,11 @@
 ==IslandPlugin==
 @id          bilibili
 @name        哔哩哔哩
-@description 扫码登录 B 站，查看通知详情、本机未读与每日签到
-@version     0.1.7
+@description 扫码登录 B 站，查看未读消息和详情，支持每日签到
+@version     0.1.8
 @author      NodeLane
 @api         1
-@min_host    0.4.2
+@min_host    0.4.4
 @icon        bilibili.store/icon.png
 ==/IslandPlugin==
 
@@ -163,22 +163,23 @@ local function open(key, row)
     publish()
 end
 
-local function show(item, row)
-    local key = item and item[1]
-    if key and not s.boxes then return end
-    if key and not row then
-        local box = s.boxes[key]
-        for _, r in ipairs(box) do if r.unread then row = r; break end end
-        row = row or box[1]
+local function show(focus, entry)
+    if focus and not s.boxes then return end
+    -- 只在进入分类时读掉第一条未读；翻页和从详情返回都不再顺读下一条。
+    if entry and entry.row.unread then
+        read(entry.item[1], entry.row)
+    elseif focus and focus ~= s.focus then
+        for _, row in ipairs(s.boxes[focus[1]]) do
+            if row.unread then read(focus[1], row); break end
+        end
     end
-    s.focus, s.current, s.open_failed = item, row, false
-    if row and row.unread then read(key, row) end
+    s.focus, s.current, s.open_failed, s.offset = focus, entry, false, 0
     publish()
 end
 
 local function glyph(item, size)
     if item[1] == "at" then
-        return ui.text("@", { style = size > 16 and "kpi" or "title", color = pink })
+        return ui.text("@", { style = "title", color = pink })
     end
     return ui.symbol(item[3], { size = size, color = item[4] })
 end
@@ -215,82 +216,68 @@ local function stamp(row)
     return "哔哩哔哩"
 end
 
+local function back(focus)
+    -- 宿主默认把按钮居中放在头像栏，空白留在右侧可与下方列表左对齐。
+    return ui.hstack {
+        ui.button(ui.symbol("ChevronLeft"), function() show(focus) end, { key = "back", accessible_name = "返回消息" }),
+        ui.spacer(),
+    }
+end
+
 local function detail(state)
-    local item, row = state.focus, state.current
+    local item, row = state.current.item, state.current.row
     local key, label, _, color = unpack(item)
-    local box = state.boxes[key]
-    local index = 0
-    for i, r in ipairs(box) do if r == row then index = i; break end end
-    local function turn(i, icon, name)
-        local target = box[i]
-        return ui.button(ui.symbol(icon, { size = 16 }), function() show(item, target) end,
-            { key = name .. (target and target.id or ""), disabled = not target, accessible_name = name })
-    end
-    local body = row and row.text or (not box.seen and state.fetching and "正在获取消息…")
-        or (box.extra > 0 and "更早的通知请到哔哩哔哩查看" or "还没有收到这类通知")
-    if row and row.quote ~= "" then body = body .. "  ·  原文：" .. row.quote end
-    local n = state.counts[key] or 0
-    local pages = { key = key .. ":" .. (row and row.id or "empty") }
-    -- 按 UTF-8 码点分段，滚轮翻长文；上下按钮切换记录，不随新消息插入跳到别条。
-    local start, length = 1, 0
-    local function add_page(text)
-        local id = pages.key .. ":" .. (#pages + 1)
-        pages[#pages + 1] = ui.vstack { align = "start", spacing = 4,
-            ui.text(text, { style = "subtitle", color = "#FFFFFF", lines = 5, frame = { w = "fill" } }),
-            ui.spacer(),
-            ui.hstack { spacing = 8, frame = { w = "fill" },
-                glyph(item, 16), ui.text((key == "at" and "提及" or label) .. " · " .. n .. " 条未读", { color = muted }),
-                ui.spacer(),
-                ui.button(ui.text("全部已读"), function() read(key); publish() end,
-                    { key = "read:" .. id, disabled = n == 0, frame = { w = 78, h = 36 } }),
-                ui.button(ui.text(row and row.target and (key == "whisper" and "进入会话" or "查看原文") or "打开 B 站",
-                    { color = color }), function() open(key, row) end,
-                    { key = "web:" .. id, accent = color, frame = { w = 86, h = 36 } }),
-            },
-        }
-    end
-    for i in body:gmatch("()[%z\1-\127\194-\244][\128-\191]*") do
-        if length == 120 then add_page(body:sub(start, i - 1)); start, length = i, 0 end
-        length = length + 1
-    end
-    add_page(body:sub(start))
+    local id = key .. ":" .. row.id
+    local body = row.text
+    if row.quote ~= "" then body = body .. "\n原文：" .. row.quote end
     local photo = sender(state, key, row)
     local header = ui.vstack { align = "start", spacing = 2,
-        username(row and row.author or label, row and row.vip, "title"),
-        ui.text(state.open_failed and "无法打开浏览器"
-            or (row and (stamp(row) .. "   ·   " .. index .. " / " .. #box) or "本机通知"), { style = "subtitle" }),
+        username(row.author, row.vip, "title"),
+        ui.text(state.open_failed and "无法打开浏览器" or label .. " · " .. stamp(row), { style = "subtitle", color = muted }),
     }
-    return { size = (#pages == 1 and length <= 48) and "l" or "xl",
-        leading = ui.button(ui.symbol("ChevronLeft"), function() show() end, { key = "back", accessible_name = "返回消息" }),
-        center = photo and ui.hstack { spacing = 10, photo.thumb, header } or header,
-        trailing = ui.hstack { spacing = 8, turn(index - 1, "ChevronUp", "上一条"), turn(index + 1, "ChevronDown", "下一条") },
-        bottom = #pages > 1 and ui.pager(pages) or pages[1] }
+    local action = row.target and (key == "whisper" and "进入会话" or "查看原文") or "打开 B 站"
+    -- 按每行约 44 个半角字符估算两行、五行的档位，实际折行和滚动交给宿主。
+    local width = #body:gsub("[\194-\244][\128-\191]+", "  ")
+    return { size = width <= 88 and "m" or width <= 220 and "l" or "xl", leading = back(state.focus),
+        center = photo and ui.hstack { spacing = 8, photo.thumb, header } or header,
+        trailing = ui.button(ui.text(action, { color = color }), function() open(key, row) end,
+            { key = "web:" .. id, accent = color, frame = { w = 86, h = 36 } }),
+        bottom = ui.scroll_text(body, { key = "body:" .. id, style = "subtitle", color = "#FFFFFF" }) }
 end
 
 local function recent_first(a, b) return newer(a.row, b.row) end
 
 local function message_list(state, entries, first, in_alert)
-    local rows = { key = "recent:" .. first, spacing = 8, frame = { w = "fill" } }
+    local page = entries.offset and tostring(entries.offset + first) or "recent:" .. first
+    local rows = { key = page, spacing = 8, frame = { w = "fill" } }
     for i = first, math.min(first + 1, #entries) do
-        local item, row = entries[i].item, entries[i].row
+        local entry = entries[i]
+        local item, row = entry.item, entry.row
         local photo = sender(state, item[1], row)
         local title = (not in_alert and row.unread and "•  " or "") .. row.author
-        local content = ui.hstack { spacing = 8, padding = { x = 10 }, frame = { w = "fill" },
+        local content = ui.hstack { spacing = 8, padding = { x = 8 }, frame = { w = "fill" },
             photo and photo.thumb or glyph(item, 18),
             ui.vstack { align = "start", spacing = 1, frame = { w = "fill" },
                 username(title, row.vip, nil, true), ui.text(row.text, { style = "caption", color = muted }) },
             ui.text(item[2], { style = "caption", color = item[4], shrink = false }),
         }
         rows[#rows + 1] = ui.button(content, function()
-            if in_alert then open(item[1], row) else show(item, row) end
+            if in_alert then open(item[1], row) else show(state.focus, entry) end
         end, { key = "row:" .. item[1] .. ":" .. row.id, frame = { w = "fill", h = 44 },
             accessible_name = item[2] .. "，" .. title })
     end
     return ui.vstack(rows)
 end
 
--- 点角标直达最近六条，点头像仍进分类首页。较早的记录从各分类继续翻阅。
-local function recent_messages(state)
+local function messages(state)
+    if state.focus then
+        local box = state.boxes[state.focus[1]]
+        local rows = { offset = state.offset }
+        for i = state.offset + 1, math.min(state.offset + 16, #box) do
+            rows[#rows + 1] = { item = state.focus, row = box[i] }
+        end
+        return rows
+    end
     local recent = {}
     for _, item in ipairs(categories) do
         local box = state.boxes and state.counts[item[1]] and state.boxes[item[1]]
@@ -301,44 +288,84 @@ local function recent_messages(state)
         end
     end
     table.sort(recent, recent_first)
+    for i = #recent, 7, -1 do recent[i] = nil end
     return recent
 end
 
-local function overview(state, row)
-    local home, recent = ui.hstack(row), state.recent
-    if not recent or #recent == 0 then return home end
-    local pages = { key = "inbox", open_from = { counter = "recent:1", summary = "recent:1" }, home }
-    for i = 1, math.min(6, #recent), 2 do pages[#pages + 1] = message_list(state, recent, i, false) end
-    return ui.pager(pages)
+-- 宿主最多预排八页。接近边缘时换入四页，用绝对行号作页根 Key，保持当前页和滚动方向。
+local function scroll_category(_, key)
+    local first = tonumber(key)
+    if first >= s.offset + 13 and s.offset + 16 < #s.boxes[s.focus[1]] then
+        s.offset = s.offset + 8
+    elseif first <= s.offset + 3 and s.offset > 0 then
+        s.offset = s.offset - 8
+    else return end
+    publish()
 end
 
-local function inbox(state)
-    local row, total = { key = "categories", spacing = 5 }, 0
+local function message_pages(state, home)
+    local pages = home and { key = "inbox", open_from = { counter = "recent:1", summary = "recent:1" }, home }
+        or { key = "list:" .. state.focus[1], on_change = scroll_category }
+    for i = 1, #state.rows, 2 do pages[#pages + 1] = message_list(state, state.rows, i, false) end
+    return #pages > 1 and ui.pager(pages) or pages[1]
+end
+
+local function overview(state, total)
+    local item = state.focus
+    local key = item and item[1]
+    local unread = item and (state.counts[key] or 0) or total
+    local summary = (state.open_failed and "无法打开浏览器") or state.error
+        or ((state.damaged or state.unsaved) and "消息记录暂时无法保存")
+        or (item and state.syncing and not state.boxes[key].seen and "正在获取消息…")
+        or (state.syncing and "正在同步…") or state.sync_issue
+        or (state.muted and "消息提醒已关闭")
+        or (state.uncertain and ("启动读数不全 · " .. unread .. " 条未读"))
+        or (unread > 0 and unread .. " 条未读消息" or "暂无未读消息")
+    local reload = ui.button(ui.symbol("Refresh", { size = 16 }), refresh,
+        { key = "refresh", accessible_name = "刷新消息", loading = state.syncing })
+    if item then
+        local bottom = message_pages(state)
+        -- 只有未读数、没有正文时仍可直达站内分类。
+        local web = not bottom and state.boxes[key].extra > 0 and ui.button(ui.symbol("Globe", { size = 16 }),
+            function() open(key) end, { key = "web:" .. key, accessible_name = "打开 B 站" .. item[2] })
+        return { size = bottom and "l" or "s", leading = back(), center = p.titles(item[2], summary),
+            trailing = ui.hstack { spacing = 8, web or reload,
+                ui.button(ui.symbol("Check", { size = 16 }), function() read(key); publish() end,
+                    { key = "read:" .. key, disabled = unread == 0, accessible_name = item[2] .. "全部已读" }) },
+            bottom = bottom }
+    end
+    local row = { key = "categories", spacing = 4 }
     for i, item in ipairs(categories) do
         local key, title, _, color = unpack(item)
         local n = state.counts[key] or 0
-        total = total + n
         row[i] = ui.vstack { spacing = 5, frame = { w = "fill" },
-            ui.zstack { align = "end", frame = { w = 58, h = 54 },
-                ui.button(glyph(item, 21), function() show(item) end, { key = key, accent = color,
-                    frame = { w = 52, h = 46 }, padding = { right = 6 },
+            ui.zstack { align = "end", frame = { w = 52, h = 46 },
+                ui.button(glyph(item, 20), function() show(item) end, { key = key, accent = color,
+                    frame = { w = 48, h = 44 },
                     accessible_name = title .. (n > 0 and ("，" .. n .. " 条未读") or "") }),
                 n > 0 and ui.vstack { badge(n), ui.spacer() } or nil,
             },
             ui.text(title, { style = "subtitle", color = n > 0 and "#FFFFFF" or muted }),
         }
     end
-    local summary = (state.open_failed and "无法打开浏览器") or state.error
-        or ((state.damaged or state.unsaved) and "本机记录暂时无法保存")
-        or (state.syncing and "正在同步…") or state.sync_issue
-        or (state.muted and "消息提醒已关闭")
-        or (state.uncertain and ("启动读数不全 · 本机未读 " .. total))
-        or (total > 0 and total .. " 条未读消息" or "暂无未读消息")
-    local face = state.small or small
     local mark = state.signed and ui.text("已签到", { style = "subtitle", color = "#53DDB2" })
         or ui.button(ui.text("签到", { color = pink }), sign, { key = "sign", frame = { w = 44, h = 36 },
             accessible_name = "今日签到", loading = state.signing, accent = pink })
+    return { size = "l", leading = state.large or large,
+        center = ui.vstack { align = "start", spacing = 3,
+            username(state.name or "哔哩哔哩", state.vip, "name"),
+            ui.text(summary, { key = "summary", style = "subtitle", color = muted }),
+        },
+        trailing = ui.hstack { spacing = 8, reload, mark },
+        bottom = message_pages(state, ui.hstack(row)),
+    }
+end
+
+local function inbox(state)
+    local face, total = state.small or small, 0
+    for _, n in pairs(state.counts) do total = total + n end
     return {
+        active = total > 0,
         compact = { leading = ui.hstack { spacing = 6, face, ui.text("哔哩哔哩", { key = "name", color = pink }) },
             trailing = total > 0 and badge(total, "summary") or ui.symbol(state.sync_issue and "Warning" or "Mail",
                 { key = "summary", size = 16, color = muted }) },
@@ -346,18 +373,7 @@ local function inbox(state)
             g:rect(0, 0, 9, 9, { color = "#000000", corner = 4.5 })
             g:rect(1, 1, 7, 7, { color = red, corner = 3.5 })
         end) or nil },
-        expanded = state.focus and detail(state) or { size = "l", leading = state.large or large,
-            center = ui.vstack { align = "start", spacing = 3,
-                username(state.name or "哔哩哔哩", state.vip, "name"),
-                ui.text(summary, { key = "summary", style = "subtitle", color = muted }),
-            },
-            trailing = ui.hstack { spacing = 8,
-                ui.button(ui.symbol("Refresh", { size = 17 }), refresh,
-                    { key = "refresh", accessible_name = "刷新消息", loading = state.syncing }),
-                mark,
-            },
-            bottom = overview(state, row),
-        },
+        expanded = state.current and detail(state) or overview(state, total),
     }
 end
 
@@ -412,7 +428,7 @@ local function notification(state, fresh)
                 username(row.author, row.vip, "title"), ui.text(sub, { style = "subtitle", color = muted }) },
             trailing = ui.hstack { spacing = 8,
                 ui.button(ui.symbol("Check", { size = 16 }), function() read(key, row); publish() end,
-                    { key = "read:" .. row.id, accessible_name = "本机标为已读" }),
+                    { key = "read:" .. row.id, accessible_name = "标为已读" }),
                 ui.button(ui.symbol("ChevronRight", { color = color, size = 16 }), function() open(key, row) end,
                     { key = "open:" .. row.id, accent = color, accessible_name = "打开" .. label }),
             } },
@@ -439,7 +455,7 @@ island.preview(function(r)
             sample.boxes[item[1]] = { row, extra = 0 }
         end
     end
-    if r.channel == "inbox" then sample.recent = recent_messages(sample); return { view = inbox(sample), accent = pink } end
+    if r.channel == "inbox" then sample.rows = messages(sample); return { view = inbox(sample), accent = pink } end
     if #fresh > 0 then return notification(sample, fresh) end
 end)
 
@@ -448,7 +464,7 @@ local function update_page()
 end
 
 function publish()
-    s.recent = recent_messages(s)
+    if not s.current then s.rows = messages(s) end
     if act then act:set { inbox = s }
     elseif token then
         act = island.activity { id = "inbox", channel = "inbox", accent = pink, priority = 35,
@@ -509,14 +525,14 @@ local function request(id, url, done, source)
     if not job.stop then receive() end
 end
 
--- 仅缓存最近六条、当前详情和活动提醒用到的头像。正文先显示，图片到达后原位更新。
+-- 仅缓存列表、当前详情和活动提醒用到的头像。正文先显示，图片到达后原位更新。
 function load_portraits()
     local wanted = {}
     local function want(row)
         if row and row.face then wanted[row.face] = true end
     end
-    want(s.current)
-    for i = 1, math.min(6, #s.recent) do want(s.recent[i].row) end
+    if s.current then want(s.current.row) end
+    for _, entry in ipairs(s.rows) do want(entry.row) end
     if s.fresh then
         for i = 1, math.min(2, #s.fresh) do want(s.fresh[i].row) end
     end
@@ -721,17 +737,15 @@ local function merge(item, rows, fresh)
     if #incoming > 0 then
         for _, row in ipairs(incoming) do box[#box + 1] = row end
         table.sort(box, newer)
-        if s.focus == item and not s.current then
-            s.current = box[1]
-            s.current.unread = false
-        end
+        -- 进入空分类时可能还在取首屏。只补读迟到的首条历史，不吞掉同步期间的新提醒。
+        if initial and s.focus == item and #box == #incoming and not latest then box[1].unread = false end
     end
     -- 每类保留最近 100 条正文。挤出的未读仍算进角标，可从分类统一处理。
     while #box > 100 do
         local old = table.remove(box)
         box.floor = math.max(box.floor, timestamp(old))
         if old.unread then box.extra = box.extra + 1 end
-        if s.current == old then s.focus, s.current = nil, nil end
+        if s.current and s.current.row == old then s.current = nil end
     end
     -- 系统私信按会话补齐新旧记录。序号未变也能修复历史，不重发提醒或改动已读状态。
     if box.accounts then
@@ -883,7 +897,7 @@ function sync(manual)
                 issue = issue and "部分消息待同步" or (label .. " · " .. reason)
             end
         end
-        if not next(results) and issue then issue = "同步失败 · 保留本机记录" end
+        if not next(results) and issue then issue = "同步失败 · 已保留记录" end
         s.fetching = false
         if changed or s.syncing or s.unsaved or s.sync_issue ~= issue then
             s.sync_issue, s.syncing = issue, false
@@ -991,7 +1005,7 @@ island.on("settings", function(settings)
 end)
 island.on("unload", stop)
 island.on("presentation", function(id, mode)
-    if id == "inbox" and mode ~= "expanded" and s.focus then show() end
+    if id == "inbox" and mode ~= "expanded" and (s.focus or s.current) then show() end
 end)
 
 local passport = "https://passport.bilibili.com/x/passport-login/web/qrcode/"

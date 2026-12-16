@@ -3,7 +3,7 @@ use super::{Lua, valid_id};
 use serde_json::Value;
 use std::ffi::{CStr, c_int};
 
-// shortcut: 岛内最多 8 页 × 120 字，预留省略号、原文分隔符；宿主支持更多页后再放宽。
+// 正文与引用共用每条记录的字数上限，限制存档大小。
 const BODY: usize = 950;
 const QUOTE: usize = 180;
 
