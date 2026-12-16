@@ -1,0 +1,541 @@
+//! 真宿主、LuaJIT 和偏好页。邮件与剪贴板用合成数据，TLS 测试只连接回环地址。
+#[path = "common/cdylib.rs"]
+mod cdylib;
+#[path = "common/forms.rs"]
+mod forms;
+#[allow(dead_code, reason = "复用消息插件的点击和回执夹具")]
+#[path = "common/inbox.rs"]
+mod inbox;
+#[path = "common/prefs.rs"]
+mod prefs;
+#[path = "common/preview.rs"]
+mod preview;
+#[allow(dead_code, reason = "复用插件夹具和有界接收")]
+#[path = "runtime/support.rs"]
+mod support;
+
+use forms::{collection, rows};
+use inbox::{activity, button, click, compact, expanded, press, step};
+use island_core::{
+    activity::{ActivitySnapshot, HostCommand},
+    arbiter::Owner,
+    layout::{Layout, Paint},
+    prefs::SettingValue,
+    view::{Color, Rect},
+};
+use island_script::{PluginEvent, PluginHost, UnloadResult, package};
+use prefs::page;
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    sync::{LazyLock, mpsc},
+    time::Duration,
+};
+use support::{Fixture, next};
+
+const ICONS: [&str; 6] = ["icon", "qq", "netease", "exmail", "gmail", "icloud"];
+
+fn files(config: &str, fixture: &str) -> Fixture {
+    const MODULES: [&str; 2] = ["mail", "clipboard"];
+    static DLL: LazyLock<std::path::PathBuf> = LazyLock::new(|| cdylib::build(&MODULES, false));
+    let f = Fixture::new();
+    let dir = f.dir.join("plugins/mail");
+    fs::create_dir_all(dir.join("island")).unwrap();
+    for name in MODULES {
+        fs::copy(
+            DLL.join(format!("island_{name}.dll")),
+            dir.join(format!("island/{name}.dll")),
+        )
+        .unwrap();
+    }
+    let (head, body) = include_str!("../../../plugins/mail.lua")
+        .split_once("]]")
+        .unwrap();
+    fs::write(dir.join("init.lua"), format!("{head}]]\n{fixture}\n{body}")).unwrap();
+    fs::create_dir(dir.join("mail.store")).unwrap();
+    for name in ICONS {
+        let path = format!("mail.store/{name}.png");
+        fs::copy(format!("../../plugins/{path}"), dir.join(path)).unwrap();
+    }
+    fs::write(f.dir.join("config.toml"), config).unwrap();
+    f
+}
+
+fn snapshot(host: &PluginHost) -> Box<ActivitySnapshot> {
+    match next(host) {
+        HostCommand::Upsert(s) => s,
+        other => panic!("收件箱发布失败：{other:?}"),
+    }
+}
+
+fn has(view: &Layout, text: &str) -> bool {
+    view.primitives
+        .iter()
+        .any(|p| matches!(&p.paint, Paint::Text(t) if t.text.content.contains(text)))
+}
+
+fn has_code(view: &Layout) -> bool {
+    view.primitives.iter().any(|p| {
+        matches!(&p.paint, Paint::Text(t)
+            if &*t.text.content == "012345" && t.text.color == Some(Color::rgb(0x58E1C2))
+            && t.text.spans.iter().all(|s| !s.highlight))
+    })
+}
+
+fn logo_hash(name: &str) -> u64 {
+    let bytes = fs::read(format!("../../plugins/mail.store/{name}.png")).unwrap();
+    island_script::decode_image(&bytes, None)
+        .unwrap()
+        .source_hash
+}
+
+fn inbox_view(s: &ActivitySnapshot, logo: Option<u64>, unread: bool) -> Layout {
+    assert_eq!(s.active, unread);
+    assert_eq!(s.views.minimal, s.views.compact_leading);
+    assert_eq!(s.views.minimal, s.views.compact_vertical);
+    let folded = compact(&s.views, None);
+    let view = expanded(&s.views);
+    assert_eq!(folded.primitives.len(), 1 + usize::from(unread));
+    let icon = &folded.primitives[0];
+    assert_eq!((icon.rect.width, icon.rect.height), (22., 22.));
+    if let Some(hash) = logo {
+        assert!(matches!(&icon.paint, Paint::Image(i, _) if i.source_hash == hash));
+    } else {
+        assert!(matches!(&icon.paint, Paint::Canvas(c) if !c.ops.is_empty()));
+        assert!(
+            view.primitives
+                .iter()
+                .any(|p| p.paint == icon.paint && (p.rect.width, p.rect.height) == (44., 44.))
+        );
+    }
+    if unread {
+        let dot = &folded.primitives[1];
+        assert!(
+            matches!(dot.paint, Paint::Progress(p) if p.color == Some(Color::SEMANTIC_DESTRUCTIVE))
+        );
+        assert_eq!((dot.rect.width, dot.rect.height, dot.radius), (8., 8., 4.));
+    }
+    view
+}
+
+fn circle_rect(view: &Layout, key: &str) -> Rect {
+    let button = button(view, key);
+    assert_eq!(
+        (button.rect.width, button.rect.height, button.radius),
+        (36., 36., 18.),
+        "{key}"
+    );
+    button.rect
+}
+
+#[test]
+fn blank_install_previews_and_custom_account_store_only_a_slot() {
+    // 从签名包加载发行 DLL，并核对运行时才会用到的服务商图标。
+    let f = Fixture::new();
+    let dir = f.dir.join("plugins/mail");
+    fs::create_dir(&dir).unwrap();
+    let bytes = fs::read("../../plugins/packages/mail-0.1.5.island").unwrap();
+    let verified = package::verify_package(&bytes).unwrap();
+    package::extract(&bytes, &verified, &dir).unwrap();
+    for name in ICONS {
+        let path = format!("mail.store/{name}.png");
+        assert_eq!(
+            fs::read(dir.join(&path)).unwrap(),
+            fs::read(format!("../../plugins/{path}")).unwrap()
+        );
+    }
+    let (mut host, rx) = f.start_with_drafts();
+    let empty = inbox_view(&snapshot(&host), None, false);
+    assert!(has(&empty, "添加邮箱"));
+    for (channel, text) in [
+        ("inbox", "028641"),
+        ("code", "028641"),
+        ("newmail", "骑行路线"),
+        ("feedback", "已复制"),
+    ] {
+        preview::check(&host, "mail", channel, text);
+    }
+    let session = host.router().open_preferences("mail").unwrap().unwrap();
+    forms::press(&session, &page(&session), "添加邮箱");
+    let mut edit = page(&session);
+    for (name, value) in [
+        ("邮箱服务", "custom"),
+        ("邮箱地址", "me@example.org"),
+        ("IMAP 服务器", "imap.example.org"),
+        ("授权码或应用专用密码", "fixture-private"),
+    ] {
+        edit = forms::change(
+            &session,
+            rows(&edit),
+            name,
+            SettingValue::String(value.into()),
+        );
+    }
+    assert!(!format!("{edit:?}").contains("fixture-private"));
+    forms::press(&session, &edit, "保存");
+    let draft = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(!draft.settings.to_string().contains("fixture-private"));
+    let slot = draft.settings["accounts"][0]["password"].as_str().unwrap();
+    assert_eq!(
+        draft.secrets[slot].as_deref(),
+        Some(b"fixture-private".as_slice())
+    );
+    drop(session);
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
+
+const ACCOUNT: &str = r#"
+[plugins.mail.settings]
+accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot" }]
+"#;
+
+const MOCK: &str = r#"
+local native, ready, tick, pending, value, copied, fail = require "island.mail"
+local seen = {}
+local on = island.on
+island.on = function(name, fn)
+    if name == "island.mail.ready" then ready = fn end
+    return on(name, fn)
+end
+island.every = function(ms, fn)
+    assert(ms == 30000)
+    tick = fn
+    return {cancel = function() tick = nil end}
+end
+island.secrets.has = function(key) return key == "slot" end
+island.secrets.get = function(key) assert(key == "slot"); return "test-only" end
+require("island.clipboard").write = function(text)
+    assert(text == "012345")
+    if fail then return nil, "busy" end
+    copied = text
+    return true
+end
+native.open = function(opts)
+    assert(opts.user == "test@qq.com" and opts.password == "test-only")
+    assert(opts.host == "imap.qq.com" and opts.port == 993)
+    pending = true
+    return { refresh = function() assert(not pending); pending = true; return true end,
+        mark_read = function(_, validity, uid)
+            assert(not pending)
+            pending = uid .. " " .. validity
+            return true
+        end,
+        poll = function()
+            assert(pending)
+            if not value then return end
+            pending = false
+            if type(value) == "string" then return nil, value end
+            return value
+        end,
+        close = function() pending = false end }
+end
+native.test = native.open
+island.on("step", function(command)
+    if command == "tick" then tick()
+    elseif command == "busy" then fail = true
+    elseif command == "retry" then assert(not copied and not pending); fail = false
+    elseif command == "copied" then assert(copied == "012345" and pending == "11 7")
+    elseif command == "writing" then assert(pending == "10 7")
+    elseif command == "idle" then assert(not pending)
+    elseif command == "refreshing" then assert(pending == true)
+    else
+        local uid, epoch = command:match("^(%d+) (%d+)$")
+        value = command
+        if uid then
+            if pending == command then seen[command] = true end
+            value = {validity = tonumber(epoch), {uid = tonumber(uid), unread = not seen[command], time = 1700000000,
+                sender = "示例", address = "demo@example.org", recipient = "alias@qq.com",
+                subject = "登录", body = "验证码 012345", code = "012345"}}
+        end
+        ready()
+        value = nil
+    end
+    island.activity { id = "receipt" }
+end)
+"#;
+
+#[test]
+fn testing_a_saved_account_reports_the_failure_without_changing_the_inbox() {
+    let f = files(ACCOUNT, MOCK);
+    let mut host = f.start();
+    step(&host, "10 7");
+    let session = host.router().open_preferences("mail").unwrap().unwrap();
+    let home = page(&session);
+    let (items, _) = collection(&home);
+    assert!(session.action(items[0].on_edit.clone().unwrap(), None));
+    let mut edit = page(&session);
+    for (reply, expected) in [
+        ("tls", "TLS 握手失败"),
+        ("timeout", "连接超时"),
+        ("auth", "登录被拒"),
+        ("mailbox", "已登录，无法打开收件箱"),
+        ("10 7", "连接成功"),
+        ("private-server-response", "连接中断"),
+    ] {
+        forms::press(&session, &edit, "测试连接");
+        assert!(page(&session).subview.as_ref().unwrap().footer_actions[0].loading);
+        assert!(step(&host, reply).is_empty());
+        edit = page(&session);
+        assert!(forms::notice(rows(&edit), expected), "{reply}");
+    }
+    assert!(!format!("{edit:?}").contains("private-server-response"));
+    drop(session);
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
+
+#[test]
+fn reading_during_refresh_survives_collapse_and_reopen_or_reports_denial() {
+    let f = files(ACCOUNT, MOCK);
+    let mut host = f.start();
+    let qq = Some(logo_hash("qq"));
+    let home = inbox_view(activity(&step(&host, "10 7")), qq, true);
+    assert!(has_code(&home));
+    step(&host, "tick");
+    click(&host, &home, "open:a:7:10");
+    let header = inbox_view(activity(&step(&host, "refreshing")), qq, false);
+    assert!(has_code(&header));
+    assert!(has(&header, "demo@example.org") && has(&header, "alias@qq.com"));
+    let body = header
+        .primitives
+        .iter()
+        .find(|p| matches!(&p.paint, Paint::ScrollText(t) if &*t.content == "验证码 012345"))
+        .unwrap();
+    let back = circle_rect(&header, "back");
+    assert_eq!(back.x, body.rect.x);
+    let text = |label: &str| {
+        header
+            .primitives
+            .iter()
+            .find(|p| matches!(&p.paint, Paint::Text(t) if &*t.text.content == label))
+            .unwrap()
+            .rect
+    };
+    let title = text("登录");
+    assert_eq!(back.y, title.y);
+    assert_eq!(title.x, text("发件人").x);
+    assert_eq!(title.x, text("收件人").x);
+
+    // 收起后收到的旧快照不能恢复红点，服务器明确拒绝写入才恢复。
+    assert!(host.send("mail", PluginEvent::Presentation("inbox".into(), None)));
+    assert!(!activity(&step(&host, "10 7")).active);
+    step(&host, "writing");
+    let denied = inbox_view(activity(&step(&host, "mark_read")), qq, true);
+    assert!(has(&denied, "无法同步已读"));
+
+    // 重连后立即阅读并返回，再重建会话，确认已读来自服务器。
+    step(&host, "tick");
+    let home = expanded(&activity(&step(&host, "10 7")).views);
+    click(&host, &home, "open:a:7:10");
+    let header = expanded(&activity(&step(&host, "writing")).views);
+    click(&host, &header, "back");
+    assert!(!activity(&step(&host, "10 7")).active);
+    assert!(host.send(
+        "mail",
+        PluginEvent::Settings(host.plugins()[0].settings.clone())
+    ));
+    assert!(!activity(&step(&host, "10 7")).active);
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
+
+#[test]
+fn copy_and_recover_without_replaying_old_codes() {
+    let f = files(ACCOUNT, MOCK);
+    let mut host = f.start();
+    let silent = |reply| {
+        let update = step(&host, reply);
+        assert!(
+            update
+                .iter()
+                .all(|cmd| !matches!(cmd, HostCommand::Alert(_))),
+            "{reply}"
+        );
+        update
+    };
+    silent("10 7");
+    step(&host, "tick");
+    let fresh = step(&host, "11 7");
+    let alert = fresh
+        .iter()
+        .find_map(|cmd| match cmd {
+            HostCommand::Alert(a) if &*a.channel == "code" => Some(a),
+            _ => None,
+        })
+        .unwrap();
+    let banner = expanded(&alert.views);
+    assert!(has_code(&banner) && alert.clickable);
+    step(&host, "busy");
+    press(
+        &host,
+        Owner::Alert(alert.id.clone()),
+        &banner,
+        "copy:a:7:11",
+    );
+    let failed = step(&host, "retry");
+    assert!(activity(&failed).active);
+    assert!(
+        failed.iter().any(
+            |cmd| matches!(cmd, HostCommand::Alert(a) if has(&expanded(&a.views), "复制失败"))
+        )
+    );
+    click(&host, &expanded(&activity(&failed).views), "copy:a:7:11");
+    assert!(!activity(&step(&host, "copied")).active);
+    assert!(step(&host, "11 7").is_empty());
+    let refresh = |reply| {
+        step(&host, "tick");
+        silent(reply)
+    };
+    assert!(refresh("11 7").is_empty(), "原信未变，不重发快照");
+    let cached = expanded(&activity(&refresh("timeout")).views);
+    assert!(has_code(&cached) && has(&cached, "显示上次结果"));
+    assert!(refresh("timeout").is_empty(), "重复故障不重发快照");
+    let restored = refresh("11 7");
+    let restored = activity(&restored);
+    assert!(!restored.active && !has(&expanded(&restored.views), "超时"));
+    refresh("99 8");
+    refresh("auth");
+    step(&host, "tick");
+    step(&host, "idle");
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
+
+#[test]
+fn distinct_mailboxes_can_share_the_same_uid_and_switch_views() {
+    let f = files(
+        r#"[plugins.mail.settings]
+accounts = [
+    { id="1", provider="163", email="a@163.com", password="s1" },
+    { id="2", provider="126", email="b@126.com", password="s2" },
+    { id="3", provider="exmail", email="c@example.org", password="s3" },
+    { id="4", provider="gmail", email="d@gmail.com", password="s4" },
+    { id="5", provider="icloud", email="e@icloud.com", password="s5" },
+    { id="6", provider="custom", email="f@example.org", username="alias", host="imap.example.org", port=9993, password="s6" },
+    { id="7", provider="qq", email="g@qq.com", password="disabled", enabled=false },
+]"#,
+        r#"
+        local expected = {
+            ["imap.163.com"] = "a@163.com", ["imap.126.com"] = "b@126.com",
+            ["imap.exmail.qq.com"] = "c@example.org", ["imap.gmail.com"] = "d@gmail.com",
+            ["imap.mail.me.com"] = "e", ["imap.example.org"] = "alias",
+        }
+        island.secrets.get = function(slot)
+            assert(slot ~= "disabled")
+            return slot == "s4" and "app pass" or "test"
+        end
+        require("island.mail").open = function(opts)
+            assert(expected[opts.host] == opts.user)
+            assert(opts.password == (opts.host == "imap.gmail.com" and "apppass" or "test"))
+            assert(opts.port == (opts.user == "alias" and 9993 or 993))
+            expected[opts.host] = nil
+            return { close = function() end, mark_read = function(_, validity, uid)
+                assert(opts.user == "a@163.com" and validity == 1 and uid == 1)
+                return true
+            end, poll = function()
+                return { validity=1, { uid=1, unread=true, time=1700000000, sender=opts.user,
+                    address="demo@example.org", subject="周末来信", body="正文" } }
+            end }
+        end
+        island.on("step", function() assert(not next(expected)); island.activity {id="receipt"} end)
+        "#,
+    );
+    let mut host = f.start();
+    assert!(host.send(
+        "mail",
+        PluginEvent::Custom {
+            name: "island.mail.ready".into(),
+            payload: None,
+        }
+    ));
+    let batch = step(&host, "ready");
+    let mut list = inbox_view(activity(&batch), None, true);
+    assert!(!has(&list, "封未读"));
+    for key in ["next", "refresh", "settings"] {
+        circle_rect(&list, key);
+    }
+    let netease = Some(logo_hash("netease"));
+    // 自定义账号和最后切回的合并收件箱共用透明信封。
+    for logo in [
+        netease,
+        netease,
+        Some(logo_hash("exmail")),
+        Some(logo_hash("gmail")),
+        Some(logo_hash("icloud")),
+        None,
+        None,
+    ] {
+        click(&host, &list, "next");
+        list = inbox_view(activity(&step(&host, "next")), logo, true);
+    }
+    assert!(has(&list, "收件箱"));
+    click(&host, &list, "open:1:1:1");
+    let detail = expanded(&activity(&step(&host, "read")).views);
+    assert!(has(&detail, "a@163.com") && has(&detail, "收件人"));
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
+
+#[test]
+fn native_tls_timeout_retry_and_unload_during_handshake() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = format!(
+        r#"[plugins.mail.settings]
+accounts = [{{ id="a", provider="custom", email="test@example.org", host="127.0.0.1", port={port}, password="slot" }}]"#
+    );
+    let f = files(
+        &config,
+        r#"
+        island.secrets.get = function() return "test-only" end
+        local m = require "island.mail"
+        assert(select(2, m.open({host="https://example.org", user="test", password="test"})) == "invalid")
+        assert(select(2, m.open({host="127.0.0.1", user="test", password="bad\r\ncommand"})) == "invalid")
+        local open = m.open
+        m.open = function(opts)
+            m.open = open
+            local port = opts.port
+            for _, invalid in ipairs({0, 65536, 1.5, "993"}) do
+                opts.port = invalid
+                assert(select(2, open(opts)) == "invalid")
+            end
+            opts.port, opts.timeout_ms = port, 500
+            local s = assert(open(opts))
+            assert(select(2, s:refresh()) == "busy")
+            assert(select(2, s:mark_read(1, 1)) == "busy")
+            for _, invalid in ipairs({0, 4294967296, 1.5, "1"}) do
+                assert(select(2, s:mark_read(1, invalid)) == "invalid")
+            end
+            assert(select(2, s:mark_read(0, 1)) == "invalid")
+            return s
+        end
+    "#,
+    );
+    let (tx, rx) = mpsc::channel();
+    // 分别模拟握手超时、误连明文端口、握手中卸载。三次都须先发 TLS ClientHello。
+    let server = std::thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut header = [0; 3];
+            socket.read_exact(&mut header).unwrap();
+            assert_eq!(header[..2], [22, 3]);
+            tx.send(socket).unwrap();
+        }
+    });
+    let mut host = f.start();
+    let _loading = snapshot(&host);
+    let _first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let timeout = expanded(&snapshot(&host).views);
+    assert!(has(&timeout, "超时"));
+    click(&host, &timeout, "refresh");
+    let mut second = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _loading = snapshot(&host);
+    second.write_all(b"* OK plaintext\r\n").unwrap();
+    second.shutdown(std::net::Shutdown::Write).unwrap();
+    let failed = expanded(&snapshot(&host).views);
+    assert!(has(&failed, "TLS 握手失败"));
+    click(&host, &failed, "refresh");
+    let _third = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+    server.join().unwrap();
+}

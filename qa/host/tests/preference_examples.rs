@@ -1,12 +1,14 @@
+#[path = "common/forms.rs"]
+mod forms;
 #[path = "common/prefs.rs"]
 mod prefs;
 #[allow(dead_code, reason = "共用临时插件目录和草稿夹具")]
 #[path = "runtime/support.rs"]
 mod support;
 
+use forms::{change, collection, input, notice, press, rows, section};
 use island_core::prefs::{
-    ActionId, EntityItem, PrefsChartKind, PrefsInput, PrefsNode, PrefsPage, PrefsTone, SelectValue,
-    SettingValue as V,
+    PrefsChartKind, PrefsInput, PrefsNode, PrefsPage, PrefsTone, SelectValue, SettingValue as V,
 };
 use island_script::{PluginHost, PreferenceDraft, PrefsSession, SettingsUpdate, UnloadResult};
 use prefs::page;
@@ -44,82 +46,12 @@ fn wait_for(s: &PrefsSession, ready: impl Fn(&PrefsPage) -> bool) -> Arc<PrefsPa
     }
 }
 
-fn rows(p: &PrefsPage) -> &[PrefsNode] {
-    p.subview
-        .as_ref()
-        .map_or(&p.tabs[0].children, |v| &v.children)
-}
-
-// 只回放当前页面实际提供的动作。SDK 生成的动作名、草稿序号和请求号都不是插件契约。
-#[track_caller]
-fn press(s: &PrefsSession, p: &PrefsPage, label: &str) {
-    let buttons = rows(p).iter().flat_map(|node| match node.content() {
-        PrefsNode::Section { actions, .. } => actions.as_slice(),
-        PrefsNode::Action(a) => std::slice::from_ref(a),
-        _ => &[],
-    });
-    let footer = p.subview.iter().flat_map(|v| &v.footer_actions);
-    let action = buttons
-        .chain(footer)
-        .find(|a| a.label == label)
-        .unwrap_or_else(|| panic!("缺少按钮：{label}"));
-    assert!(!action.disabled && !action.loading);
-    assert!(s.action(action.on_click.clone(), None));
-}
-
-fn input<'a>(nodes: &'a [PrefsNode], name: &str) -> Option<(&'a PrefsNode, &'a ActionId)> {
-    nodes.iter().find_map(|node| match node.content() {
-        PrefsNode::Input {
-            label: Some(label),
-            on_change,
-            ..
-        }
-        | PrefsNode::SecretInput {
-            label, on_change, ..
-        } if label == name => Some((node, on_change)),
-        _ => None,
-    })
-}
-
 fn card<'a>(nodes: &'a [PrefsNode], id: &str) -> Option<&'a [PrefsNode]> {
     nodes.iter().find_map(|node| match node.content() {
         PrefsNode::Card { children, .. } if node.id() == Some(id) => Some(children.as_slice()),
         PrefsNode::Stack { children, .. } | PrefsNode::Tree { children, .. } => card(children, id),
         _ => None,
     })
-}
-
-#[track_caller]
-fn change(s: &PrefsSession, nodes: &[PrefsNode], label: &str, value: V) -> Arc<PrefsPage> {
-    let (node, action) = input(nodes, label).unwrap_or_else(|| panic!("缺少输入项：{label}"));
-    assert!(!node.disabled(), "输入项已禁用：{label}");
-    assert!(s.action(action.clone(), Some(value)));
-    page(s)
-}
-
-fn notice(nodes: &[PrefsNode], text: &str) -> bool {
-    nodes
-        .iter()
-        .any(|n| matches!(n.content(), PrefsNode::Callout { title, .. } if title.contains(text)))
-}
-
-fn section(p: &PrefsPage) -> &[PrefsNode] {
-    rows(p)
-        .iter()
-        .find_map(|node| match node.content() {
-            PrefsNode::Section { children, .. } => Some(children.as_slice()),
-            _ => None,
-        })
-        .expect("缺少分节")
-}
-
-fn collection(p: &PrefsPage) -> (&[EntityItem], Option<ActionId>) {
-    match section(p).last().unwrap().content() {
-        PrefsNode::Collection {
-            items, on_reorder, ..
-        } => (items, on_reorder.clone()),
-        _ => panic!("缺少实体列表"),
-    }
 }
 
 #[test]

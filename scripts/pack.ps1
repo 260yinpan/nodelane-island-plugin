@@ -19,6 +19,7 @@ $modules = [ordered]@{
     battery = @('power')
     bilibili = @('bilibili')
     devices = @('devices')
+    mail = @('mail', 'clipboard')
     media = @('media')
     network = @('network')
     nodeseek = @('json', 'nodeseek')
@@ -53,6 +54,11 @@ try {
         Copy-Item -LiteralPath "plugins\$id.store\icon.png" -Destination "$dir\$id.store"
         if ($id -eq 'qq') {
             Copy-Item -LiteralPath "plugins\qq.store\mail.png" -Destination "$dir\qq.store"
+        }
+        if ($id -eq 'mail') {
+            foreach ($logo in 'qq', 'netease', 'exmail', 'gmail', 'icloud') {
+                Copy-Item -LiteralPath "plugins\mail.store\$logo.png" -Destination "$dir\mail.store"
+            }
         }
         if ($id -eq 'quota') {
             Copy-Item -LiteralPath "plugins\quota.store\logos" -Destination "$dir\quota.store" -Recurse

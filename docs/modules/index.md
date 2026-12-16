@@ -8,6 +8,7 @@
 | [B 站响应与消息入口](http.md#b-站响应与消息入口) | `island.bilibili` |
 | [NodeSeek 登录、签到与站内消息](nodeseek.md) | `island.nodeseek` |
 | [本机 AI 订阅、Token 统计与分页记忆](http.md#本机-ai-订阅) | `island.quota` |
+| [IMAP 收信、已读同步与验证码](mail.md) | `island.mail` |
 | [文本、复制与进程](tools.md) | `island.utf8`、`island.clipboard`、`island.process` |
 | [文本选区](selection.md) | `island.selection` |
 | [播放、音量与歌词](media.md) | `island.media` |

@@ -7,6 +7,7 @@
 | `battery` | `island/power.dll` | 接电、低电量、告急分别使用一个 Alert Channel。「知道了」只关闭提醒 |
 | `bilibili` | `island/bilibili.dll` | 宿主 0.4.4 起。扫码登录、分类提醒、消息详情和主站每日签到 |
 | `devices` | `island/devices.dll` | 对同一设备消抖，只报告真实变化；电量未知时只显示连接结果 |
+| [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 宿主 0.4.2 起。合并多个 IMAP 收件箱，自动识别验证码，打开邮件或复制验证码后同步已读 |
 | `media` | `island/media.dll` | 宿主 0.4.4 起。播控、翻页歌词和系统主音量 |
 | `network` | `island/network.dll` | 宿主 0.4.2 起。上传和下载速度可左右或上下排列，展开查看外网信息和流量趋势 |
 | [`nodeseek`](nodeseek.md) | `island/json.dll`、`island/nodeseek.dll` | 在专属窗口登录后通过 libcurl 每日签到，查看鸡腿、等级、提及、回复、私信和系统通知，按板块和标题关键词监控新帖 |
@@ -20,7 +21,7 @@
 
 哔哩哔哩、NodeSeek、AI 额度、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
 
-商店和安装后的 `@icon` 共用 `plugins/<id>.store/icon.png`，均为 256 × 256 PNG。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，QQ 使用 Windows 客户端图标。AI 额度以 ChatGPT Windows 客户端标志为参考，用 `gpt-image-2.6-sunburst` 生成。其余九枚由同一模型成组生成后分切、调色。
+商店和安装后的 `@icon` 共用 `plugins/<id>.store/icon.png`，均为 256 × 256 PNG。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，QQ 使用 Windows 客户端图标。邮箱使用白底信封，岛内另绘透明底信封。AI 额度以 ChatGPT Windows 客户端标志为参考，用 `gpt-image-2.6-sunburst` 生成。其余九枚由同一模型成组生成后分切、调色。
 
 各插件为每个 Channel 提供预览，以下内容分别展示。桌面同时最多有一个展开体。
 

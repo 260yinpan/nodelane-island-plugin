@@ -3,7 +3,7 @@ use crate::support::next;
 use island_core::{
     activity::{ActivityId, ActivitySnapshot, ActivityViews, HostCommand},
     arbiter::Owner,
-    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId},
+    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Primitive},
     stage::StageEvent,
 };
 use island_script::{PluginEvent, PluginHost};
@@ -63,11 +63,14 @@ pub fn click(host: &PluginHost, view: &Layout, key: &str) {
     press(host, Owner::Activity(id), view, key);
 }
 
-pub fn press(host: &PluginHost, owner: Owner, view: &Layout, key: &str) {
-    let button = view
-        .buttons()
+pub fn button<'a>(view: &'a Layout, key: &str) -> &'a Primitive {
+    view.buttons()
         .find(|p| p.id == NodeId::Stable(Identity::Key(key.into())))
-        .unwrap_or_else(|| panic!("缺少按钮 {key}"));
+        .unwrap_or_else(|| panic!("缺少按钮 {key}"))
+}
+
+pub fn press(host: &PluginHost, owner: Owner, view: &Layout, key: &str) {
+    let button = button(view, key);
     assert!(host.route(StageEvent::Click {
         owner,
         node: button.id.clone(),
