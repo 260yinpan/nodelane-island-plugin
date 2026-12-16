@@ -42,7 +42,7 @@
 
 串行读取时跨批次复用工作线程和网络会话。`ns.close()` 取消进行中的请求、丢弃未领取的回执并回收线程，释放临时会话，保留本机持久授权。
 
-`ns.posts(body)` 仅解析 `island.http` 无凭据取得的公开 RSS 字节，成功返回含 `items` 的 JSON 字符串，失败返回 `nil, "invalid"`。只保留标题、作者、帖子编号、板块和发布时间等摘要，忽略外部链接。`category` 取每篇帖子的板块标识（如 `trade`、`photo-share`），缺失或格式无效时为 `null`，不从频道级板块列表推断。
+`ns.posts(body)` 仅解析 `island.http` 无凭据取得的公开 RSS 字节，成功返回含 `items` 的 JSON 字符串，失败返回 `nil, "invalid"`。只保留标题、作者、帖子编号、板块和发布时间等摘要，忽略外部链接。缺少作者时 `actor` 为「未知作者」。`category` 取每篇帖子的板块标识（如 `trade`、`photo-share`），缺失或格式无效时为 `null`，不从频道级板块列表推断。
 
 RSS 缺少楼主编号。对命中的新帖，匿名读取 `https://www.nodeseek.com/post-{post}-1`，将原帖 HTML（限 1 MiB）和 RSS 的 `post`、`actor` 传给 `ns.post_uid(html, post, actor)`。仅当帖子编号和楼主昵称都相符时返回楼主编号字符串，否则返回 `nil, "invalid"`。原帖查询与头像下载共用两个并发槽，按编号复用头像。
 

@@ -317,7 +317,7 @@ fn post(item: roxmltree::Node<'_, '_>) -> Option<Value> {
     Some(json!({
         "id": post, "post": post, "kind": "posts", "unread": true, "category": category,
         "created_at": field("pubDate").filter(|s| s.len() <= 128).and_then(super::transport::unix_seconds),
-        "actor": clean(field("creator").unwrap_or("NodeSeek"), 48), "title": clean(field("title")?, 256),
+        "actor": clean(field("creator").unwrap_or("未知作者"), 48), "title": clean(field("title")?, 256),
     }))
 }
 

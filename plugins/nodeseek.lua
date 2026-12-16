@@ -3,7 +3,7 @@
 @id          nodeseek
 @name        NodeSeek
 @description 每日签到，查看鸡腿和等级，接收提及、回复、私信、系统通知，按板块和关键词监控新帖
-@version     0.2.1
+@version     0.2.2
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -119,15 +119,15 @@ local function category_icon(kind, size)
     return ui.symbol(icons[kind], { size = math.min(size, 26), color = tints[kind] })
 end
 
-local function avatar(s, uid, kind, size, key)
+local function avatar(s, uid, kind, size)
     if kind == "system" then return category_icon(kind, size) end
     local photo = uid and s.faces[uid]
-    return photo and photo[size] or ui.image(nil, { key = key, size = size, corner = size / 2, placeholder = "#808080" })
+    return photo and photo[size] or ui.image(nil, { size = size, corner = size / 2, placeholder = "#808080" })
 end
 
-local function counter(count, key)
-    return ui.zstack { key = key,
-        ui.progress(1, { key = key and "counter", color = color.destructive,
+local function counter(count)
+    return ui.zstack {
+        ui.progress(1, { color = color.destructive,
             frame = { w = count > 99 and 34 or count > 9 and 26 or 19, h = 19 } }),
         ui.text(count > 99 and "99+" or tostring(count), { style = "caption", color = color.primary, transition = "numeric" }),
     }
@@ -161,7 +161,7 @@ local function personal(s, summary)
 end
 
 local function view(s)
-    local totals, total, pages = {}, 0, { key = s.focus or "overview", open_from = { counter = "recent", summary = "recent" } }
+    local totals, total, pages = {}, 0, { key = s.focus or "overview", open_from = { counter = "recent" } }
     local categories = { key = "categories", spacing = 4 }
     local rows = {}
     for _, row in ipairs(s.rows) do
@@ -207,7 +207,13 @@ local function view(s)
     end
     local unread = s.focus and (totals[s.focus] or 0) or total
     local summary = s.status or (unread > 0 and unread .. " 条未读消息" or "暂无未读消息")
-    local photo = avatar(s, s.uid, nil, 22, "avatar")
+    -- 展开时整组迁入卡片，避免头像移走后只剩红点。
+    local badge = ui.zstack { key = "avatar", align = "end", frame = { w = "fit", h = 22 },
+        avatar(s, s.uid, nil, 22),
+        total > 0 and ui.vstack {
+            ui.progress(1, { key = "counter", color = color.destructive, frame = { w = 8, h = 8 } }), ui.spacer(),
+        } or nil,
+    }
     local back = s.focus and ui.button(ui.symbol("ChevronLeft"), function()
         s.focus = nil
         publish()
@@ -215,11 +221,8 @@ local function view(s)
     local bottom = #pages > 1 and ui.pager(pages) or pages[1]
     return {
         active = total > 0,
-        compact = { leading = ui.hstack { spacing = 6, photo, ui.text("NodeSeek", { key = "name" }) },
-            trailing = total > 0 and counter(total, "summary") or ui.symbol("Mail", { size = 16, key = "summary", color = color.secondary }) },
-        minimal = ui.zstack { align = "end", photo, total > 0 and ui.progress(1,
-            { color = color.destructive, frame = { w = 8, h = 8 } }) or nil },
-        expanded = { size = bottom and "l" or "s", leading = back or avatar(s, s.uid, nil, 56, "avatar"),
+        compact = { leading = badge }, minimal = badge,
+        expanded = { size = bottom and "l" or "s", leading = back or ui.zstack { key = "avatar", avatar(s, s.uid, nil, 56) },
             center = s.focus and p.titles(labels[s.focus], summary) or personal(s, summary),
             trailing = ui.hstack { spacing = 8,
                 ui.button(ui.symbol("Refresh", { size = 16 }), function() refresh(true) end,
@@ -244,18 +247,29 @@ local function age(created)
     return math.floor(seconds / 86400) .. " 天前"
 end
 
+local function dismiss(kind)
+    if alerts[kind] then alerts[kind].handle:dismiss(); alerts[kind] = nil end
+end
+
 local function alert_view(s, row, n)
     local kind, uid = row.kind, sender(s, row)
     local label = labels[kind] .. (row.floor and (" · " .. row.floor .. " 楼") or "")
     if n > 1 then label = label .. " · 共 " .. n .. " 条" end
     local elapsed = age(row.created_at)
     local timestamp = elapsed and ui.text(elapsed, { style = "caption", color = color.tertiary, shrink = false })
+    local function ignore()
+        -- 只处理合并提醒中展示的这一条，迟到的点击不能撤回同类新提醒。
+        if not alerts[kind] or alerts[kind].row ~= row then return end
+        dismiss(kind)
+        if row.unread then row.unread = false; publish() end
+    end
     return {
         compact = { leading = ui.hstack { spacing = 6, avatar(s, uid, kind, 20), ui.text(row.actor) },
             trailing = ui.hstack { spacing = 6, ui.text(label, { color = tints[kind] }), timestamp } },
         expanded = { size = "m", leading = avatar(s, uid, kind, 56),
-            center = p.titles(row.actor, "NodeSeek · " .. label),
-            trailing = timestamp,
+            center = p.titles(row.actor, elapsed and label .. " · " .. elapsed or label),
+            trailing = ui.button(ui.symbol("Dismiss", { size = 14, color = color.secondary }), ignore,
+                { key = "dismiss", accessible_name = "忽略这条消息" }),
             bottom = ui.text(row.title, { style = "subtitle", color = color.primary, lines = 2 }) },
     }
 end
@@ -405,8 +419,7 @@ local function portraits(s)
                         if mime == "image/svg+xml" then bytes = assert(ns.avatar_png(bytes)) end
                         local result, own = {}, id == s.uid
                         for _, size in ipairs(own and {20, 22, 30, 56} or {20, 30, 56}) do
-                            result[size] = ui.image({ bytes = bytes }, { key = own and (size == 22 or size == 56) and "avatar" or nil,
-                                size = size, corner = size / 2, fit = "cover" })
+                            result[size] = ui.image({ bytes = bytes }, { size = size, corner = size / 2, fit = "cover" })
                         end
                         return result
                     end)
@@ -455,7 +468,7 @@ end
 local function alert(s, entry)
     local row = entry.row
     local kind = row.kind
-    if alerts[kind] then alerts[kind].handle:dismiss() end
+    dismiss(kind)
     alerts[kind] = entry
     entry.handle = island.alert { id = row.key, channel = kind, accent = tints[kind],
         view = alert_view(s, row, entry.count), on_click = function() open(s, row) end,
@@ -490,7 +503,7 @@ local function merge(s, source, rows, fresh)
             updated = true
         elseif enabled(kind) and other and row.unread and newer(row.id, last) and not prior
             and (source ~= "posts" or (last and matches(row))) then
-            if kind == "system" and not cfg.message then row.title = "打开 NodeSeek 查看系统消息" end
+            if kind == "system" and not cfg.message then row.title = "打开网页查看系统消息" end
             row.key = key
             known[key] = row
             added[#added + 1] = row
@@ -551,10 +564,10 @@ local function suspend(reason, message)
         view = function()
             local warning = ui.symbol("Warning", { size = 18, color = color.warning })
             return {
-                compact = { leading = ui.hstack { spacing = 6, warning, ui.text("NodeSeek") }, trailing = ui.text(status) },
+                compact = { leading = ui.hstack { frame = { w = "fit" }, spacing = 6, warning, ui.text(status) } },
                 minimal = warning,
                 expanded = { size = "m", leading = warning, center = p.titles("同步已暂停", detail),
-                    bottom = ui.text("右键选择“配置「NodeSeek」…”，进入「社区消息」", { lines = 2, color = color.secondary }) },
+                    bottom = ui.text("右键打开插件设置，进入「社区消息」", { lines = 2, color = color.secondary }) },
             }
         end }
     show_page()
@@ -935,7 +948,7 @@ island.on("settings", function(settings)
         for _, kind in ipairs(kinds) do
             if not enabled(kind) or (kind == "system" and previous.message and not cfg.message)
                 or (kind == "posts" and previous_key ~= filter_key) then
-                if alerts[kind] then alerts[kind].handle:dismiss(); alerts[kind] = nil end
+                dismiss(kind)
                 for i = #s.rows, 1, -1 do if s.rows[i].kind == kind then table.remove(s.rows, i) end end
                 s.latest[kind] = nil
             end

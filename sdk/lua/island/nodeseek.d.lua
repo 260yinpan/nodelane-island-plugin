@@ -43,7 +43,8 @@ function ns.request(profile, kind, callback) end
 ---@return "invalid"|nil err
 function ns.avatar_png(bytes) end
 
----解析无凭据 HTTP 取得的公开 RSS。新帖 items 的 category 为板块标识（如 trade、photo-share）或 null，created_at 为 pubDate 对应的 Unix 秒或 null。
+---解析无凭据 HTTP 取得的公开 RSS。缺少作者时 actor 为「未知作者」。
+---新帖 items 的 category 为板块标识（如 trade、photo-share）或 null，created_at 为 pubDate 对应的 Unix 秒或 null。
 ---@param body string
 ---@return string? json
 ---@return NodeSeekFailure? err

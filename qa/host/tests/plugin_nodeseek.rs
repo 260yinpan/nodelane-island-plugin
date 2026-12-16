@@ -11,13 +11,14 @@ mod preview;
 #[path = "runtime/support.rs"]
 mod support;
 
-use inbox::{AVATAR, activity as inbox_activity, click, compact, expanded, step};
+use inbox::{AVATAR, activity as inbox_activity, click, compact, expanded, press, step};
 use island_core::{
     activity::{AlertEndReason, AlertSnapshot, ExpandedSize, HostCommand},
-    layout::{self, Identity, Layout, Monospace, NodeId, Paint},
+    arbiter::Owner,
+    layout::{self, Identity, Layout, Monospace, NodeId, Paint, Slot},
     prefs::{ActionId, PrefsInput, PrefsNode, PrefsPage, SelectValue, SettingValue},
     stage::StageEvent,
-    view::{Key, ViewKind},
+    view::{Color, Key, ViewKind},
 };
 use island_script::{PluginEvent, PluginHost, PluginRouter, PrefsSession, UnloadResult, discover};
 use prefs::page as prefs_page;
@@ -114,11 +115,17 @@ fn alert<'a>(cmds: &'a [HostCommand], kind: &str) -> &'a AlertSnapshot {
 
 fn check_sender(cmds: &[HostCommand], kind: &str, name: &str, expected: &[u8]) {
     let v = &alert(cmds, kind).views;
-    for view in [compact(v, None), expanded(v)] {
-        assert!(has(&view, name));
-        assert!(view.buttons().next().is_none());
-        assert_eq!(faces(&view), expected, "{kind}: {name}");
+    let (peek, banner) = (compact(v, None), expanded(v));
+    for view in [&peek, &banner] {
+        assert!(has(view, name) && !has(view, "NodeSeek"));
+        assert_eq!(faces(view), expected, "{kind}: {name}");
     }
+    assert!(peek.buttons().next().is_none());
+    let close = banner.buttons().next().unwrap();
+    assert_eq!(close.path.slot, Slot::Trailing);
+    assert!(
+        matches!(&close.paint, Paint::Button(b) if b.accessible_name.as_deref() == Some("忽略这条消息"))
+    );
 }
 
 fn channels(commands: &[HostCommand]) -> Vec<&str> {
@@ -211,18 +218,22 @@ fn old_unread_has_no_alert_and_new_comments_are_combined() {
     else {
         panic!("没有最近消息")
     };
-    let compact = compact(&activity.views, None);
-    let badge = Key::from("counter");
+    let pill = compact(&activity.views, None);
+    let [photo, dot] = pill.primitives.as_slice() else {
+        panic!("收起时只应有头像和红点")
+    };
     assert!(
-        compact
-            .primitives
-            .iter()
-            .any(|p| p.id == NodeId::Stable(Identity::Key(badge.clone())))
+        matches!(dot.paint, Paint::Progress(p) if p.color == Some(Color::SEMANTIC_DESTRUCTIVE))
     );
+    assert_eq!(dot.rect.right(), photo.rect.right());
+    assert_eq!(dot.rect.y, photo.rect.y);
+    let badge = Key::from("counter");
+    assert_eq!(dot.id, NodeId::Stable(Identity::Key(badge.clone())));
     assert_eq!(open_from.get(&badge), Some(&Key::from("recent")));
+    assert!(!compact(&activity.views, Some(&inbox(&cmds))).has_elements());
     // 本人红色 PNG 在首批消息到齐前已加载，三个视图都应使用它。
     let minimal = layout::minimal(&activity.views, None, &Monospace);
-    assert_eq!(faces(&compact), [0]);
+    assert_eq!(faces(&pill), [0]);
     assert_eq!(faces(&minimal), [0]);
     assert_eq!(faces(&inbox(&cmds)), [0, GRAY]);
     step(&host, "face2 403");
@@ -268,6 +279,42 @@ fn old_unread_has_no_alert_and_new_comments_are_combined() {
     assert!(has(&overview, "1 条未读"));
     click(&host, &overview, "read");
     assert!(!inbox_activity(&step(&host, "absent posts")).active);
+    assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
+}
+
+#[test]
+fn dismiss_ignores_only_the_displayed_message_without_opening_the_browser() {
+    let f = files(SIGNED);
+    let mut host = f.start();
+    let initial = compact(&inbox_activity(&empty_round(&host)).views, None);
+    assert_eq!(initial.primitives.len(), 1);
+    assert_eq!(faces(&initial), [GRAY]);
+    assert!(initial.size.width <= 46.);
+    step(&host, "timer 60000");
+    let body = r#"message {"items":[
+        {"id":"2","actor":"小林","uid":"2","receiver":"1","title":"新消息","unread":true,"kind":"message"},
+        {"id":"1","actor":"小云","uid":"3","receiver":"1","title":"另一条","unread":true,"kind":"message"}
+    ]}"#;
+    let poll = || {
+        step(&host, r#"counts {"at":0,"reply":0,"message":2}"#);
+        step(&host, body)
+    };
+    let batch = poll();
+    assert_eq!(
+        compact(&inbox_activity(&batch).views, None).size,
+        initial.size
+    );
+    let a = alert(&batch, "message");
+    let banner = expanded(&a.views);
+    assert!(has(&banner, "小林") && has(&banner, "共 2 条"));
+    press(&host, Owner::Alert(a.id.clone()), &banner, "dismiss");
+    let dismissed = step(&host, "opened");
+    assert!(dismissed.contains(&HostCommand::Dismiss(a.id.clone())));
+    let list = inbox(&dismissed);
+    assert!(has(&list, "1 条未读") && has(&list, "•  小云") && !has(&list, "•  小林"));
+    assert!(channels(&step(&host, "face2 pixel")).is_empty());
+    step(&host, "timer 60000");
+    assert!(poll().is_empty());
     assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
 }
 
@@ -545,7 +592,7 @@ fn private_messages_respect_recipient_and_recover_after_failure() {
     let v = expanded(&message.views);
     assert!(has(&v, "小鸟") && has(&v, "记得带伞") && has(&v, "2 小时前"));
     assert!(has(&inbox(&cmds), "3 条未读"));
-    assert!(v.buttons().next().is_none());
+    assert_eq!(v.buttons().count(), 1);
     let system = alert(&cmds, "system");
     assert!(host.route(StageEvent::AlertEnded(
         system.id.clone(),
@@ -1025,6 +1072,11 @@ fn access_errors_discard_partial_results_and_stop_until_user_action() {
         // 同 ID 的结束和暂停快照允许合并，最终只能显示暂停原因，不能残留账号内容。
         let paused = inbox(&commands);
         assert!(has(&paused, status) && !has(&paused, "微光") && !has(&paused, "冬夜星图"));
+        assert!(!has(&paused, "NodeSeek"));
+        assert!(!has(
+            &compact(&inbox_activity(&commands).views, None),
+            "NodeSeek"
+        ));
         configure(&mut host, &["at"], false);
         window_closed(&host);
         step(&host, "idle");
@@ -1160,7 +1212,7 @@ fn disabling_messages_hides_a_private_preview_even_for_a_system_nickname() {
         panic!()
     };
     let layout = expanded(&a.views);
-    assert!(has(&layout, "打开 NodeSeek 查看系统消息"));
+    assert!(has(&layout, "打开网页查看系统消息"));
     assert!(!has(&layout, "不会显示的私信"));
     assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
 }
