@@ -23,19 +23,12 @@ const GOOGLE: &str = r#"reply {"src":"en","sentences":[{"trans":"蓝色的"},{"t
 const DEEPL: &str = r#"reply {"translations":[{"detected_source_language":"ZH","text":"A blue kite rises above the trees."}]}"#;
 
 fn open(settings: &str) -> (Fixture, PluginHost) {
-    static DLL: LazyLock<PathBuf> = LazyLock::new(|| cdylib::build(&["json", "utf8"], false));
+    const LIBS: [&str; 2] = ["json", "utf8"];
+    static DLL: LazyLock<PathBuf> = LazyLock::new(|| cdylib::build(&LIBS, false));
     let f = Fixture::new();
-    let lib = f.dir.join("plugins/island");
-    fs::create_dir(&lib).unwrap();
-    for name in ["json", "utf8"] {
-        fs::copy(
-            DLL.join(format!("island_{name}.dll")),
-            lib.join(format!("{name}.dll")),
-        )
-        .unwrap();
-    }
+    f.install_modules(&DLL, &LIBS);
     fs::write(
-        lib.join("selection.lua"),
+        f.dir.join("plugins/island/selection.lua"),
         include_bytes!("fixtures/translate.lua"),
     )
     .unwrap();

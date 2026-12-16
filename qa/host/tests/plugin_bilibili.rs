@@ -20,8 +20,8 @@ use island_core::{
     stage::StageEvent,
     view::{Key, ViewKind},
 };
-use island_script::{PluginHost, PluginRouter, PrefsSession, PrefsUpdate, UnloadResult, discover};
-use std::{fs, os::windows::io::AsRawHandle, sync::mpsc};
+use island_script::{PluginHost, PrefsSession, PrefsUpdate, UnloadResult};
+use std::{fs, os::windows::io::AsRawHandle};
 use support::Fixture;
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0},
@@ -98,12 +98,10 @@ end }
 
 fn files(live: bool) -> Fixture {
     let f = Fixture::new();
-    let module = f.dir.join("plugins/island");
-    fs::create_dir(&module).unwrap();
     let mock = (!live).then(|| [AVATAR, HTTP].concat());
     f.install_with_http("bilibili", mock.as_deref());
-    let dll = cdylib::build(&["bilibili"], false);
-    fs::copy(dll.join("island_bilibili.dll"), module.join("bilibili.dll")).unwrap();
+    let libs = ["bilibili"];
+    f.install_modules(&cdylib::build(&libs, false), &libs);
     f
 }
 
@@ -147,19 +145,7 @@ const DM: &str = r#"single_unread {"code":0,"data":{"follow_unread":1,"unfollow_
 #[test]
 fn scan_cancel_expiry_login_and_logout() {
     let f = files(false);
-    let spec = discover(&f.dir).unwrap().plugins.remove(0);
-    let defaults = spec.settings.clone();
-    let (tx, rx) = mpsc::channel();
-    let mut router = PluginRouter::default();
-    router.set_draft_writer(move |draft| {
-        let mut settings = defaults.clone();
-        settings.extend(draft.settings.clone());
-        tx.send(draft).unwrap();
-        Ok(settings)
-    });
-    let mut host = PluginHost::with_router(router).unwrap();
-    // SAFETY: 只加载本仓库源码与临时目录中的测试模块。
-    unsafe { host.load(spec, None) }.unwrap();
+    let (mut host, rx) = f.start_with_drafts();
     preview::check(&host, "bilibili", "inbox", "未读");
     for (channel, text) in [
         ("at", "提到"),

@@ -1,36 +1,28 @@
 //! 真实 LuaJIT、JSON 模块和偏好会话；定位、网络和时钟均可离线回放。
+#[path = "common/activity.rs"]
+mod activity;
 #[path = "common/cdylib.rs"]
 mod cdylib;
+#[path = "common/prefs.rs"]
+mod prefs;
 #[path = "common/preview.rs"]
 mod preview;
 #[allow(dead_code, reason = "共用插件夹具和有界接收")]
 #[path = "runtime/support.rs"]
 mod support;
 
+use activity::{button, change, click, expanded, present, step, view_after};
 use island_core::{
     activity::{ActivityId, ActivitySnapshot, HostCommand, Presentation},
-    arbiter::Owner,
     geometry::Contour,
-    layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
-    prefs::{Action, PrefsNode, PrefsPage, SettingType, SettingValue},
-    stage::StageEvent,
+    layout::{self, CompactKind, Layout, Monospace, Paint, Slot},
+    prefs::{Action, PrefsNode, SettingType, SettingValue},
     view::{CanvasOp, CanvasScroll, Rect, Size, ViewKind},
 };
-use island_script::{
-    PluginEvent, PluginHost, PluginRouter, PrefsSession, PrefsUpdate, SettingsUpdate, UnloadResult,
-    discover,
-};
-use std::{
-    fs,
-    os::windows::io::AsRawHandle,
-    sync::{Arc, mpsc},
-    time::Duration,
-};
+use island_script::{PluginHost, PluginRouter, PrefsSession, UnloadResult, discover};
+use prefs::page as prefs_page;
+use std::{fs, sync::mpsc, time::Duration};
 use support::{Fixture, next};
-use windows::Win32::{
-    Foundation::{HANDLE, WAIT_OBJECT_0},
-    System::Threading::WaitForSingleObject,
-};
 
 const CITIES: &str = r#"
 [plugins.weather.settings]
@@ -163,61 +155,15 @@ end }
 
 fn files(config: &str, live: bool) -> Fixture {
     let f = Fixture::new();
-    let dir = f.dir.join("plugins/island");
-    fs::create_dir(&dir).unwrap();
     fs::write(f.dir.join("config.toml"), config).unwrap();
     f.install_with_http("weather", (!live).then_some(HTTP));
-    let dll = cdylib::build(&["json"], false);
-    fs::copy(dll.join("island_json.dll"), dir.join("json.dll")).unwrap();
+    let libs = ["json"];
+    f.install_modules(&cdylib::build(&libs, false), &libs);
     f
 }
 
-fn present(host: &PluginHost, mode: Option<Presentation>) {
-    assert!(host.send(
-        "weather",
-        PluginEvent::Presentation("forecast".into(), mode)
-    ));
-}
-
-fn change(host: &mut PluginHost, settings: &str) {
-    let spec = &host.plugins()[0];
-    let mut values = spec.settings.clone();
-    values.extend(settings.parse::<toml::Table>().unwrap());
-    let settings = spec.validate_settings(&values).unwrap();
-    // SAFETY: 本次更新只重用隔离目录中的受信任脚本和 DLL。
-    assert_eq!(
-        unsafe { host.update_settings("weather", settings, None) }.unwrap(),
-        SettingsUpdate::Applied
-    );
-}
-
-fn step(host: &PluginHost, input: &str) -> Option<Box<ActivitySnapshot>> {
-    assert!(host.send(
-        "weather",
-        PluginEvent::Custom {
-            name: "step".into(),
-            payload: Some(input.as_bytes().to_vec()),
-        }
-    ));
-    let mut latest = None;
-    loop {
-        match next(host) {
-            HostCommand::Upsert(s) if s.id.id.as_ref() == "receipt" => return latest,
-            HostCommand::Upsert(s) => {
-                assert_eq!(s.id, ActivityId::new("weather", "forecast"));
-                latest = Some(s);
-            }
-            _ => panic!("天气插件回调失败"),
-        }
-    }
-}
-
-fn expanded(s: &ActivitySnapshot) -> Layout {
-    layout::expanded(&s.views, s.views.expanded.size, 1280., &Monospace)
-}
-
-fn view_after(host: &PluginHost, input: &str) -> Layout {
-    expanded(&step(host, input).unwrap())
+fn activity_id() -> ActivityId {
+    ActivityId::new("weather", "forecast")
 }
 
 fn compact(s: &ActivitySnapshot, expanded: Option<&Layout>) -> Layout {
@@ -270,24 +216,6 @@ fn movement(view: &Layout) -> Option<CanvasScroll> {
             _ => None,
         })
         .min_by_key(|s| s.period_ms)
-}
-
-fn button<'a>(view: &'a Layout, label: &str) -> &'a Primitive {
-    view.buttons()
-        .find(
-            |p| matches!(&p.paint, Paint::Button(b) if b.accessible_name.as_deref() == Some(label)),
-        )
-        .unwrap_or_else(|| panic!("缺少按钮 {label}"))
-}
-
-fn click(host: &PluginHost, view: &Layout, label: &str) {
-    let button = button(view, label);
-    assert!(host.route(StageEvent::Click {
-        owner: Owner::Activity(ActivityId::new("weather", "forecast")),
-        node: button.id.clone(),
-        path: button.path.clone(),
-        toggle: None,
-    }));
 }
 
 #[test]
@@ -435,7 +363,10 @@ fn provider_changes_cancel_the_batch_clear_cached_cities_and_scope_the_key() {
             .collect::<Vec<_>>()
     };
     assert_eq!(controls(), ["provider"]);
-    change(&mut host, "provider='stoeaves'\nstoeaves_key='custom'");
+    change(
+        &mut host,
+        toml::toml! { provider = "stoeaves" stoeaves_key = "custom" },
+    );
     assert_eq!(controls(), ["provider", "stoeaves_key"]);
     let loading = view_after(&host, "url lat=39.90000&lon=116.40000");
     readings(&loading, &["北京", "正在获取天气…"]);
@@ -453,7 +384,7 @@ fn provider_changes_cancel_the_batch_clear_cached_cities_and_scope_the_key() {
     readings(&forecast, &["北京", "体感 -4°"]);
     click(&host, &forecast, "刷新天气");
     step(&host, "count 9");
-    change(&mut host, "provider='open_meteo'");
+    change(&mut host, toml::toml! { provider = "open_meteo" });
     assert_eq!(controls(), ["provider"]);
     let loading = view_after(&host, "count 10");
     assert!(!has(&loading, "-1°"));
@@ -757,7 +688,7 @@ fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
     step(&host, "count 1");
     change(
         &mut host,
-        "cities = [{ id = 'nb', name = '宁波', latitude = 29.88, longitude = 121.55 }]",
+        toml::toml! { cities = [{ id = "nb", name = "宁波", latitude = 29.88, longitude = 121.55 }] },
     );
     let switched = view_after(&host, "url latitude=29.88000&longitude=121.55000");
     assert!(has(&switched, "宁波") && step(&host, &late).is_none());
@@ -768,21 +699,11 @@ fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
     assert!(step(&host, &late).is_none());
     change(
         &mut host,
-        "cities = [{ id = 'bad', name = '无效坐标', latitude = 95, longitude = 121.55 }]",
+        toml::toml! { cities = [{ id = "bad", name = "无效坐标", latitude = 95, longitude = 121.55 }] },
     );
     present(&host, Some(Presentation::Compact));
     assert!(has(&view_after(&host, "idle"), "天气"));
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
-}
-
-fn prefs_page(session: &PrefsSession) -> Arc<PrefsPage> {
-    // SAFETY: 会话持有唤醒事件，直到本次有界等待结束。
-    let wake = unsafe { WaitForSingleObject(HANDLE(session.wake_handle().as_raw_handle()), 5000) };
-    assert_eq!(wake, WAIT_OBJECT_0);
-    let Some(PrefsUpdate::Page(page)) = session.try_take() else {
-        panic!("天气偏好加载失败")
-    };
-    page
 }
 
 fn section(session: &PrefsSession) -> (Vec<PrefsNode>, Action) {
@@ -856,13 +777,8 @@ fn echo_marker(f: &Fixture, host: &mut PluginHost, session: &PrefsSession) {
 #[test]
 fn location_dll_loads_and_unloads_without_requesting_access() {
     let f = Fixture::new();
-    let dir = f.dir.join("plugins/island");
-    fs::create_dir(&dir).unwrap();
-    fs::copy(
-        cdylib::build(&["location"], false).join("island_location.dll"),
-        dir.join("location.dll"),
-    )
-    .unwrap();
+    let libs = ["location"];
+    f.install_modules(&cdylib::build(&libs, false), &libs);
     f.plugin(
         "weather",
         r#"

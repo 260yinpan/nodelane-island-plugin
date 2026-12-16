@@ -3,6 +3,8 @@
 mod cdylib;
 #[path = "common/inbox.rs"]
 mod inbox;
+#[path = "common/prefs.rs"]
+mod prefs;
 #[path = "common/preview.rs"]
 mod preview;
 #[allow(dead_code, reason = "使用通用夹具和有界接收")]
@@ -17,20 +19,10 @@ use island_core::{
     stage::StageEvent,
     view::{Key, ViewKind},
 };
-use island_script::{
-    PluginEvent, PluginHost, PluginRouter, PrefsSession, PrefsUpdate, UnloadResult, discover,
-};
-use std::{
-    fs,
-    os::windows::io::AsRawHandle,
-    path::PathBuf,
-    sync::{Arc, LazyLock},
-};
+use island_script::{PluginEvent, PluginHost, PluginRouter, PrefsSession, UnloadResult, discover};
+use prefs::page as prefs_page;
+use std::{fs, path::PathBuf, sync::LazyLock};
 use support::Fixture;
-use windows::Win32::{
-    Foundation::{HANDLE, WAIT_OBJECT_0},
-    System::Threading::WaitForSingleObject,
-};
 
 const SIGNED: &str = "account = { slot = 'demo' }";
 const PROFILE: &str = r#"profile {"uid":"1","name":"微光","level":2,"coin":398}"#;
@@ -52,15 +44,7 @@ fn install(native: bool) -> Fixture {
     const LIBS: [&str; 2] = ["json", "nodeseek"];
     static DLL: LazyLock<PathBuf> = LazyLock::new(|| cdylib::build(&LIBS, false));
     let f = Fixture::new();
-    let lib = f.dir.join("plugins/island");
-    fs::create_dir(&lib).unwrap();
-    for name in if native { &LIBS[..] } else { &["json"] } {
-        fs::copy(
-            DLL.join(format!("island_{name}.dll")),
-            lib.join(format!("{name}.dll")),
-        )
-        .unwrap();
-    }
+    f.install_modules(&DLL, if native { &LIBS } else { &["json"] });
     if !native {
         // 会话由夹具回放，RSS、原帖和头像通过同一入口加载真实解析器。
         fs::copy(
@@ -619,16 +603,6 @@ fn switching_channels_cancels_partial_batches_and_resets_only_their_baseline() {
 
 fn account(session: &PrefsSession, text: &str, i: usize) -> ActionId {
     section_action(session, 0, text, i)
-}
-
-fn prefs_page(session: &PrefsSession) -> Arc<PrefsPage> {
-    // SAFETY: 句柄由借用的偏好会话拥有，等待期间保持有效。
-    let wake = unsafe { WaitForSingleObject(HANDLE(session.wake_handle().as_raw_handle()), 5000) };
-    assert_eq!(wake, WAIT_OBJECT_0);
-    let Some(PrefsUpdate::Page(page)) = session.try_take() else {
-        panic!("偏好页加载失败")
-    };
-    page
 }
 
 fn section_action(session: &PrefsSession, section: usize, text: &str, i: usize) -> ActionId {

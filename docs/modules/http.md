@@ -34,6 +34,20 @@ end
 
 检查 HTTP 状态、响应类型和字段后再展示数据。勿记录密钥、请求或响应正文。
 
+## 本机 AI 订阅
+
+[AI 额度](../examples/quota.md) 随包携带 `island/quota.dll` 和 `island/json.dll`。用 `local quota = require "island.quota"` 加载。查询只在实际呈现或用户操作时启动。
+
+- `quota.codex_token()` 只读 `CODEX_HOME` 或 `%USERPROFILE%\.codex` 的 `auth.json`，返回 ChatGPT 访问令牌、账户 ID 和可选的套餐、订阅到期时间，失败返回 `nil, err`。访问令牌和账户 ID 仅用于向 `https://chatgpt.com/backend-api/wham/usage` 发送禁用跳转的请求，不记录、不保存。核对返回的 `account_id` 后读取 `rate_limit`，仅在 `plan_type` 也匹配时显示 ID token 中的到期时间。插件不自行续期或写回登录凭据。
+- `quota.start("codex")` 通过 `codex app-server` 的 `account/rateLimits/read` 查询，作为本机无可读登录或直接查询失败时的后备（限流时不重试）。返回 RPC 的 `result`，移除 `accountId`。若 ID token 与当前账户和套餐匹配，附上 `subscriptionExpiresAt`（`chatgpt_subscription_active_until`），仅用于展示。
+- `quota.start("agy")` 运行 `agy usage --json` 查询 Antigravity。两种 `start` 都返回单次请求或 `nil, err`，只查找绝对 PATH 目录和默认安装目录，不执行命令脚本。
+- `quota.claude_token()` 只读 `CLAUDE_CONFIG_DIR` 或 `%USERPROFILE%\.claude` 下的 `.credentials.json`，返回当前 `claudeAiOauth.accessToken` 和可选的套餐名，失败返回 `nil, err`。令牌仅用于向 `https://api.anthropic.com/api/oauth/usage` 发起禁用跳转的请求，不记录、不保存。`expiresAt` 是令牌有效期。
+- `quota.tokens("codex" | "claude" | "agy")` 返回本机统计请求或 `nil, err`。点开订阅卡才启动。成功结果含累计 `total`，Codex 另有 `sessions`，Claude 和 Antigravity 有 `input`（含缓存）、`output`（含推理），Claude 可能还有统计截止日 `date`。只读 Codex 最新的 `state_*.sqlite`、Claude 的 `stats-cache.json` 或 `GEMINI_CLI_HOME`（默认 `%USERPROFILE%\.gemini`）下的 `antigravity-cli/conversations/*.db`，不返回对话。
+- CLI 和统计请求都每 200 ms 调用 `request:poll()`。等待中无返回值，成功返回 JSON 字节串，失败返回 `nil, err`。超时 15 秒，CLI 输出上限 1 MiB。结束时停止计时器；隐藏、切换设置或卸载时还要 `request:cancel()` 回收子进程或统计线程，可重复取消。
+- `quota.page()` 读取 `%LOCALAPPDATA%\Island\state\quota-page`，无有效记录时无返回值。`quota.page(key)` 保存并返回 `overview`、`agy`（第三个订阅单独成页时）或 `wallets`，失败返回 `nil, err`。
+
+错误为 `missing`（未安装或未登录）、`invalid`（参数或数据无效）、`unavailable`（读写或查询失败）、`timeout`（超时）或 `closed`（已结束）。
+
 ## B 站响应与消息入口
 
 [哔哩哔哩](../examples/plugins.md#哔哩哔哩)随包携带 `island/bilibili.dll`。`local bili = require "island.bilibili"`。

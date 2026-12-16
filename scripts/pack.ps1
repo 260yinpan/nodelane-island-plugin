@@ -24,6 +24,7 @@ $modules = [ordered]@{
     nodeseek = @('json', 'nodeseek')
     privacy = @()
     qq = @()
+    quota = @('json', 'quota')
     resources = @('resources')
     timer = @()
     translate = @('clipboard', 'json', 'selection', 'utf8')
@@ -52,6 +53,9 @@ try {
         Copy-Item -LiteralPath "plugins\$id.store\icon.png" -Destination "$dir\$id.store"
         if ($id -eq 'qq') {
             Copy-Item -LiteralPath "plugins\qq.store\mail.png" -Destination "$dir\qq.store"
+        }
+        if ($id -eq 'quota') {
+            Copy-Item -LiteralPath "plugins\quota.store\logos" -Destination "$dir\quota.store" -Recurse
         }
         Copy-Item -LiteralPath "plugins\$id.store" -Destination "$dir.store" -Recurse
         foreach ($name in $modules[$id]) {

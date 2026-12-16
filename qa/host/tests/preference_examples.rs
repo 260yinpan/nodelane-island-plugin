@@ -1,48 +1,32 @@
-#[allow(dead_code, reason = "共用临时插件目录夹具")]
-#[path = "common/files.rs"]
-mod files;
+#[path = "common/prefs.rs"]
+mod prefs;
+#[allow(dead_code, reason = "共用临时插件目录和草稿夹具")]
+#[path = "runtime/support.rs"]
+mod support;
 
 use island_core::prefs::{
     ActionId, EntityItem, PrefsChartKind, PrefsInput, PrefsNode, PrefsPage, PrefsTone, SelectValue,
     SettingValue as V,
 };
-use island_script::{
-    PluginHost, PluginRouter, PreferenceDraft, PrefsSession, PrefsUpdate, SettingsUpdate,
-    UnloadResult, discover,
-};
+use island_script::{PluginHost, PreferenceDraft, PrefsSession, SettingsUpdate, UnloadResult};
+use prefs::page;
 use std::{
     fs,
-    os::windows::io::AsRawHandle,
     sync::{Arc, mpsc},
-};
-use windows::Win32::{
-    Foundation::{HANDLE, WAIT_OBJECT_0},
-    System::Threading::WaitForSingleObject,
 };
 
 fn example(
     name: &str,
     run: impl FnOnce(&PrefsSession, mpsc::Receiver<PreferenceDraft>, &mut PluginHost),
 ) {
-    let files = files::Files::with_plugins("Island forms");
+    let files = support::Fixture::with_plugins("Island forms");
     fs::copy(
         format!("../../sdk/examples/{name}.lua"),
         files.dir.join("plugins/example.lua"),
     )
     .unwrap();
-    let spec = discover(&files.dir).unwrap().plugins.pop().unwrap();
-    let id = spec.id.clone();
-    let (tx, rx) = mpsc::channel();
-    let mut router = PluginRouter::default();
-    // 各示例最多一个配置键。只接收提交意图，不写用户配置或系统凭据。
-    router.set_draft_writer(move |draft| {
-        let settings = draft.settings.clone();
-        tx.send(draft).unwrap();
-        Ok(settings)
-    });
-    let mut host = PluginHost::with_router(router).unwrap();
-    // SAFETY: 临时目录只含仓库中的单文件示例，模块由宿主内置。
-    unsafe { host.load(spec, None) }.unwrap();
+    let (mut host, rx) = files.start_with_drafts();
+    let id = host.plugins()[0].id.clone();
     let s = host.router().open_preferences(&id).unwrap().unwrap();
     run(&s, rx, &mut host);
     drop(s);
@@ -53,20 +37,11 @@ fn example(
 fn wait_for(s: &PrefsSession, ready: impl Fn(&PrefsPage) -> bool) -> Arc<PrefsPage> {
     // 中间的忙碌页可能被合并，按会话事件等待目标快照。
     loop {
-        // SAFETY: 会话持有句柄，超时用于报告缺失的回执。
-        let wake = unsafe { WaitForSingleObject(HANDLE(s.wake_handle().as_raw_handle()), 5000) };
-        assert_eq!(wake, WAIT_OBJECT_0, "等待示例页面超时");
-        match s.try_take() {
-            Some(PrefsUpdate::Page(p)) if ready(&p) => return p,
-            Some(PrefsUpdate::Page(_)) => {}
-            other => panic!("等待示例页面，收到 {other:?}"),
+        let p = page(s);
+        if ready(&p) {
+            return p;
         }
     }
-}
-
-#[track_caller]
-fn page(s: &PrefsSession) -> Arc<PrefsPage> {
-    wait_for(s, |_| true)
 }
 
 fn rows(p: &PrefsPage) -> &[PrefsNode] {

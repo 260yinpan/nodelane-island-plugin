@@ -2,10 +2,12 @@
 mod files;
 pub use files::Files as Fixture;
 use island_core::activity::HostCommand;
-use island_script::PluginHost;
+use island_script::{PluginHost, PluginRouter, PreferenceDraft, discover};
 use std::{
     fs,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::Path,
+    sync::mpsc,
     time::Duration,
 };
 use windows::Win32::{
@@ -56,9 +58,38 @@ impl Fixture {
         fs::write(self.dir.join(format!("plugins/{id}.lua")), entry).unwrap();
     }
 
+    pub fn install_modules(&self, dll: &Path, names: &[&str]) {
+        let lib = self.dir.join("plugins/island");
+        fs::create_dir(&lib).unwrap();
+        for name in names {
+            let file = format!("{name}.dll");
+            fs::copy(dll.join(format!("island_{file}")), lib.join(file)).unwrap();
+        }
+    }
+
     pub fn start(&self) -> PluginHost {
         // SAFETY: The temporary directory contains only the test scripts and trusted SDK modules.
         unsafe { PluginHost::open(&self.dir) }.unwrap()
+    }
+
+    pub fn start_with_drafts(&self) -> (PluginHost, mpsc::Receiver<PreferenceDraft>) {
+        let mut plugins = discover(&self.dir).unwrap().plugins;
+        assert_eq!(plugins.len(), 1);
+        let spec = plugins.pop().unwrap();
+        let defaults = spec.settings.clone();
+        let (tx, rx) = mpsc::channel();
+        let mut router = PluginRouter::default();
+        // 仅截获草稿并返回合并后的设置，不写入用户配置或系统凭据。
+        router.set_draft_writer(move |draft| {
+            let mut settings = defaults.clone();
+            settings.extend(draft.settings.clone());
+            tx.send(draft).unwrap();
+            Ok(settings)
+        });
+        let mut host = PluginHost::with_router(router).unwrap();
+        // SAFETY: 临时目录只包含本仓库的脚本及受信任的测试模块。
+        unsafe { host.load(spec, None) }.unwrap();
+        (host, rx)
     }
 }
 
