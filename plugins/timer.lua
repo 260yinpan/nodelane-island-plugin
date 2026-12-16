@@ -69,10 +69,14 @@ local max_seconds = 2^53 - 1
 local function fmt_time(seconds)
   seconds = math.ceil(seconds)
   local minutes = math.floor(seconds / 60)
-  if seconds < 3600 then
-    return string.format("%02d:%02d", minutes, seconds % 60)
-  end
-  return string.format("%d:%02d:%02d", math.floor(minutes / 60), minutes % 60, seconds % 60)
+  local hours = math.floor(minutes / 60)
+  local mmss = string.format("%02d:%02d", minutes % 60, seconds % 60)
+  local time = hours == 0 and mmss or string.format("%d:%s", hours, mmss)
+  if hours < 100 then return time, time end
+  -- 22 DIP 窄槽按天拆分；超大加时超过三位天数时回退到 Minimal 表盘。
+  local days = math.floor(hours / 24)
+  if days > 999 then return time end
+  return time, string.format("%d:天:%02d:%s", days, hours % 24, mmss)
 end
 
 local function preset_state(minutes)
@@ -190,7 +194,7 @@ show_done = function(minutes)
 end
 
 local function timer_view(s)
-  local time = fmt_time(s.left)
+  local time, vertical = fmt_time(s.left)
   local running, paused = s.phase == "running", s.phase == "paused"
   local icon = paused and "Pause" or "Timer"
   local caption = running and "正在倒计时" or (paused and "已暂停" or s.preset_min .. " 分钟预设")
@@ -201,9 +205,8 @@ local function timer_view(s)
   local reset_disabled = at_preset(s)
   local dial = p.dial(icon, cfg.accent, progress, p.size.minimal, 14)
   local ink = running and color.primary or color.secondary
-  -- 时、分、秒按组正向排列，不让 22 DIP 的窄槽截断整串时间。
   local column = { spacing = 2, dial }
-  for part in time:gmatch("%d+") do
+  for part in (vertical or ""):gmatch("[^:]+") do
     column[#column + 1] = ui.text(part, { style = "caption", transition = "numeric", color = ink })
   end
   return {
@@ -211,7 +214,7 @@ local function timer_view(s)
     compact = {
       leading = ui.symbol(icon, { key = "icon", color = cfg.accent }),
       trailing = ui.text(time, { key = "left", style = "metric", color = ink, transition = "numeric" }),
-      vertical = ui.vstack(column),
+      vertical = vertical and ui.vstack(column),
     },
     minimal = dial,
     expanded = {

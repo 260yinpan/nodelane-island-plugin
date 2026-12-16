@@ -453,14 +453,32 @@ fn settings_can_publish_the_activity_after_its_first_callback_fails() {
 }
 
 #[test]
-fn a_large_finite_step_still_allows_a_one_second_tick() {
-    let (_files, mut host) = open("minutes = -0.0\nstep_seconds = 9223372036854775807");
+fn large_durations_fit_the_side_slot_and_still_allow_a_one_second_tick() {
+    let (_files, mut host) =
+        open("minutes = -0.0\npresets = [1000000]\nstep_seconds = 9223372036854775807");
     let zero = next_timer(&host);
     zero.assert_preset("0", "00:00");
-    zero.click(&host, "add");
+    zero.click(&host, "preset");
+    let long = next_timer(&host);
+    assert_eq!(long.compact_time(), "16666:40:00");
+    let ViewKind::VStack(column) = &long.snapshot.views.compact_vertical.as_ref().unwrap().kind
+    else {
+        panic!("expected vertical timer");
+    };
+    let rows: Vec<_> = column
+        .children
+        .iter()
+        .filter_map(|v| match &v.kind {
+            ViewKind::Text(t) => Some(t.content.as_ref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows, ["694", "天", "10", "40", "00"]);
+    long.click(&host, "add");
     let added = next_timer(&host);
     // 2^53 - 1 seconds, the largest safe integer in a Lua number.
     assert_eq!(added.compact_time(), "2501999792983:36:31");
+    assert!(added.snapshot.views.compact_vertical.is_none());
     added.click(&host, "start");
     let tick = wait_timer(&host, "decrement after a large step", |t| {
         t.compact_time() < added.compact_time()
