@@ -10,13 +10,16 @@
 ---@field mid string
 ---@field author? string
 
----@class IslandBilibiliMessage: IslandBilibiliProfile
+---@class IslandBilibiliSender: IslandBilibiliProfile
+---@field mid? string # 发送者或点赞者 UID。
+
+---@class IslandBilibiliMessage: IslandBilibiliSender
 ---@field id string # 稳定的通知标识，序列号不转浮点数。
 ---@field author string # 发送者或系统通知标题。
 ---@field time string # Unix 秒、毫秒或站内时间字符串。
 ---@field text string # 正文或非文字消息的类型。
 ---@field quote string # 被回复的原文，没有时为空。
----@field mid? string # 提及、私信或回复的发送者 UID。
+---@field likers? IslandBilibiliSender[] # 点赞通知按接口顺序返回最多三位点赞者。
 ---@field seq? string # 私信序列号。
 ---@field target? string # 可用的站内跳转地址。
 

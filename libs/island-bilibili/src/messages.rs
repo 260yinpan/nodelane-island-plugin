@@ -71,6 +71,13 @@ pub(super) fn profile(lua: Lua, user: &Value) {
     }
 }
 
+fn sender(lua: Lua, user: &Value) {
+    if let Some(mid) = id(&user["mid"]).filter(|mid| mid != "0") {
+        field(lua, c"mid", &mid);
+    }
+    profile(lua, user);
+}
+
 fn dm_body(msg: &Value) -> String {
     let data = &msg["content"];
     let parsed;
@@ -162,9 +169,27 @@ fn message(lua: Lua, source: &str, v: &Value) -> Option<()> {
         ),
         "like" => {
             let time = &v["like_time"];
-            let author = clean(text(&[&v["users"][0]["nickname"]]), 50);
-            let people = v["counts"].as_u64().unwrap_or(1);
-            let author = if people > 1 {
+            let users = v["users"].as_array().map(Vec::as_slice).unwrap_or_default();
+            // 人数按整条通知计算，只把前三位交给插件加载头像和补查名片。
+            let people = v["counts"].as_u64().unwrap_or(users.len() as u64);
+            let mut users = users.iter().filter(|u| u.is_object()).peekable();
+            let author = if let Some(first) = users.peek() {
+                let name = clean(text(&[&first["nickname"]]), 50);
+                lua.table(0);
+                for (i, user) in users.take(3).enumerate() {
+                    lua.table(3);
+                    sender(lua, user);
+                    // SAFETY: 栈顶为点赞者资料，-2 是上面创建的数组，索引在 1..=3。
+                    unsafe { lua_rawseti(lua, -2, i as c_int + 1) }
+                }
+                lua.set(c"likers");
+                name
+            } else {
+                String::new()
+            };
+            let author = if author.is_empty() && people > 1 {
+                format!("{people} 人")
+            } else if people > 1 {
                 format!("{author}等 {people} 人")
             } else {
                 author
@@ -185,10 +210,7 @@ fn message(lua: Lua, source: &str, v: &Value) -> Option<()> {
         }
         "reply" | "at" => {
             let user = &v["user"];
-            if let Some(mid) = id(&user["mid"]).filter(|mid| mid != "0") {
-                field(lua, c"mid", &mid);
-            }
-            profile(lua, user);
+            sender(lua, user);
             let time = &v[if source == "reply" {
                 "reply_time"
             } else {

@@ -9,16 +9,16 @@ mod preview;
 #[path = "runtime/support.rs"]
 mod support;
 
-use inbox::{AVATAR, activity as inbox, click, compact, expanded, press, step};
+use inbox::{AVATAR, activity as inbox, button, click, compact, expanded, press, step};
 use island_core::{
     activity::{
         AlertEndReason, AlertSnapshot, ChannelPolicy, ExpandedSize, HostCommand, InterruptionLevel,
     },
     arbiter::Owner,
-    layout::{Identity, Layout, Monospace, NodeId, Paint},
+    layout::{self, Identity, Layout, Monospace, NodeId, Paint},
     prefs::{ActionId, PrefsNode},
     stage::StageEvent,
-    view::{Key, ViewKind},
+    view::{Color, Key, ViewKind},
 };
 use island_script::{PluginHost, PrefsSession, PrefsUpdate, UnloadResult};
 use std::{fs, os::windows::io::AsRawHandle};
@@ -58,7 +58,7 @@ island.on("step", function(input)
     local id, data = input:match("^(%S+)%s*(.*)$")
     if id == "tick" then now = now + tonumber(data); pending.tick()
     elseif id == "rescheduled" then assert(late.tick and pending.tick)
-    elseif id == "opened" then assert(opened == data); opened = nil
+    elseif id == "opened" then assert((opened or "") == data); opened = nil
     elseif id == "idle" then assert(not next(pending))
     elseif id == "absent" then assert(not pending[data])
     else
@@ -248,6 +248,22 @@ fn has(layout: &Layout, label: &str) -> bool {
     })
 }
 
+// 从实际文字反查命中区，防止跳转退回到旁边的独立按钮。
+fn follow(host: &PluginHost, view: &Layout, label: &str) {
+    let text = view
+        .primitives
+        .iter()
+        .find(|p| matches!(&p.paint, Paint::Text(t) if &*t.text.content == label))
+        .unwrap();
+    let Some(NodeId::Stable(Identity::Key(key))) = &text.parent_button else {
+        panic!("{label} 不可点击")
+    };
+    assert!(
+        matches!(&button(view, &key.0).paint, Paint::Button(b) if b.accent.is_some_and(|c| c.a == 0))
+    );
+    click(host, view, &key.0);
+}
+
 fn alert<'a>(commands: &'a [HostCommand], channel: &str) -> (&'a AlertSnapshot, Layout) {
     let mut alerts = commands.iter().filter_map(|c| match c {
         HostCommand::Alert(a) => Some(a.as_ref()),
@@ -256,7 +272,20 @@ fn alert<'a>(commands: &'a [HostCommand], channel: &str) -> (&'a AlertSnapshot, 
     let a = alerts.next().expect("未收到提醒");
     assert!(alerts.next().is_none(), "同一批消息不应连发");
     assert_eq!(&*a.channel, channel);
-    (a, expanded(&a.views))
+    let view = expanded(&a.views);
+    if channel != "new" {
+        assert!(a.clickable);
+        assert_eq!(view.buttons().count(), 1, "单条提醒只保留已读操作");
+    }
+    (a, view)
+}
+
+fn activate(host: &PluginHost, alert: &AlertSnapshot) {
+    assert!(host.route(StageEvent::AlertEnded(
+        alert.id.clone(),
+        alert.revision,
+        AlertEndReason::Activated
+    )));
 }
 
 const AT: &str = r#"at {"code":0,"data":{"items":[{"id":9007199254740993,"at_time":1700000060,"user":{"nickname":"小林"},"item":{"source_content":"@晚风 彩蛋在哪？"}}]}}"#;
@@ -328,6 +357,9 @@ fn empty_category_collapses_and_only_opened_messages_change_activity() {
     );
     let initial = lists(&host, &[]);
     assert!(!inbox(&initial).active);
+    let pill = compact(&inbox(&initial).views, None);
+    assert_eq!(pill.primitives.len(), 1);
+    assert!(photo(&pill, 180));
     click(&host, &snapshot(&initial, "暂无未读消息"), "at");
     let empty = step(&host, "absent unread");
     let card = &inbox(&empty).views.expanded;
@@ -356,7 +388,9 @@ fn empty_category_collapses_and_only_opened_messages_change_activity() {
         .unwrap();
     assert_eq!(back.rect.x, 20.);
     click(&host, &rows, "row:at:9007199254740993:1700000060");
-    let detail = snapshot(&step(&host, "absent unread"), "打开 B 站");
+    let opened = step(&host, "absent unread");
+    let detail = snapshot(&opened, "@晚风 彩蛋在哪？");
+    assert!(inbox(&opened).views.expanded.trailing.is_none());
     click(&host, &detail, "back");
     let rows = snapshot(&step(&host, "absent unread"), "1 条未读消息");
     assert!(has(&rows, "•  小海"));
@@ -378,7 +412,13 @@ fn details_drive_local_unread_even_when_official_counts_do_not_change() {
     let initial = lists(&host, &[]);
     assert!(!initial.iter().any(|c| matches!(c, HostCommand::Alert(_))));
     assert!(inbox(&initial).active);
-    snapshot(&initial, "6 条未读消息");
+    let home = snapshot(&initial, "6 条未读消息");
+    click(&host, &home, "at");
+    let empty = snapshot(&step(&host, "absent unread"), "2 条未读消息");
+    follow(&host, &empty, "@我的");
+    let empty = snapshot(&step(&host, "opened at"), "2 条未读消息");
+    click(&host, &empty, "back");
+    snapshot(&step(&host, "absent unread"), "6 条未读消息");
     let poll = |details: &[&str]| {
         step(&host, "tick 60");
         lists(&host, details)
@@ -393,6 +433,7 @@ fn details_drive_local_unread_even_when_official_counts_do_not_change() {
         a.revision,
         AlertEndReason::Timeout
     )));
+    assert!(step(&host, "opened").is_empty());
     assert!(poll(&[AT]).is_empty());
     click(&host, &full, "at");
     let rows = snapshot(&step(&host, "absent unread"), "@晚风 彩蛋在哪？");
@@ -409,9 +450,9 @@ fn details_drive_local_unread_even_when_official_counts_do_not_change() {
         &view,
         "read:34:1700000070",
     );
-    snapshot(&step(&host, "absent unread"), "6 条未读消息");
+    snapshot(&step(&host, "opened"), "6 条未读消息");
     let commands = poll(&[AT, REPLY, LIKE]);
-    let (a, _) = alert(&commands, "like");
+    let (a, view) = alert(&commands, "like");
     assert!(matches!(
         host.plugins()[0].policy.channels["like"],
         ChannelPolicy::Alert {
@@ -421,10 +462,11 @@ fn details_drive_local_unread_even_when_official_counts_do_not_change() {
     ));
     let compact = compact(&a.views, None);
     assert!(has(&compact, "年糕") && has(&compact, "赞了「晚风随拍」"));
+    assert!(photo(&compact, 180) && photo(&view, 180));
     let commands = poll(&[AT, REPLY, LIKE, SYSTEM]);
     let (a, view) = alert(&commands, "sys_msg");
     assert!(has(&view, "审核通过") && has(&view, "投稿成功"));
-    press(&host, Owner::Alert(a.id.clone()), &view, "open:78");
+    activate(&host, a);
     snapshot(&step(&host, "opened sys_msg"), "7 条未读消息");
     // 时间相同且相邻 ID 超过双精度的精确范围；不能误判重复或重新累计旧记录。
     let at = AT.replace("0993", "0992").replace("小林", "海盐");
@@ -446,6 +488,85 @@ fn photo(layout: &Layout, side: u32) -> bool {
         .primitives
         .iter()
         .any(|p| matches!(&p.paint, Paint::Image(image, _) if image.natural == (side, side)))
+}
+
+#[test]
+fn like_avatars_update_in_place_and_keep_the_first_three_in_history() {
+    let f = signed_in();
+    let mut host = f.start();
+    step(&host, NAV);
+    step(&host, FEED);
+    step(&host, DM);
+    lists(&host, &[]);
+    step(&host, "tick 60");
+    let single = LIKE.replace(
+        r#""nickname""#,
+        r#""mid":1,"avatar":"//i0.hdslb.com/bfs/face/one.jpg","nickname""#,
+    );
+    alert(&lists(&host, &[&single]), "like");
+    step(&host, "absent cards");
+    let loaded = step(&host, "one.jpg@128w_128h_1c.jpg png");
+    let (a, view) = alert(&loaded, "like");
+    assert!(photo(&compact(&a.views, None), 1) && photo(&view, 1));
+
+    // 同一作品的新一批赞复用首人的图片。第二人从名片补齐，第四人不应下载。
+    step(&host, "tick 60");
+    let group = single.replace("1700000080", "1700000100").replace(
+        r#"}],"item""#,
+        r#"},{"mid":2,"avatar":"//example.invalid/untrusted.jpg"},
+            {"mid":3,"face":"http://i1.hdslb.com/bfs/face/three.jpg"},
+            {"mid":4,"avatar":"//i2.hdslb.com/bfs/face/four.jpg"}],"counts":8,"item""#,
+    );
+    lists(&host, &[&group]);
+    let added = step(
+        &host,
+        r#"cards {"code":0,"data":{"2":{"name":"小南","face":"//i2.hdslb.com/bfs/face/two.jpg"}}}"#,
+    );
+    let faces = |view: &Layout| {
+        view.primitives
+            .iter()
+            .filter_map(|p| match &p.paint {
+                Paint::Image(image, _) => Some(image.natural.0),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (a, view) = alert(&added, "like");
+    assert!(has(&view, "年糕等 8 人"));
+    assert_eq!(faces(&compact(&a.views, None)), [1, 180, 180]);
+    let third = step(&host, "three.jpg@128w_128h_1c.jpg png");
+    assert_eq!(faces(&alert(&third, "like").1), [1, 180, 1]);
+    let loaded = step(&host, "two.jpg@128w_128h_1c.jpg png");
+    let (a, view) = alert(&loaded, "like");
+    assert_eq!(faces(&compact(&a.views, None)), [1, 1, 1]);
+    assert_eq!(faces(&view), [1, 1, 1]);
+    step(&host, "absent four.jpg@128w_128h_1c.jpg");
+    snapshot(&loaded, "8 条未读消息");
+    activate(&host, a);
+    let home = snapshot(
+        &step(&host, "opened https://message.bilibili.com/#/love/56"),
+        "无法打开浏览器",
+    );
+    click(&host, &home, "like");
+    let rows = snapshot(&step(&host, "absent cards"), "年糕等 8 人");
+    assert_eq!(faces(&rows), [1, 1, 1, 1]);
+    click(&host, &rows, "row:like:56:1700000100");
+    let detail = snapshot(&step(&host, "absent cards"), "晚风随拍");
+    assert_eq!(faces(&detail), [1, 1, 1]);
+
+    relogin(&mut host);
+    step(&host, NAV);
+    step(&host, FEED);
+    step(&host, DM);
+    let restored = lists(&host, &[]);
+    click(
+        &host,
+        &snapshot(&restored, "年糕等 8 人"),
+        "row:like:56:1700000100",
+    );
+    let detail = snapshot(&step(&host, "absent cards"), "晚风随拍");
+    assert_eq!(faces(&detail), [180, 180, 180]);
+    assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
 }
 
 #[test]
@@ -475,12 +596,7 @@ fn sender_photos_vip_and_links_recover_without_losing_a_delayed_dm() {
     let updated = step(&host, "b.jpg@128w_128h_1c.jpg png");
     let (a, view) = alert(&updated, "at");
     assert!(photo(&view, 1) && has(&view, "小林"));
-    press(
-        &host,
-        Owner::Alert(a.id.clone()),
-        &view,
-        "open:9007199254740993:85",
-    );
+    activate(&host, a);
     snapshot(
         &step(&host, "opened https://www.bilibili.com/video/BV123#reply85"),
         "6 条未读消息",
@@ -518,9 +634,9 @@ fn sender_photos_vip_and_links_recover_without_losing_a_delayed_dm() {
     click(&host, &home, "whisper");
     let rows = snapshot(&step(&host, "absent unread"), "[图片]");
     click(&host, &rows, "row:whisper:123:9007199254740994");
-    let dm = snapshot(&step(&host, "absent unread"), "进入会话");
+    let dm = snapshot(&step(&host, "absent unread"), "[图片]");
     assert!(photo(&dm, 1) && has(&dm, "海盐"));
-    click(&host, &dm, "web:whisper:123:9007199254740994");
+    follow(&host, &dm, "[图片]");
     step(
         &host,
         "opened https://message.bilibili.com/#/whisper/mid123",
@@ -618,7 +734,7 @@ fn system_dm_uses_session_profile_and_repairs_saved_rows_without_replaying() {
     let rows = snapshot(&step(&host, "absent cards"), "新活动");
     click(&host, &rows, "row:whisper:123:9007199254740994");
     let detail = snapshot(&step(&host, "absent cards"), "社区中心");
-    assert!(photo(&detail, 1) && has(&detail, "进入会话"));
+    assert!(photo(&detail, 1) && has(&detail, "新活动"));
     assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
 }
 
@@ -655,7 +771,7 @@ fn reply_photo_recovers_and_survives_relogin_with_quote_and_comment_link() {
     click(&host, &restored, "row:reply:34:85");
     let detail = snapshot(&step(&host, "absent unread"), "在片尾\n原文：求时间点");
     assert!(has(&detail, "大会员") && has(&detail, "南风") && photo(&detail, 1));
-    click(&host, &detail, "web:reply:34:85");
+    follow(&host, &detail, "南风");
     step(&host, "opened https://www.bilibili.com/video/BV123#reply85");
     assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
 }
@@ -843,7 +959,7 @@ fn startup_backfill_does_not_repeat_overflow_or_discard_early_reads() {
 // 连续向下再向上翻完 100 条历史，跨过宿主单次可排的八页时也不能跳页、漏行或消耗未读。
 fn scroll_history(host: &PluginHost) {
     use island_core::{
-        Stage,
+        DockPosition, Stage,
         geometry::Viewport,
         stage::{Gesture, Input},
         view::Rect,
@@ -860,6 +976,7 @@ fn scroll_history(host: &PluginHost) {
         Monospace,
     );
     let mut now = Duration::ZERO;
+    stage.handle(Input::DockPosition(DockPosition::LeftCenter), now);
     stage.handle(
         Input::Configure("bilibili".into(), host.plugins()[0].policy.clone()),
         now,
@@ -875,6 +992,9 @@ fn scroll_history(host: &PluginHost) {
     };
     settle(&mut stage, &mut now);
     let dock = stage.frame().blobs[0].contour.center;
+    stage.handle(Input::Move(dock), now);
+    settle(&mut stage, &mut now);
+    assert!(stage.reading_owner().is_none(), "竖排悬停不应重复弹出头像");
     stage.handle(Input::Down(dock, Gesture::Left), now);
     stage.handle(Input::Up(dock), now);
     settle(&mut stage, &mut now);
@@ -976,6 +1096,8 @@ fn recent_inbox_keeps_delayed_and_long_messages_separate_from_the_baseline() {
         panic!("长消息应使用连续滚动正文")
     };
     assert!(content.starts_with("@晚风 中文🌊") && content.ends_with('…'));
+    follow(&host, &detail, "新消息");
+    step(&host, "opened at");
     click(&host, &detail, "back");
     let home = snapshot(&step(&host, "absent unread"), "6 条未读消息");
     click(&host, &home, "at");
@@ -1011,21 +1133,27 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
     let [HostCommand::Upsert(activity)] = first.as_slice() else {
         panic!("首次未读不弹窗")
     };
-    let compact = compact(&activity.views, None);
-    assert!(has(&compact, "6"));
-    assert!(
-        compact
-            .primitives
-            .iter()
-            .any(|p| matches!(p.paint, Paint::Image(..)))
-    );
+    for view in [
+        compact(&activity.views, None),
+        layout::minimal(&activity.views, None, &Monospace),
+    ] {
+        let [avatar, dot] = view.primitives.as_slice() else {
+            panic!("收起时只应显示头像和未读红点")
+        };
+        assert!(photo(&view, 1));
+        assert!(matches!(dot.paint, Paint::Progress(p) if p.color == Some(Color::rgb(0xDC2434))));
+        assert_eq!(dot.id, NodeId::Stable(Identity::Key("counter".into())));
+        assert_eq!(dot.rect.right(), avatar.rect.right());
+        assert_eq!(dot.rect.y, avatar.rect.y);
+    }
     let full = snapshot(&first, "6 条未读消息");
+    assert!(!compact(&activity.views, Some(&full)).has_elements());
     assert!(has(&full, "已签到"));
     click(&host, &full, "like");
     let rows = snapshot(&step(&host, "absent unread"), "晚风随拍");
     click(&host, &rows, "row:like:56:1700000080");
-    let like = snapshot(&step(&host, "absent unread"), "查看原文");
-    click(&host, &like, "web:like:56:1700000080");
+    let like = snapshot(&step(&host, "absent unread"), "年糕");
+    follow(&host, &like, "晚风随拍");
     snapshot(
         &step(&host, "opened https://message.bilibili.com/#/love/56"),
         "无法打开浏览器",
@@ -1056,12 +1184,7 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
     let (a, view) = alert(&more, "whisper");
     assert_eq!(a.views.expanded.size, ExpandedSize::M);
     assert!(has(&view, "海盐") && has(&view, "周六看展吗？"));
-    press(
-        &host,
-        Owner::Alert(a.id.clone()),
-        &view,
-        "open:123:9007199254740997",
-    );
+    activate(&host, a);
     snapshot(
         &step(
             &host,

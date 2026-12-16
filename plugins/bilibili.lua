@@ -3,7 +3,7 @@
 @id          bilibili
 @name        哔哩哔哩
 @description 扫码登录 B 站，查看未读消息和详情，支持每日签到
-@version     0.1.8
+@version     0.1.9
 @author      NodeLane
 @api         1
 @min_host    0.4.4
@@ -23,7 +23,7 @@ auto_sign = { type = "toggle", label = "每日自动签到", default = false, de
 ==Channels==
 inbox = { kind = "activity", label = "头像与未读消息", resident = "always" }
 at = { kind = "alert", label = "@我的", level = "banner" }
-whisper = { kind = "alert", label = "新私信", level = "banner", description = "显示发件人和私信内容，点箭头进入会话。" }
+whisper = { kind = "alert", label = "新私信", level = "banner", description = "显示发件人和私信内容，点提醒进入会话。" }
 reply = { kind = "alert", label = "回复我的", level = "banner" }
 like = { kind = "alert", label = "收到的赞", level = "peek" }
 sys_msg = { kind = "alert", label = "系统通知", level = "banner" }
@@ -44,17 +44,18 @@ local cfg, jobs, s = island.settings, {}, { counts = {} }
 local slot, token, act, alert, tick, page, notice, scan
 local refresh, sign, publish, sync, load_portraits
 
-local function avatar(bytes, size, key)
-    return ui.image({ bytes = bytes }, { key = key, size = size, corner = size / 2, fit = "cover" })
+local function avatar(bytes, size)
+    return ui.image({ bytes = bytes }, { size = size, corner = size / 2, fit = "cover" })
 end
 
 local function portrait(bytes)
-    return { large = avatar(bytes, 56), thumb = avatar(bytes, 30), small = avatar(bytes, 20) }
+    -- 列表缩略图兼作解码校验，提醒和叠放头像按需复用图源。
+    return { bytes = bytes, thumb = avatar(bytes, 30) }
 end
 
 local noface = bili.noface()
 local empty = portrait(noface)
-local small, large = avatar(noface, 22, "avatar"), avatar(noface, 56, "avatar")
+local small, large = avatar(noface, 22), avatar(noface, 56)
 
 local function image_url(face)
     -- 只加载 B 站图片域；协议相对地址和旧 HTTP 地址均强制使用 HTTPS。
@@ -67,10 +68,19 @@ local function image_url(face)
     end
 end
 
-local function sender(state, key, row)
-    if row and (key == "at" or key == "whisper" or key == "reply") then
-        return state.faces and state.faces[row.face] or empty
+local function senders(row)
+    return row.likers or { row }
+end
+
+local function sender(state, key, row, size)
+    if key == "sys_msg" then return end
+    local people, images = senders(row), {}
+    for i, user in ipairs(people) do
+        local photo = state.faces and state.faces[user.face] or empty
+        if #people == 1 then return size == 30 and photo.thumb or avatar(photo.bytes, size) end
+        images[i] = { src = { bytes = photo.bytes } }
     end
+    return ui.avatar_group(images, { key = "likers:" .. row.id, size = size, limit = 3, shrink = false })
 end
 
 local function username(name, vip, key, mini)
@@ -81,11 +91,10 @@ local function username(name, vip, key, mini)
     return ui.hstack { spacing = 6, title, tag }
 end
 
-local function badge(n, key)
+local function badge(n)
     local w = n < 10 and 19 or n < 100 and 25 or 33
-    -- 整枚角标随摘要迁移；用于点选首显页的 Key 要落在实际绘制的底色上。
-    return ui.zstack { key = key, frame = { w = w, h = 19 },
-        ui.progress(1, { key = key and "counter", color = red, frame = { w = w, h = 19 } }),
+    return ui.zstack { frame = { w = w, h = 19 },
+        ui.progress(1, { color = red, frame = { w = w, h = 19 } }),
         ui.text(n > 99 and "99+" or tostring(n), { style = "caption", color = "#FFFFFF", transition = "numeric" }),
     }
 end
@@ -93,6 +102,14 @@ end
 local function dismiss()
     if alert then alert:dismiss(); alert = nil end
     s.fresh = nil
+end
+
+-- 沿用 v1 的头像列。白名单路径不含逗号，空位保留点赞者顺序。
+local function saved_face(row)
+    if not row.likers then return row.face or "" end
+    local faces = {}
+    for i, user in ipairs(row.likers) do faces[i] = image_url(user.face) and user.face or "" end
+    return table.concat(faces, ",")
 end
 
 -- 本机记录和启动前未取得详情的余量分开存。只序列化清洗过的字段，绝不执行存档内容。
@@ -104,7 +121,7 @@ local function save_history()
         lines[#lines + 1] = table.concat({ item[1], box.extra, box.saved or 0 }, "\t")
         for _, r in ipairs(box) do
             lines[#lines + 1] = table.concat({ r.id, r.unread and 1 or 0, r.time, r.mid or "",
-                r.author, r.text, r.quote, r.target or "", r.face or "", r.vip or 0 }, "\t")
+                r.author, r.text, r.quote, r.target or "", saved_face(r), r.vip or 0 }, "\t")
         end
     end
     s.unsaved = not bili.archive(s.uid, table.concat(lines, "\n"))
@@ -127,9 +144,17 @@ local function load_history(uid)
             local id, flag, time, mid, author, text, quote, target, face, vip = line:match(
                 "^([%d:]+)\t([01])\t([^\t]*)\t(%d*)\t([^\t]+)\t([^\t]+)\t([^\t]*)\t([^\t]*)\t([^\t]*)\t([01])$")
             if not box or not id or #box >= 100 then s.damaged = true; return end
-            box[#box + 1] = { id = id, unread = flag == "1", time = time,
+            local row = { id = id, unread = flag == "1", time = time,
                 mid = mid ~= "" and mid or nil, author = author, text = text, quote = quote,
-                target = target ~= "" and target or nil, face = face ~= "" and face or nil, vip = tonumber(vip) }
+                target = target ~= "" and target or nil, vip = tonumber(vip) }
+            if box == s.boxes.like and face ~= "" then
+                row.likers = {}
+                for url in (face .. ","):gmatch("([^,]*),") do
+                    if #row.likers == 3 then s.damaged = true; return end
+                    row.likers[#row.likers + 1] = { face = url ~= "" and url or nil }
+                end
+            elseif face ~= "" then row.face = face end
+            box[#box + 1] = row
         end
     end
 end
@@ -224,25 +249,33 @@ local function back(focus)
     }
 end
 
+-- 直接点内容跳转，透明底保留整行命中区和键盘操作。
+local function link(content, id, item, row)
+    return ui.button(ui.vstack { align = "start", frame = { w = "fill" }, content },
+        function() open(item[1], row) end, { key = id, frame = { w = "fill" }, accent = "#FFFFFF00",
+            accessible_name = "在哔哩哔哩查看" .. item[2] .. (row and "，" .. row.author or "") })
+end
+
 local function detail(state)
     local item, row = state.current.item, state.current.row
-    local key, label, _, color = unpack(item)
+    local key, label = unpack(item)
     local id = key .. ":" .. row.id
     local body = row.text
     if row.quote ~= "" then body = body .. "\n原文：" .. row.quote end
-    local photo = sender(state, key, row)
+    local photo = sender(state, key, row, 30)
     local header = ui.vstack { align = "start", spacing = 2,
         username(row.author, row.vip, "title"),
         ui.text(state.open_failed and "无法打开浏览器" or label .. " · " .. stamp(row), { style = "subtitle", color = muted }),
     }
-    local action = row.target and (key == "whisper" and "进入会话" or "查看原文") or "打开 B 站"
+    if photo then header = ui.hstack { spacing = 8, photo, header } end
+    -- 滚动正文必须独占底栏。两行内的短消息可点正文，有引用时为换行预留一行。
+    local short = #body:gsub("[\128-\191]", "") <= (row.quote == "" and 40 or 20)
+    local bottom = short and link(ui.text(body, { style = "subtitle", color = "#FFFFFF", lines = 2 }),
+        "body:" .. id, item, row) or ui.scroll_text(body, { key = "body:" .. id, style = "subtitle", color = "#FFFFFF" })
     -- 按每行约 44 个半角字符估算两行、五行的档位，实际折行和滚动交给宿主。
     local width = #body:gsub("[\194-\244][\128-\191]+", "  ")
     return { size = width <= 88 and "m" or width <= 220 and "l" or "xl", leading = back(state.focus),
-        center = photo and ui.hstack { spacing = 8, photo.thumb, header } or header,
-        trailing = ui.button(ui.text(action, { color = color }), function() open(key, row) end,
-            { key = "web:" .. id, accent = color, frame = { w = 86, h = 36 } }),
-        bottom = ui.scroll_text(body, { key = "body:" .. id, style = "subtitle", color = "#FFFFFF" }) }
+        center = link(header, "web:" .. id, item, row), bottom = bottom }
 end
 
 local function recent_first(a, b) return newer(a.row, b.row) end
@@ -253,10 +286,9 @@ local function message_list(state, entries, first, in_alert)
     for i = first, math.min(first + 1, #entries) do
         local entry = entries[i]
         local item, row = entry.item, entry.row
-        local photo = sender(state, item[1], row)
         local title = (not in_alert and row.unread and "•  " or "") .. row.author
         local content = ui.hstack { spacing = 8, padding = { x = 8 }, frame = { w = "fill" },
-            photo and photo.thumb or glyph(item, 18),
+            sender(state, item[1], row, 30) or glyph(item, 18),
             ui.vstack { align = "start", spacing = 1, frame = { w = "fill" },
                 username(title, row.vip, nil, true), ui.text(row.text, { style = "caption", color = muted }) },
             ui.text(item[2], { style = "caption", color = item[4], shrink = false }),
@@ -304,7 +336,7 @@ local function scroll_category(_, key)
 end
 
 local function message_pages(state, home)
-    local pages = home and { key = "inbox", open_from = { counter = "recent:1", summary = "recent:1" }, home }
+    local pages = home and { key = "inbox", open_from = { counter = "recent:1" }, home }
         or { key = "list:" .. state.focus[1], on_change = scroll_category }
     for i = 1, #state.rows, 2 do pages[#pages + 1] = message_list(state, state.rows, i, false) end
     return #pages > 1 and ui.pager(pages) or pages[1]
@@ -325,11 +357,11 @@ local function overview(state, total)
         { key = "refresh", accessible_name = "刷新消息", loading = state.syncing })
     if item then
         local bottom = message_pages(state)
-        -- 只有未读数、没有正文时仍可直达站内分类。
-        local web = not bottom and state.boxes[key].extra > 0 and ui.button(ui.symbol("Globe", { size = 16 }),
-            function() open(key) end, { key = "web:" .. key, accessible_name = "打开 B 站" .. item[2] })
-        return { size = bottom and "l" or "s", leading = back(), center = p.titles(item[2], summary),
-            trailing = ui.hstack { spacing = 8, web or reload,
+        local title = p.titles(item[2], summary)
+        -- 只有未读数、没有正文时，点标题直达站内分类。
+        if not bottom and state.boxes[key].extra > 0 then title = link(title, "web:" .. key, item) end
+        return { size = bottom and "l" or "s", leading = back(), center = title,
+            trailing = ui.hstack { spacing = 8, reload,
                 ui.button(ui.symbol("Check", { size = 16 }), function() read(key); publish() end,
                     { key = "read:" .. key, disabled = unread == 0, accessible_name = item[2] .. "全部已读" }) },
             bottom = bottom }
@@ -351,7 +383,7 @@ local function overview(state, total)
     local mark = state.signed and ui.text("已签到", { style = "subtitle", color = "#53DDB2" })
         or ui.button(ui.text("签到", { color = pink }), sign, { key = "sign", frame = { w = 44, h = 36 },
             accessible_name = "今日签到", loading = state.signing, accent = pink })
-    return { size = "l", leading = state.large or large,
+    return { size = "l", leading = ui.zstack { key = "avatar", state.large or large },
         center = ui.vstack { align = "start", spacing = 3,
             username(state.name or "哔哩哔哩", state.vip, "name"),
             ui.text(summary, { key = "summary", style = "subtitle", color = muted }),
@@ -362,17 +394,19 @@ local function overview(state, total)
 end
 
 local function inbox(state)
-    local face, total = state.small or small, 0
+    local total = 0
     for _, n in pairs(state.counts) do total = total + n end
+    -- 展开时头像与红点一起迁入卡片，点红点仍可直达最近消息。
+    local icon = ui.zstack { key = "avatar", align = "end", frame = { w = "fit", h = 22 },
+        state.small or small,
+        total > 0 and ui.vstack {
+            ui.progress(1, { key = "counter", color = red, frame = { w = 8, h = 8 } }), ui.spacer(),
+        } or nil,
+    }
     return {
         active = total > 0,
-        compact = { leading = ui.hstack { spacing = 6, face, ui.text("哔哩哔哩", { key = "name", color = pink }) },
-            trailing = total > 0 and badge(total, "summary") or ui.symbol(state.sync_issue and "Warning" or "Mail",
-                { key = "summary", size = 16, color = muted }) },
-        minimal = ui.zstack { align = "end", face, total > 0 and ui.canvas(9, 9, function(g)
-            g:rect(0, 0, 9, 9, { color = "#000000", corner = 4.5 })
-            g:rect(1, 1, 7, 7, { color = red, corner = 3.5 })
-        end) or nil },
+        -- 竖排已显示全部内容，避免回退到 Minimal 后悬停再弹出同一头像。
+        compact = { leading = icon, vertical = icon }, minimal = icon,
         expanded = state.current and detail(state) or overview(state, total),
     }
 end
@@ -394,11 +428,13 @@ local function notification(state, fresh)
         } }
     end
     local item, row = fresh[1].item, fresh[1].row
-    local key, label, icon, color = unpack(item)
+    local key, _, icon, color = unpack(item)
     local leading, bottom, size
-    local photo = sender(state, key, row)
-    if photo then
-        leading = ui.zstack { align = "end", photo.large,
+    local photo = sender(state, key, row, 56)
+    if key == "like" then
+        leading = photo
+    elseif photo then
+        leading = ui.zstack { align = "end", photo,
             ui.vstack { ui.spacer(), ui.zstack {
                 ui.progress(1, { color = "#000000", frame = { w = 24, h = 24 } }),
                 ui.progress(1, { color = color, frame = { w = 20, h = 20 } }),
@@ -420,18 +456,14 @@ local function notification(state, fresh)
         size = "m"
         bottom = ui.text(row.text, { style = "subtitle", color = "#FFFFFF", lines = 2 })
     end
-    return { channel = key, accent = color, view = {
-        compact = { leading = ui.hstack { spacing = 6, photo and photo.small or glyph(item, 16), username(row.author, row.vip, nil, true) },
+    return { channel = key, accent = color, on_click = function() open(key, row) end, view = {
+        compact = { leading = ui.hstack { spacing = 6, sender(state, key, row, 20) or glyph(item, 16), username(row.author, row.vip, nil, true) },
             trailing = ui.text(key == "like" and ("赞了「" .. row.text .. "」") or row.text, { color = color }) },
         expanded = { size = size, leading = leading, bottom = bottom,
             center = ui.vstack { align = "start", spacing = 2,
                 username(row.author, row.vip, "title"), ui.text(sub, { style = "subtitle", color = muted }) },
-            trailing = ui.hstack { spacing = 8,
-                ui.button(ui.symbol("Check", { size = 16 }), function() read(key, row); publish() end,
-                    { key = "read:" .. row.id, accessible_name = "标为已读" }),
-                ui.button(ui.symbol("ChevronRight", { color = color, size = 16 }), function() open(key, row) end,
-                    { key = "open:" .. row.id, accent = color, accessible_name = "打开" .. label }),
-            } },
+            trailing = ui.button(ui.symbol("Check", { size = 16 }), function() read(key, row); publish() end,
+                { key = "read:" .. row.id, accessible_name = "标为已读" }) },
     } }
 end
 
@@ -441,7 +473,7 @@ island.preview(function(r)
         at = { "栗子同学", "@晚风放映室 快看，最后一帧有彩蛋！" },
         whisper = { "海盐汽水", "周六去看展吗？我抢到下午两点的票了。" },
         reply = { "南风过境", "在 03:24，镜头转到海边那一段。", "求问片尾的背景音乐从哪里开始？" },
-        like = { "小林", "夏日随拍" },
+        like = { "小林等 5 人", "夏日随拍" },
         sys_msg = { "稿件审核通过", "你投稿的《城市散步日记》已经通过审核，可以在创作中心查看。" },
     }
     local fresh = {}
@@ -449,6 +481,7 @@ island.preview(function(r)
         if r.channel == item[1] or (r.channel == "new" and i <= 3) or r.channel == "inbox" then
             local v = examples[item[1]]
             local row = { id = tostring(i), author = v[1], unread = true, vip = i == 1 and 1 or 0,
+                likers = item[1] == "like" and { {}, {}, {} } or nil,
                 target = i == 2 and "https://message.bilibili.com/#/whisper" or nil,
                 text = v[2], quote = v[3] or "", time = tostring(os.time() - i * 60) }
             fresh[#fresh + 1] = { item = item, n = 1, row = row }
@@ -528,15 +561,19 @@ end
 -- 仅缓存列表、当前详情和活动提醒用到的头像。正文先显示，图片到达后原位更新。
 function load_portraits()
     local wanted = {}
-    local function want(row)
-        if row and row.face then wanted[row.face] = true end
+    -- 值区分仅列表使用的头像和当前提醒也用到的头像；回包时以最新视图为准。
+    local function want(row, in_alert)
+        for _, user in ipairs(senders(row)) do
+            if user.face then wanted[user.face] = in_alert or false end
+        end
     end
     if s.current then want(s.current.row) end
     for _, entry in ipairs(s.rows) do want(entry.row) end
     if s.fresh then
-        for i = 1, math.min(2, #s.fresh) do want(s.fresh[i].row) end
+        for i = 1, math.min(2, #s.fresh) do want(s.fresh[i].row, true) end
     end
-    for face in pairs(s.faces) do if not wanted[face] then s.faces[face] = nil end end
+    s.wanted = wanted
+    for face in pairs(s.faces) do if wanted[face] == nil then s.faces[face] = nil end end
     for face in pairs(wanted) do
         local url, id = image_url(face), "portrait:" .. face
         if url and s.faces[face] == nil and not jobs[id] and (s.loading or 0) < 2 then
@@ -550,9 +587,8 @@ function load_portraits()
                 end
                 if s.faces[face] then
                     -- 无关的头像不刷新提醒，避免重置点赞胶囊的停留时间。
-                    local fresh = s.fresh
-                    if alert and fresh and (fresh[1].row.face == face or fresh[2] and fresh[2].row.face == face) then
-                        alert:update { view = notification(s, fresh).view }
+                    if alert and s.fresh and s.wanted[face] then
+                        alert:update { view = notification(s, s.fresh).view }
                     end
                     publish()
                 else load_portraits() end
@@ -566,9 +602,9 @@ local function load_face()
     if not path or path == s.face or jobs.avatar then return end
     request("avatar", path, function(bytes)
         if not bytes or #bytes > 512 * 1024 then return end
-        local ok, image = pcall(avatar, bytes, 56, "avatar")
+        local ok, image = pcall(avatar, bytes, 56)
         if ok then
-            s.face, s.large, s.small = path, image, avatar(bytes, 22, "avatar")
+            s.face, s.large, s.small = path, image, avatar(bytes, 22)
             publish()
         end
     end)
@@ -701,6 +737,15 @@ local function merge(item, rows, fresh)
             local history = initial and (pos <= base or box.unknown) or backfill
             if old then
                 -- 补齐后到的名片，不改变原来的已读状态。
+                if row.likers then
+                    old.likers = old.likers or {}
+                    for i, user in ipairs(row.likers) do
+                        local prior = old.likers[i]
+                        if not prior or (image_url(user.face) and user.face ~= prior.face) then
+                            old.likers[i], changed = user, true
+                        end
+                    end
+                end
                 local face, vip = image_url(row.face) and row.face or old.face, row.vip or old.vip
                 if face ~= old.face or vip ~= old.vip or (row.mid and not old.mid) then
                     old.mid, old.face, old.vip = row.mid or old.mid, face, vip
@@ -815,15 +860,19 @@ end
 -- 普通用户共用名片查询。系统会话的对端 ID 不代表同号用户，不能混用昵称、头像和会员状态。
 local function profiles(results, accounts, done)
     local ids, waiting = {}, {}
-    for _, key in ipairs({ "whisper", "at", "reply" }) do
+    for _, key in ipairs({ "whisper", "at", "reply", "like" }) do
         local box = s.boxes[key]
         for _, row in ipairs(results[key] or {}) do
-            local mid = row.mid
-            if mid and not (key == "whisper" and accounts[mid])
-                and (not image_url(row.face) or row.vip == nil) and not (box.head and box.head[row.id])
+            if not (box.head and box.head[row.id])
                 and (box.seen or box.unknown or (s.base[key] or 0) > 0 or timestamp(row) >= box.since) then
-                if not waiting[mid] and #ids < 100 then ids[#ids + 1], waiting[mid] = mid, {} end
-                if waiting[mid] then table.insert(waiting[mid], row) end
+                for _, user in ipairs(senders(row)) do
+                    local mid = user.mid
+                    if mid and not (key == "whisper" and accounts[mid])
+                        and (not image_url(user.face) or (key ~= "like" and user.vip == nil)) then
+                        if not waiting[mid] and #ids < 100 then ids[#ids + 1], waiting[mid] = mid, {} end
+                        if waiting[mid] then table.insert(waiting[mid], user) end
+                    end
+                end
             end
         end
     end
