@@ -50,6 +50,9 @@ try {
         [void][IO.Directory]::CreateDirectory("$dir\$id.store")
         Copy-Item -LiteralPath "plugins\$id.lua" -Destination "$dir\init.lua"
         Copy-Item -LiteralPath "plugins\$id.store\icon.png" -Destination "$dir\$id.store"
+        if ($id -eq 'qq') {
+            Copy-Item -LiteralPath "plugins\qq.store\mail.png" -Destination "$dir\qq.store"
+        }
         Copy-Item -LiteralPath "plugins\$id.store" -Destination "$dir.store" -Recurse
         foreach ($name in $modules[$id]) {
             [void][IO.Directory]::CreateDirectory("$dir\island")

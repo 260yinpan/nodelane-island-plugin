@@ -1,6 +1,6 @@
 # 发行插件
 
-每个 `plugins/<id>.lua` 在包内成为 `init.lua`。下表列出相对该入口的 DLL 路径。开发时按同样的结构[装配调试目录](../modules/index.md)。
+每个 `plugins/<id>.lua` 在包内成为 `init.lua`。下表列出相对该入口的随包文件路径。开发时按同样的结构[装配调试目录](../modules/index.md)。
 
 | 插件 ID | 随包文件 | 可参考的行为 |
 | --- | --- | --- |
@@ -12,7 +12,7 @@
 | [`nodeseek`](nodeseek.md) | `island/json.dll`、`island/nodeseek.dll` | 在专属窗口登录后通过 libcurl 每日签到，查看鸡腿、等级、提及、回复、私信和系统通知，按板块和标题关键词监控新帖 |
 | `resources` | `island/resources.dll` | 宿主 0.4.2 起。CPU、GPU、内存和磁盘可独立开关，选中的圆环越少，Compact 越窄 |
 | `privacy` | 无 | 用 FFI 聚合传感器来源。隐藏应用名的设置也适用于预览 |
-| [`qq`](qq.md) | 无 | 默认接收好友、群、频道、新邮件和运营活动五类 QQ 系统通知，显示通知头像，点击整条提醒打开对应目标 |
+| [`qq`](qq.md) | `qq.store/mail.png` | 默认接收好友、群、频道、新邮件和运营活动五类 QQ 系统通知。新邮件用邮箱图标；点带红点的企鹅可查看积压消息 |
 | `timer` | 无 | 宿主 0.4.2 起。用 FFI 计时。「倒计时」渠道默认为「始终」；设为「按需」后，计时中自动显示，暂停、复位或结束后恢复按需唤出。到期后可选「再来一次」或关闭 |
 | [`translate`](translate.md) | `island/clipboard.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll` | 选中文字后点「译」，网页表格中也可只选单词的一部分。支持免密钥的 Google 网页翻译或 DeepL 官方 API，长译文可滚动阅读并复制全文 |
 | [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或手动选城；可选 Open-Meteo 或 StoneLeaves（可填 Key），查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |

@@ -1,18 +1,18 @@
 //! 真实插件线程与模块。登录、网络及账号切换只回放隔离样例。
 #[path = "common/cdylib.rs"]
 mod cdylib;
+#[path = "common/inbox.rs"]
+mod inbox;
 #[path = "common/preview.rs"]
 mod preview;
 #[allow(dead_code, reason = "使用通用夹具和有界接收")]
 #[path = "runtime/support.rs"]
 mod support;
 
+use inbox::{AVATAR, activity as inbox_activity, click, compact, expanded, step};
 use island_core::{
-    activity::{
-        ActivityId, ActivitySnapshot, AlertEndReason, AlertSnapshot, ExpandedSize, HostCommand,
-    },
-    arbiter::Owner,
-    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint},
+    activity::{AlertEndReason, AlertSnapshot, ExpandedSize, HostCommand},
+    layout::{self, Identity, Layout, Monospace, NodeId, Paint},
     prefs::{ActionId, PrefsInput, PrefsNode, PrefsPage, SelectValue, SettingValue},
     stage::StageEvent,
     view::{Key, ViewKind},
@@ -26,7 +26,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, LazyLock},
 };
-use support::{Fixture, next};
+use support::Fixture;
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0},
     System::Threading::WaitForSingleObject,
@@ -79,11 +79,8 @@ fn install(native: bool) -> Fixture {
 
 fn files(settings: &str) -> Fixture {
     let f = install(false);
-    fs::write(
-        f.dir.join("plugins/island/nodeseek.lua"),
-        include_bytes!("fixtures/nodeseek.lua"),
-    )
-    .unwrap();
+    let mock = [AVATAR, include_str!("fixtures/nodeseek.lua")].concat();
+    fs::write(f.dir.join("plugins/island/nodeseek.lua"), mock).unwrap();
     fs::write(
         f.dir.join("config.toml"),
         format!("[plugins.nodeseek.settings]\n{settings}"),
@@ -92,38 +89,8 @@ fn files(settings: &str) -> Fixture {
     f
 }
 
-fn step(host: &PluginHost, input: &str) -> Vec<HostCommand> {
-    assert!(host.send(
-        "nodeseek",
-        PluginEvent::Custom {
-            name: "step".into(),
-            payload: Some(input.as_bytes().to_vec())
-        }
-    ));
-    let mut out = Vec::new();
-    loop {
-        match next(host) {
-            HostCommand::Upsert(s) if s.id.id.as_ref() == "receipt" => return out,
-            HostCommand::Alert(s) if s.id.plugin.as_ref() == "host" => panic!("回调失败：{input}"),
-            command => out.push(command),
-        }
-    }
-}
-
-fn inbox_activity(commands: &[HostCommand]) -> &ActivitySnapshot {
-    commands
-        .iter()
-        .rev()
-        .find_map(|cmd| match cmd {
-            HostCommand::Upsert(s) if s.id.id.as_ref() == "inbox" => Some(s.as_ref()),
-            _ => None,
-        })
-        .expect("未显示账号")
-}
-
 fn inbox(commands: &[HostCommand]) -> Layout {
-    let v = &inbox_activity(commands).views;
-    layout::expanded(v, v.expanded.size, 1280., &Monospace)
+    expanded(&inbox_activity(commands).views)
 }
 
 fn has(v: &Layout, text: &str) -> bool {
@@ -163,10 +130,7 @@ fn alert<'a>(cmds: &'a [HostCommand], kind: &str) -> &'a AlertSnapshot {
 
 fn check_sender(cmds: &[HostCommand], kind: &str, name: &str, expected: &[u8]) {
     let v = &alert(cmds, kind).views;
-    for view in [
-        layout::compact(v, 1280., CompactKind::Single, None, &Monospace),
-        layout::expanded(v, v.expanded.size, 1280., &Monospace),
-    ] {
+    for view in [compact(v, None), expanded(v)] {
         assert!(has(&view, name));
         assert!(view.buttons().next().is_none());
         assert_eq!(faces(&view), expected, "{kind}: {name}");
@@ -181,19 +145,6 @@ fn channels(commands: &[HostCommand]) -> Vec<&str> {
             _ => None,
         })
         .collect()
-}
-
-fn click(host: &PluginHost, view: &Layout, key: &str) {
-    let button = view
-        .buttons()
-        .find(|p| p.id == NodeId::Stable(Identity::Key(key.into())))
-        .unwrap();
-    assert!(host.route(StageEvent::Click {
-        owner: Owner::Activity(ActivityId::new("nodeseek", "inbox")),
-        node: button.id.clone(),
-        path: button.path.clone(),
-        toggle: None,
-    }));
 }
 
 fn configure(host: &mut PluginHost, names: &[&str], enabled: bool) {
@@ -276,13 +227,7 @@ fn old_unread_has_no_alert_and_new_comments_are_combined() {
     else {
         panic!("没有最近消息")
     };
-    let compact = layout::compact(
-        &activity.views,
-        1280.,
-        CompactKind::Single,
-        None,
-        &Monospace,
-    );
+    let compact = compact(&activity.views, None);
     let badge = Key::from("counter");
     assert!(
         compact
@@ -501,7 +446,7 @@ fn rss_rules_keep_keywords_with_their_boards_and_reset_on_a_board_change() {
         if expected {
             assert_eq!(channels(&cmds), ["posts"]);
             let a = alert(&cmds, "posts");
-            let v = layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
+            let v = expanded(&a.views);
             assert!(has(&v, title) && !has(&v, "共 2 条"));
             step(&host, &format!("post{id} 403"));
         } else {
@@ -563,12 +508,9 @@ fn keyword_posts_reuse_sender_avatars_and_only_the_opened_post_is_read() {
     check_sender(&filled, "posts", "小云", &[7]);
     assert_eq!(faces(&inbox(&filled)), [1, 7, 7]);
     let a = alert(&filled, "posts");
-    let expanded = layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
+    let expanded = expanded(&a.views);
     assert!(has(&expanded, "共 2 条") && has(&expanded, "5 分钟前"));
-    assert!(has(
-        &layout::compact(&a.views, 1280., CompactKind::Single, None, &Monospace),
-        "5 分钟前"
-    ));
+    assert!(has(&compact(&a.views, None), "5 分钟前"));
     assert!(host.route(StageEvent::AlertEnded(
         a.id.clone(),
         a.revision,
@@ -616,12 +558,7 @@ fn private_messages_respect_recipient_and_recover_after_failure() {
     );
     assert_eq!(channels(&cmds), ["at", "message", "system"]);
     let message = alert(&cmds, "message");
-    let v = layout::expanded(
-        &message.views,
-        message.views.expanded.size,
-        1280.,
-        &Monospace,
-    );
+    let v = expanded(&message.views);
     assert!(has(&v, "小鸟") && has(&v, "记得带伞") && has(&v, "2 小时前"));
     assert!(has(&inbox(&cmds), "3 条未读"));
     assert!(v.buttons().next().is_none());
@@ -1248,7 +1185,7 @@ fn disabling_messages_hides_a_private_preview_even_for_a_system_nickname() {
     let HostCommand::Alert(a) = &cmds[0] else {
         panic!()
     };
-    let layout = layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
+    let layout = expanded(&a.views);
     assert!(has(&layout, "打开 NodeSeek 查看系统消息"));
     assert!(!has(&layout, "不会显示的私信"));
     assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);

@@ -1,28 +1,28 @@
 //! 用真实插件、表单和解码 DLL 回放脱敏响应。隔离联网、时钟、浏览器、凭据和账号存档。
 #[path = "common/cdylib.rs"]
 mod cdylib;
+#[path = "common/inbox.rs"]
+mod inbox;
 #[path = "common/preview.rs"]
 mod preview;
 #[allow(dead_code, reason = "只使用插件夹具和有界接收")]
 #[path = "runtime/support.rs"]
 mod support;
 
+use inbox::{AVATAR, activity as inbox, click, compact, expanded, press, step};
 use island_core::{
     activity::{
-        ActivityId, ActivitySnapshot, AlertEndReason, AlertSnapshot, ChannelPolicy, ExpandedSize,
-        HostCommand, InterruptionLevel,
+        AlertEndReason, AlertSnapshot, ChannelPolicy, ExpandedSize, HostCommand, InterruptionLevel,
     },
     arbiter::Owner,
-    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint},
+    layout::{Identity, Layout, Monospace, NodeId, Paint},
     prefs::{ActionId, PrefsNode},
     stage::StageEvent,
     view::{Key, ViewKind},
 };
-use island_script::{
-    PluginEvent, PluginHost, PluginRouter, PrefsSession, PrefsUpdate, UnloadResult, discover,
-};
+use island_script::{PluginHost, PluginRouter, PrefsSession, PrefsUpdate, UnloadResult, discover};
 use std::{fs, os::windows::io::AsRawHandle, sync::mpsc};
-use support::{Fixture, next};
+use support::Fixture;
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0},
     System::Threading::WaitForSingleObject,
@@ -54,9 +54,6 @@ local function schedule(id, fn)
 end
 island.after = function(ms, fn) assert(ms == 2000); return schedule("wait", fn) end
 island.every = function(ms, fn) assert(ms == 60000); return schedule("tick", fn) end
-local png = string.char(137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,
-    31,21,196,137,0,0,0,13,73,68,65,84,120,156,99,248,207,192,240,31,0,5,0,1,
-    255,137,153,61,29,0,0,0,0,73,69,78,68,174,66,96,130)
 island.on("step", function(input)
     local id, data = input:match("^(%S+)%s*(.*)$")
     if id == "tick" then now = now + tonumber(data); pending.tick()
@@ -103,30 +100,11 @@ fn files(live: bool) -> Fixture {
     let f = Fixture::new();
     let module = f.dir.join("plugins/island");
     fs::create_dir(&module).unwrap();
-    f.install_with_http("bilibili", (!live).then_some(HTTP));
+    let mock = (!live).then(|| [AVATAR, HTTP].concat());
+    f.install_with_http("bilibili", mock.as_deref());
     let dll = cdylib::build(&["bilibili"], false);
     fs::copy(dll.join("island_bilibili.dll"), module.join("bilibili.dll")).unwrap();
     f
-}
-
-fn step(host: &PluginHost, input: &str) -> Vec<HostCommand> {
-    assert!(host.send(
-        "bilibili",
-        PluginEvent::Custom {
-            name: "step".into(),
-            payload: Some(input.as_bytes().to_vec()),
-        }
-    ));
-    let mut commands = Vec::new();
-    loop {
-        match next(host) {
-            HostCommand::Upsert(s) if s.id.id.as_ref() == "receipt" => return commands,
-            HostCommand::Alert(a) if a.id.plugin.as_ref() == "host" => {
-                panic!("插件回调失败：{input}")
-            }
-            cmd => commands.push(cmd),
-        }
-    }
 }
 
 fn account(s: &PrefsSession, expected: &str) -> ActionId {
@@ -270,20 +248,8 @@ fn scan_cancel_expiry_login_and_logout() {
     assert_eq!(host.unload("bilibili"), UnloadResult::Exited);
 }
 
-fn inbox(commands: &[HostCommand]) -> &ActivitySnapshot {
-    commands
-        .iter()
-        .rev()
-        .find_map(|cmd| match cmd {
-            HostCommand::Upsert(s) if s.id.id.as_ref() == "inbox" => Some(s.as_ref()),
-            _ => None,
-        })
-        .expect("缺少未读快照")
-}
-
 fn snapshot(commands: &[HostCommand], expected: &str) -> Layout {
-    let views = &inbox(commands).views;
-    let full = layout::expanded(views, views.expanded.size, 1280., &Monospace);
+    let full = expanded(&inbox(commands).views);
     assert!(has(&full, expected), "缺少 {expected}");
     full
 }
@@ -296,28 +262,6 @@ fn has(layout: &Layout, label: &str) -> bool {
     })
 }
 
-fn click(host: &PluginHost, full: &Layout, key: &str) {
-    press(
-        host,
-        Owner::Activity(ActivityId::new("bilibili", "inbox")),
-        full,
-        key,
-    );
-}
-
-fn press(host: &PluginHost, owner: Owner, full: &Layout, key: &str) {
-    let button = full
-        .buttons()
-        .find(|p| p.id == NodeId::Stable(Identity::Key(key.into())))
-        .unwrap_or_else(|| panic!("缺少按钮 {key}"));
-    assert!(host.route(StageEvent::Click {
-        owner,
-        node: button.id.clone(),
-        path: button.path.clone(),
-        toggle: None,
-    }));
-}
-
 fn alert<'a>(commands: &'a [HostCommand], channel: &str) -> (&'a AlertSnapshot, Layout) {
     let mut alerts = commands.iter().filter_map(|c| match c {
         HostCommand::Alert(a) => Some(a.as_ref()),
@@ -326,10 +270,7 @@ fn alert<'a>(commands: &'a [HostCommand], channel: &str) -> (&'a AlertSnapshot, 
     let a = alerts.next().expect("未收到提醒");
     assert!(alerts.next().is_none(), "同一批消息不应连发");
     assert_eq!(&*a.channel, channel);
-    (
-        a,
-        layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace),
-    )
+    (a, expanded(&a.views))
 }
 
 const AT: &str = r#"at {"code":0,"data":{"items":[{"id":9007199254740993,"at_time":1700000060,"user":{"nickname":"小林"},"item":{"source_content":"@晚风 彩蛋在哪？"}}]}}"#;
@@ -492,7 +433,7 @@ fn details_drive_local_unread_even_when_official_counts_do_not_change() {
             enabled: true
         }
     ));
-    let compact = layout::compact(&a.views, 1280., CompactKind::Single, None, &Monospace);
+    let compact = compact(&a.views, None);
     assert!(has(&compact, "年糕") && has(&compact, "赞了「晚风随拍」"));
     let commands = poll(&[AT, REPLY, LIKE, SYSTEM]);
     let (a, view) = alert(&commands, "sys_msg");
@@ -716,8 +657,7 @@ fn reply_photo_recovers_and_survives_relogin_with_quote_and_comment_link() {
     let updated = step(&host, "r.jpg@128w_128h_1c.jpg png");
     let (a, view) = alert(&updated, "reply");
     assert!(photo(&view, 1) && has(&view, "原文  求时间点"));
-    let compact = layout::compact(&a.views, 1280., CompactKind::Single, None, &Monospace);
-    assert!(photo(&compact, 1));
+    assert!(photo(&compact(&a.views, None), 1));
     // 登录用户的头像一直未返回，最近通知中的图片只能来自回复者。
     assert!(photo(&snapshot(&updated, "7 条未读消息"), 1));
     relogin(&mut host);
@@ -1085,13 +1025,7 @@ fn local_history_recovers_after_timeout_and_survives_settings_and_account_change
     let [HostCommand::Upsert(activity)] = first.as_slice() else {
         panic!("首次未读不弹窗")
     };
-    let compact = layout::compact(
-        &activity.views,
-        1280.,
-        CompactKind::Single,
-        None,
-        &Monospace,
-    );
+    let compact = compact(&activity.views, None);
     assert!(has(&compact, "6"));
     assert!(
         compact
