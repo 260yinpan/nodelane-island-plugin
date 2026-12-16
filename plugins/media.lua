@@ -3,7 +3,7 @@
 @id          media
 @name        正在播放
 @description 系统媒体播控、音量与同步歌词
-@version     0.3.0
+@version     0.3.1
 @author      NodeLane
 @api         1
 @min_host    0.4.4
@@ -255,9 +255,9 @@ local function volume_row(output)
     }
 end
 
-local function waveform(s, expanded)
+local function waveform(s, width, height)
     return ui.waveform(s.levels, {
-        key = "spectrum", frame = expanded and { w = 42, h = 32 } or { w = 26, h = 22 },
+        key = "spectrum", frame = { w = width, h = height },
         color = s.playing and cfg.accent or color.tertiary,
     })
 end
@@ -281,7 +281,7 @@ local function view(s)
     local timeline = cfg.show_progress and s.duration > 0
     local expandable = timeline or s.output or can_lookup(s)
     local xl = s.details and expandable
-    local trailing = waveform(s, true)
+    local trailing = waveform(s, 42, 32)
     if expandable then
         trailing = ui.button(trailing, toggle_details, { key = s.details and "fold" or "expand",
             frame = { w = 54, h = 44 },
@@ -310,6 +310,7 @@ local function view(s)
     if xl and s.output then controls[#controls + 1] = volume_row(s.output) end
     controls[#controls + 1] = actions
     local first, second = ui.vstack(controls), lyrics_page(s, xl)
+    local cover = s.images.minimal or ui.symbol("Music", { key = "cover_icon", color = s.playing and cfg.accent or color.secondary })
     if s.lyrics_first then first, second = second, first end
     return {
         compact = {
@@ -317,9 +318,10 @@ local function view(s)
                 s.images.compact or ui.symbol("Music", { key = "cover_icon", color = cfg.accent }),
                 ui.text(title, { key = "title", color = color.primary }),
             },
-            trailing = waveform(s, false),
+            trailing = waveform(s, 26, 22),
+            vertical = ui.vstack { spacing = 4, cover, waveform(s, 22, 16) },
         },
-        minimal = s.images.minimal or ui.symbol("Music", { key = "cover_icon", color = s.playing and cfg.accent or color.secondary }),
+        minimal = cover,
         expanded = {
             size = xl and "xl" or "m",
             leading = s.images.expanded or p.badge("Music", cfg.accent, "cover_icon"),

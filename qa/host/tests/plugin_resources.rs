@@ -105,6 +105,7 @@ fn text(layout: &Layout) -> Vec<&str> {
 }
 
 fn check_preview(views: &ActivityViews) {
+    assert!(views.compact_vertical.is_some());
     let small = compact(views);
     let large = expanded(views);
     let minimal = layout::minimal(views, None, &Monospace);

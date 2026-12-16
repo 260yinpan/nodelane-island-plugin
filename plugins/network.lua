@@ -3,7 +3,7 @@
 @id          network
 @name        网络速度
 @description 主接口网速、出口 IP 与国家或地区、近 24 小时和累计流量
-@version     0.2.7
+@version     0.2.8
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -119,7 +119,12 @@ local function speed(icon, tint, rate)
                 text(unit, style, color.secondary, icon .. ":unit") },
         }
     end
-    return row("metric", p.size.icon, 23, 32), island.settings.style == "stacked" and row("caption", 10, 19.5, 27)
+    local vertical = ui.vstack { spacing = 0,
+        ui.symbol(icon, { key = icon, size = 12, color = tint }),
+        text(value, "caption", color.primary, icon .. ":rate"),
+        text(unit:gsub("/s$", ""), "caption", tint, icon .. ":unit"),
+    }
+    return row("metric", p.size.icon, 23, 32), island.settings.style == "stacked" and row("caption", 10, 19.5, 27), vertical
 end
 
 -- 经纬网只绘制一次，出口变化时只替换地址和位置。
@@ -289,12 +294,13 @@ local function connection(s)
 end
 
 local function view(s, preview)
-    local up, small_up = speed("Upload", s.row and blue or color.tertiary, s.up)
-    local down, small_down = speed("Download", s.row and mint or color.tertiary, s.down)
+    local up, small_up, vertical_up = speed("Upload", s.row and blue or color.tertiary, s.up)
+    local down, small_down, vertical_down = speed("Download", s.row and mint or color.tertiary, s.down)
+    local compact = small_up and { leading = ui.vstack { frame = { w = "fit" }, spacing = 0, small_up, small_down } }
+        or { leading = up, trailing = down }
+    compact.vertical = ui.vstack { spacing = 4, vertical_up, vertical_down }
     return {
-        -- 两行平分 Compact 的 24 DIP，高频读数与展开体共用 Key。
-        compact = small_up and { leading = ui.vstack { frame = { w = "fit" }, spacing = 0, small_up, small_down } }
-            or { leading = up, trailing = down },
+        compact = compact,
         minimal = ui.symbol("Globe", { key = "network", color = s.row and color.accent or color.tertiary }),
         expanded = {
             size = "xl",

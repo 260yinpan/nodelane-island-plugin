@@ -14,7 +14,7 @@ use island_core::{
     layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
     prefs::{Action, PrefsNode, PrefsPage, SettingType, SettingValue},
     stage::StageEvent,
-    view::{CanvasOp, CanvasScroll, Rect, Size},
+    view::{CanvasOp, CanvasScroll, Rect, Size, ViewKind},
 };
 use island_script::{
     PluginEvent, PluginHost, PluginRouter, PrefsSession, PrefsUpdate, SettingsUpdate, UnloadResult,
@@ -348,6 +348,8 @@ fn live_forecast(config: &str, daily_metric: &str) {
 fn stoeaves_combines_out_of_order_replies_and_preserves_units_and_gaps() {
     let f = files(&format!("{CITIES}provider = 'stoeaves'"), false);
     let mut host = f.start();
+    // 先等 VM 完成冷启动，预览的 300 ms 预算只覆盖实际请求。
+    step(&host, "idle");
     preview::check(&host, "weather", "forecast", "杭州");
     step(&host, "count 0");
     present(&host, Some(Presentation::Expanded));
@@ -575,6 +577,10 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
     assert!(has(&view_after(&host, "count 1"), "当地时间"));
     step(&host, "timer");
     let stale = step(&host, "forecast timeout").unwrap();
+    let ViewKind::VStack(column) = &stale.views.compact_vertical.as_ref().unwrap().kind else {
+        panic!("天气竖排应显示天气图标与读数或警告");
+    };
+    assert_eq!(column.children[1].common.key, Some("stale".into()));
     let failed = expanded(&stale);
     assert!(has(&failed, "18°"));
     let narrow = layout::expanded(&stale.views, stale.views.expanded.size, 384., &Monospace);
@@ -873,6 +879,7 @@ fn location_dll_loads_and_unloads_without_requesting_access() {
 fn first_setup_saves_a_fixed_place_and_only_manual_relocation_changes_it() {
     let f = files("", false);
     let (mut host, rx) = editable(&f);
+    step(&host, "idle");
     preview::check(&host, "weather", "forecast", "杭州");
     step(&host, "attempts 0");
     let session = host.router().open_preferences("weather").unwrap().unwrap();
@@ -1085,7 +1092,6 @@ fn setup_skips_saved_cities_and_external_edits_beat_manual_relocation() {
 fn manual_search_takes_priority_over_location_and_replies_are_scoped_to_the_session() {
     let f = files("", false);
     let (mut host, rx) = editable(&f);
-    preview::check(&host, "weather", "forecast", "杭州");
     let (open, requests) = mpsc::channel();
     assert!(
         host.router()

@@ -3,7 +3,7 @@
 @id          resources
 @name        资源占用
 @description 查看 CPU、GPU、内存和磁盘负载、各逻辑处理器频率及高占用进程
-@version     0.2.5
+@version     0.2.6
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -85,30 +85,33 @@ local function percent(v)
     return v and math.floor(v * 100 + 0.5) .. "%"
 end
 
-local function ring(id, v)
-    local accent = tint(v)
-    return ui.ring(v or 0, {
-        key = id, color = accent, cap = "round",
-        center = text(letters[id], "caption", accent),
-    })
-end
-
-local function meters(s, first, last, number_gap)
-    if first > last then return end
-    local row = { spacing = number_gap and p.gap.controls or p.gap.inline, frame = { w = "fit" } }
-    for i = first, last do
-        local id = s.items[i]
+local function meters(s)
+    local numbered = s.style == "percent"
+    local function row()
+        return { spacing = numbered and p.gap.controls or p.gap.inline, frame = { w = "fit" } }
+    end
+    local left, right, column = row(), nil, { spacing = 4 }
+    local peak, highest = nil, -1
+    for i, id in ipairs(s.items) do
         local v = s.data[id]
-        local item = ring(id, v)
-        if number_gap then
+        local accent = tint(v)
+        -- 横竖排共用同一枚环；Minimal 取最忙的一项，全部不可用时保留首项。
+        local item = ui.ring(v or 0, { key = id, color = accent, cap = "round",
+            center = text(letters[id], "caption", accent) })
+        column[i] = item
+        if not peak or (v or -1) > highest then peak, highest = item, v or -1 end
+        if numbered then
             -- 每侧最多两组，2 × (22 + 6 + 34) + 8 = 132 DIP。
-            item = ui.hstack { spacing = number_gap, item,
+            if i == 3 then right = row() end
+            item = ui.hstack { spacing = p.gap.inline, item,
                 text(percent(v), "caption", color.primary, id .. ":pct", 34),
             }
         end
-        row[#row + 1] = item
+        local slot = right or left
+        slot[#slot + 1] = item
     end
-    return ui.hstack(row)
+    return { leading = ui.hstack(left), trailing = right and ui.hstack(right),
+        vertical = ui.vstack(column) }, peak
 end
 
 local function elapsed(seconds)
@@ -343,14 +346,7 @@ local function pages(s)
 end
 
 local function view(s, preview)
-    local count, number_gap = #s.items, s.style == "percent" and p.gap.inline
-    -- 单 Slot 按内容收拢；只有带百分比的第三、四项才需要另一个 Slot。
-    local split = number_gap and math.min(count, 2) or count
-    -- Minimal 保留最忙的可用一项；同一资源在三个呈现中复用 Key。
-    local peak = s.items[1]
-    for _, id in ipairs(s.items) do
-        if (s.data[id] or -1) > (s.data[peak] or -1) then peak = id end
-    end
+    local compact, minimal = meters(s)
     local rings, legend = summary(s)
     -- 单击圆环时宿主先按 open_from 定位，再通知展开。收起期间只复用无读数的分页骨架，
     -- 保留首帧目标页与实时概览，不为不可见的趋势图、进程榜逐秒建树。
@@ -363,8 +359,7 @@ local function view(s, preview)
         bottom = idle_pages
     end
     return {
-        compact = { leading = meters(s, 1, split, number_gap), trailing = meters(s, split + 1, count, number_gap) },
-        minimal = ring(peak, s.data[peak]),
+        compact = compact, minimal = minimal,
         expanded = {
             size = "xl",
             leading = rings,

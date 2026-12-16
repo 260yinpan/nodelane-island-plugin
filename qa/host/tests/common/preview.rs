@@ -1,7 +1,8 @@
 use island_core::{
     activity::{ChannelPolicy, ExpandedSize, InterruptionLevel},
-    layout::{self, Monospace, Paint},
+    layout::{self, Monospace, Paint, Slot},
     prefs::PreviewRequest,
+    stage::preview::{Mode, settled},
 };
 use island_script::PluginHost;
 
@@ -39,14 +40,23 @@ pub fn check(host: &PluginHost, id: &str, channel: &str, expected: &str) {
             .unwrap()
             .wait()
             .unwrap();
+        if activity {
+            assert!(response.views.minimal.is_some(), "{id}/{channel}");
+            let stage = settled(&response, Mode::Vertical, None, Monospace).unwrap();
+            let slot = if response.views.compact_vertical.is_some() {
+                Slot::CompactVertical
+            } else {
+                Slot::Minimal
+            };
+            let mut drawn = false;
+            stage.draw_commands(|cmd| drawn |= cmd.path.slot == slot);
+            assert!(drawn, "{id}/{channel}: {slot:?}");
+        }
         let views = response.views;
         assert!(
             response.accent.is_some() && views.compact_leading.is_some(),
             "{id}/{channel}"
         );
-        if activity {
-            assert!(views.minimal.is_some(), "{id}/{channel}");
-        }
         let tier = if prominent {
             ExpandedSize::Xl
         } else {

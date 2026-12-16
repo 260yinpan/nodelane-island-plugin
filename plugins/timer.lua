@@ -3,7 +3,7 @@
 @id          timer
 @name        计时器
 @description 常驻倒计时、预设切换、快捷加时与到期提醒
-@version     0.1.3
+@version     0.1.4
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -199,14 +199,21 @@ local function timer_view(s)
   local add = step % 60 == 0 and "+" .. (step / 60) .. " 分钟" or "+" .. step .. " 秒"
   local progress = s.total > 0 and 1 - s.left / s.total or 0
   local reset_disabled = at_preset(s)
+  local dial = p.dial(icon, cfg.accent, progress, p.size.minimal, 14)
+  local ink = running and color.primary or color.secondary
+  -- 时、分、秒按组正向排列，不让 22 DIP 的窄槽截断整串时间。
+  local column = { spacing = 2, dial }
+  for part in time:gmatch("%d+") do
+    column[#column + 1] = ui.text(part, { style = "caption", transition = "numeric", color = ink })
+  end
   return {
     active = running,
     compact = {
       leading = ui.symbol(icon, { key = "icon", color = cfg.accent }),
-      trailing = ui.text(time, { key = "left", style = "metric",
-        color = running and color.primary or color.secondary, transition = "numeric" }),
+      trailing = ui.text(time, { key = "left", style = "metric", color = ink, transition = "numeric" }),
+      vertical = ui.vstack(column),
     },
-    minimal = p.dial(icon, cfg.accent, progress, p.size.minimal, 14),
+    minimal = dial,
     expanded = {
       size = "m",
       leading = p.dial(icon, cfg.accent, progress, 48, 20),

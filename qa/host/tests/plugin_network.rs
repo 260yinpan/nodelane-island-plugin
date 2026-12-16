@@ -169,7 +169,6 @@ fn resident_plugin_samples_windows_previews_and_releases_the_dll() {
     assert_eq!(spec.settings.len(), 1);
     let view = expanded(&snapshot(&host));
     assert!(loaded());
-    preview::check(&host, "network", "speed", "203.0.113.42");
     preview::check(&host, "network", "speed", "近 24 小时");
     if !has(&view, "未连接网络") {
         // 不展开、不联网；确认真实定时器仍驱动采样，但不发布分页。

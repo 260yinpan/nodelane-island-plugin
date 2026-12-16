@@ -3,7 +3,7 @@
 @id          weather
 @name        天气
 @description 电脑定位或手动选城，使用 Open-Meteo 或 StoneLeaves 查看实况、逐时和未来 6 天预报
-@version     0.2.2
+@version     0.2.3
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -548,7 +548,9 @@ local function view(s)
     local small, reading = sky(p.size.cover), temperature("metric")
     if warning then reading = ui.hstack { spacing = gap.inline, reading, warning } end
     return {
-        compact = { leading = small, trailing = reading }, minimal = small,
+        compact = { leading = small, trailing = reading,
+            vertical = ui.vstack { spacing = 4, small, warning or d and temperature("caption") or ui.spinner() },
+        }, minimal = small,
         expanded = { size = "xl", leading = sky(56), bottom = pages(s),
             background = backdrop(d and d.kind or "unknown", d and d.day or false),
             center = ui.vstack { spacing = gap.title, align = "start",

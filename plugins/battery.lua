@@ -3,7 +3,7 @@
 @id          battery
 @name        电池
 @description 电量按需指示与充电、低电量、电量告急分级提醒
-@version     0.1.4
+@version     0.1.5
 @author      NodeLane
 @api         1
 @icon        battery.store/icon.png
@@ -66,7 +66,9 @@ local primary = p.color.primary
 local plugged_idle = "电源供电，未在充电"
 
 local function percentage(pct, style, color, key)
-  return ui.text(pct .. "%", { key = key, style = style, color = color, transition = "numeric" })
+  -- 侧边满电时省去百分号，让三位数字完整显示。
+  local value = style == "caption" and pct == 100 and "100" or pct .. "%"
+  return ui.text(value, { key = key, style = style, color = color, transition = "numeric" })
 end
 
 local function caption(text)
@@ -117,7 +119,7 @@ local function level_changed(previous, state)
 end
 
 local function level_views(s)
-  return p.activity {
+  local views = p.activity {
     size = "m", icon = s.sym, color = s.accent, title = s.title, subtitle = s.sub,
     status = percentage(s.pct, "metric", s.pct_color, "pct"),
     trailing = percentage(s.pct, "kpi", s.pct_color, "pct"),
@@ -130,6 +132,10 @@ local function level_views(s)
       },
     },
   }
+  views.compact.vertical = ui.vstack { spacing = 4, views.minimal,
+    percentage(s.pct, "caption", s.pct_color, "pct"),
+  }
+  return views
 end
 
 local function charging_views(s)
