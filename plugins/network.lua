@@ -3,7 +3,7 @@
 @id          network
 @name        网络速度
 @description 主接口网速、出口 IP 与国家或地区、近 24 小时和累计流量
-@version     0.2.5
+@version     0.2.7
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -14,23 +14,17 @@
 [style]
 type = "select"
 label = "紧凑样式"
-default = "inline"
+default = "stacked"
 options = [
-    { value = "inline", label = "左右排列" },
     { value = "stacked", label = "上下排列" },
+    { value = "inline", label = "左右排列" },
 ]
-
-[online_ip]
-type = "toggle"
-label = "展开时查询外网 IP 和国家或地区"
-description = "通过 Cloudflare 查询，不发送内网地址。"
-default = true
 ==/Settings==
 
 ==Channels==
 [speed]
 label = "网络速度"
-description = "常驻显示主接口的上传和下载速度。"
+description = "显示上传和下载速度。"
 kind     = "activity"
 resident = "always"
 ==/Channels==
@@ -41,7 +35,7 @@ local ui, color, gap = island.ui, p.color, p.gap
 local blue, mint = "#50AEFF", "#44E3AB"
 local act, pending
 local expanded = false
-local online, serial = island.settings.online_ip, 0
+local serial = 0
 
 local function cancel()
     if pending then
@@ -56,23 +50,20 @@ local function result(at, text)
     return { ip = ip or "查询失败", country = country, expires = at + (ip and 300 or 30) }
 end
 
-local function query(row, cached, force)
-    if not online or not row or not expanded then
+local function query(row, current)
+    if not expanded or not row then
         cancel()
-        if not online or not row or cached.loading or (cached.expires and row.at >= cached.expires) then
-            return {}
-        end
-        return cached
+        return {}
     end
+    -- 只有同一次展开、同一出口的采样才沿用查询结果。
+    if current and row.at < current.expires then return current end
     if pending then
         -- 原生查询限时 4 秒；若队列拥塞丢失回执，下一次采样也能解除加载态。
-        if row.at < cached.expires then return cached end
         cancel()
         return result(row.at)
     end
-    if not force and row.at < (cached.expires or 0) then return cached end
 
-    -- 每次请求单独订阅，切网或关闭查询前已入队的事件不能写回新地址。
+    -- 每次请求单独订阅，切网或收起前已入队的事件不能写回新地址。
     serial = serial + 1
     local event = "island.network." .. serial
     pending = island.on(event, function(text)
@@ -85,9 +76,8 @@ local function query(row, cached, force)
 end
 
 local function refresh()
-    local s = act.state
-    if expanded and online and s.row and not pending then
-        act:set { wan = query(s.row, s.wan, true) }
+    if expanded and act.state.row and not pending then
+        act:set { wan = query(act.state.row) }
     end
 end
 
@@ -119,15 +109,17 @@ end
 
 local function speed(icon, tint, rate)
     local value, unit = measure(rate, "B/s")
-    local label = { value .. " ", { text = unit, color = color.secondary } }
-    -- 数字和单位一次替换，固定宽度避免单位升档时推动相邻单元。
-    local function row(style, size, width)
-        return ui.hstack { spacing = 4,
+    -- 按「999 MB/s」分配列宽。数字和单位分别靠右，切换单位时末位不移动。
+    local function row(style, size, digits, suffix)
+        return ui.hstack { spacing = 2,
             ui.symbol(icon, { key = icon, size = size, color = tint }),
-            text(label, style, color.primary, icon .. ":rate", width),
+            ui.zstack { align = "end", frame = { w = digits },
+                text(value, style, color.primary, icon .. ":rate") },
+            ui.zstack { align = "end", frame = { w = suffix },
+                text(unit, style, color.secondary, icon .. ":unit") },
         }
     end
-    return row("metric", p.size.icon, 62), island.settings.style == "stacked" and row("caption", 10, 52)
+    return row("metric", p.size.icon, 23, 32), island.settings.style == "stacked" and row("caption", 10, 19.5, 27)
 end
 
 -- 经纬网只绘制一次，出口变化时只替换地址和位置。
@@ -156,9 +148,8 @@ local function address(ip, key)
 end
 
 local function identity(s)
-    local message = not s.row and "未连接网络" or not online and "联网查询已关闭"
-        or s.wan.loading and "查询中…" or s.wan.ip or "外网 IP"
-    local country = online and s.wan.country or nil
+    local message = not s.row and "未连接网络" or s.wan.loading and "查询中…" or s.wan.ip or "外网 IP"
+    local country = s.wan.country
     return ui.vstack { spacing = 5, align = "start",
         address(message, "wan"),
         ui.hstack { spacing = gap.inline,
@@ -284,8 +275,8 @@ local function connection(s)
                 ui.hstack { spacing = gap.inline,
                     text(row.ip:find(":") and "内网 IPv6  ·" or "内网 IPv4  ·", "subtitle", color.secondary),
                     text(row.name, "subtitle", color.secondary, "adapter", "fill"),
-                    ui.button(ui.symbol("Refresh", { size = p.size.icon }), online and refresh or nil,
-                        { key = "refresh", accessible_name = "刷新外网信息", disabled = not online, loading = s.wan.loading }),
+                    ui.button(ui.symbol("Refresh", { size = p.size.icon }), refresh,
+                        { key = "refresh", accessible_name = "刷新外网信息", loading = s.wan.loading }),
                 },
                 address(row.ip, "lan"),
             },
@@ -349,7 +340,7 @@ local function sample()
     end
     if not same then cancel() end
     act:set {
-        row = row, wan = query(row, same and s.wan or {}),
+        row = row, wan = query(row, same and s.wan),
         up = up, down = down, traffic = network.traffic(tx, rx), minute = minute,
         uploads = history(dt and s.uploads, up), downloads = history(dt and s.downloads, down),
         durations = history(dt and s.durations, dt or 0),
@@ -392,15 +383,9 @@ local tick = island.every(1000, sample)
 island.on("presentation", function(id, mode)
     if id ~= "speed" or expanded == (mode == "expanded") then return end
     expanded = mode == "expanded"
-    local s = act.state
-    -- 即使外网信息命中缓存，也要立即用最新采样补齐或撤下分页。
-    act:set { wan = query(s.row, s.wan) }
+    act:set { wan = query(act.state.row) }
 end)
-island.on("settings", function(cfg)
-    online = cfg.online_ip
-    local s = act.state
-    act:set { wan = query(s.row, s.wan) }
-end)
+island.on("settings", function() act:set {} end)
 island.on("unload", function()
     tick:cancel()
     cancel()

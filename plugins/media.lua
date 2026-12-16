@@ -3,9 +3,10 @@
 @id          media
 @name        正在播放
 @description 系统媒体播控、音量与同步歌词
-@version     0.2.5
+@version     0.3.0
 @author      NodeLane
 @api         1
+@min_host    0.4.4
 @icon        media.store/icon.png
 ==/IslandPlugin==
 
@@ -46,6 +47,7 @@ local lookup, lyric_timer, lyric_duration
 local clock_at, clock_position
 local track_id, request_id = 0, 0
 local toggle_details, seek
+local details, prefer_lyrics = true, false
 
 local function now()
     return tonumber(ffi.C.GetTickCount64())
@@ -260,6 +262,19 @@ local function waveform(s, expanded)
     })
 end
 
+-- 收起时把上次所选页放在首位，键盘和点击空白处展开也能命中。展开后按页根 Key
+-- 恢复正常顺序，PageUp 始终回播控；翻页过程中不重排，避免打断宿主动效。
+local function prepare_open()
+    if act and presentation ~= "expanded" and act.state.lyrics_first ~= prefer_lyrics then
+        act:set { lyrics_first = prefer_lyrics }
+    end
+end
+
+local function page_changed(_, key)
+    prefer_lyrics = key == "lyrics"
+    prepare_open()
+end
+
 local function view(s)
     local title = s.title ~= "" and s.title or "正在播放"
     local artist = s.artist ~= "" and s.artist or (s.album ~= "" and s.album or "未知艺术家")
@@ -294,6 +309,8 @@ local function view(s)
     end
     if xl and s.output then controls[#controls + 1] = volume_row(s.output) end
     controls[#controls + 1] = actions
+    local first, second = ui.vstack(controls), lyrics_page(s, xl)
+    if s.lyrics_first then first, second = second, first end
     return {
         compact = {
             leading = ui.hstack { spacing = p.gap.inline,
@@ -308,7 +325,7 @@ local function view(s)
             leading = s.images.expanded or p.badge("Music", cfg.accent, "cover_icon"),
             center = p.titles(title, s.control_failed and "播控失败，请在播放器中重试" or artist),
             trailing = trailing,
-            bottom = ui.pager { key = "pages", ui.vstack(controls), lyrics_page(s, xl) },
+            bottom = ui.pager { key = "pages", on_change = page_changed, first, second },
         },
     }
 end
@@ -370,7 +387,7 @@ seek = function(seconds)
     end
 end
 
-local function refresh(details, expired)
+local function refresh(expired)
     local s, err = media.current()
     if err and err ~= last_read_error then island.log.warn(err) end
     last_read_error = err
@@ -382,7 +399,7 @@ local function refresh(details, expired)
         if not gap then
             stop_tick()
             stop_lookup()
-            gap = island.after(1800, function() refresh(nil, true) end)
+            gap = island.after(1800, function() refresh(true) end)
         end
         return
     end
@@ -412,8 +429,8 @@ local function refresh(details, expired)
     s.output = media.output() or false
     s.levels = same and s.playing and previous.levels or quiet
     s.control_failed = false
-    if details == nil then details = not previous or previous.details end
     s.details = details
+    s.lyrics_first = presentation ~= "expanded" and prefer_lyrics
     -- act:set 浅合并时缺失的键不会清除旧封面。
     s.cover = s.cover or ""
     s.images = previous and previous.cover == s.cover and previous.images or decode_cover(s.cover)
@@ -431,7 +448,9 @@ local function refresh(details, expired)
 end
 
 toggle_details = function()
-    if not gap then refresh(not act.state.details) end
+    if gap then return end
+    details = not details
+    refresh()
 end
 
 island.preview(function(request)
@@ -459,6 +478,7 @@ island.on("presentation", function(id, p)
         refresh()
     else
         stop_lookup()
+        prepare_open()
         start_tick(act.state)
     end
 end)

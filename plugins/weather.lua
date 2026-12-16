@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          weather
 @name        天气
-@description 通过电脑定位或手动选城，查看天气、体感、逐时和未来 6 天的气温与降水预报
-@version     0.1.6
+@description 电脑定位或手动选城，使用 Open-Meteo 或 StoneLeaves 查看实况、逐时和未来 6 天预报
+@version     0.2.2
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -13,6 +13,19 @@
 ==Settings==
 cities = { type = "custom", label = "天气城市", default = [] }
 location_tried = { type = "custom", label = "已尝试电脑定位", default = false }
+
+[provider]
+type = "select"
+label = "天气数据源"
+default = "open_meteo"
+style = "dropdown"
+options = [{ value = "open_meteo", label = "Open-Meteo" }, { value = "stoeaves", label = "StoneLeaves · 和风天气" }]
+
+[stoeaves_key]
+type = "secret_ref"
+label = "StoneLeaves API Key（可选）"
+description = "只填 Token，保存在 Windows 凭据库，下次刷新生效。留空使用有频率限制的匿名接口。"
+default = ""
 ==/Settings==
 
 ==Channels==
@@ -207,9 +220,19 @@ local function number(x, low, high)
     if type(x) == "number" and x >= low and x <= high then return x end
 end
 
+local function label(value)
+    return type(value) == "string" and #value <= 160 and value:find("%S") and not value:find("%c") and value
+end
+
+local function hhmm(value)
+    if type(value) == "string" and value:match("^[0-2]%d:[0-5]%d$") and value < "24" then return value end
+end
+
 local function clock(value)
-    if type(value) == "string" and value:match("^%d%d%d%d%-%d%d%-%d%dT[0-2]%d:[0-5]%d$")
-        and value:sub(12, 13) < "24" then return value:sub(12) end
+    if type(value) ~= "string" then return end
+    -- 两个源均给出城市当地时间，带时区偏移的读数也不转换为设备时间。
+    local stamp = value:gsub("[+-][01]%d:[0-5]%d$", "")
+    return hhmm(stamp:match("^%d%d%d%d%-%d%d%-%d%dT(.+)$"))
 end
 
 -- 接口已按城市时区给出日期，不能用设备时区推算明天。
@@ -223,6 +246,18 @@ local function degrees(value)
     return number(value, -150, 100) and ("%.0f°"):format(value):gsub("^-0°", "0°")
 end
 
+local function speed(value)
+    return value and ("%.1f m/s"):format(value)
+end
+
+local function set_range(s, temp, low, high)
+    s.low, s.high = degrees(low), degrees(high)
+    -- 实况与日预报可能来自不同轮次；用原始温度定位，超界贴边，缺测或等温时不画温标。
+    if s.low and s.high and high > low then
+        s.position = math.max(0, math.min(1, (temp - low) / (high - low)))
+    end
+end
+
 -- JSON 缺测会留下空位，按原下标读取各列；时间无效时整组读数留空。
 local function row(index)
     return function(column)
@@ -230,29 +265,27 @@ local function row(index)
     end
 end
 
-local function decode(data)
+local function decode_meteo(data)
     local c = data and data.current
     local time = type(c) == "table" and clock(c.time)
     local temperature = time and degrees(c.temperature_2m)
     if not temperature then return end
-    local direction, speed = number(c.wind_direction_10m, 0, 360), number(c.wind_speed_10m, 0, 200)
+    local direction, velocity = number(c.wind_direction_10m, 0, 360), number(c.wind_speed_10m, 0, 200)
+    local visibility = number(c.visibility, 0, 1000000)
     local daily = type(data.daily) == "table" and data.daily or {}
     local date = c.time:sub(1, 10)
     local today = row(type(daily.time) == "table" and daily.time[1] == date and 1)
-    local low, high = today(daily.temperature_2m_min), today(daily.temperature_2m_max)
     local s = {
         at = time, day = c.is_day == 1, kind = scene(c.weather_code),
         weather = conditions[c.weather_code] or "天气未知", temperature = temperature,
-        feels = degrees(c.apparent_temperature) or "—", high = degrees(high), low = degrees(low),
+        feels = degrees(c.apparent_temperature) or "—",
         sunrise = clock(today(daily.sunrise)), sunset = clock(today(daily.sunset)), uv = number(c.uv_index, 0, 100),
-        wind = speed == 0 and "静风" or direction and winds[math.floor(direction / 45 + 0.5) % 8 + 1],
-        speed = speed, gust = number(c.wind_gusts_10m, 0, 200), humidity = number(c.relative_humidity_2m, 0, 100),
-        visibility = number(c.visibility, 0, 1000000), hours = {}, days = {},
+        wind = velocity == 0 and "静风" or direction and winds[math.floor(direction / 45 + 0.5) % 8 + 1],
+        speed = velocity, extra = "阵风", extra_value = speed(number(c.wind_gusts_10m, 0, 200)),
+        humidity = number(c.relative_humidity_2m, 0, 100), visibility = visibility and visibility / 1000,
+        hours = { amount_label = "雨量 mm" }, days = {},
     }
-    -- 实况与日预报可能来自不同轮次；用原始温度定位，超界贴边，缺测或等温时不画温标。
-    if s.low and s.high and high > low then
-        s.position = math.max(0, math.min(1, (c.temperature_2m - low) / (high - low)))
-    end
+    set_range(s, c.temperature_2m, today(daily.temperature_2m_min), today(daily.temperature_2m_max))
     local h = type(data.hourly) == "table" and data.hourly or {}
     -- 首列分别是当前小时和今天，预报从下一整点和明天开始。
     for i = 2, 7 do
@@ -260,7 +293,7 @@ local function decode(data)
         local read = row(at and i)
         local rain, showers = number(read(h.rain), 0, 1000), number(read(h.showers), 0, 1000)
         s.hours[i - 1] = { at = at or "—", chance = number(read(h.precipitation_probability), 0, 100),
-            rain = rain and showers and rain + showers, temperature = degrees(read(h.temperature_2m)) or "—",
+            amount = rain and showers and rain + showers, temperature = degrees(read(h.temperature_2m)) or "—",
             kind = scene(read(h.weather_code)), day = read(h.is_day) == 1 }
         local when = type(daily.time) == "table" and future_date(daily.time[i], date)
         local day = row(when and i)
@@ -271,8 +304,78 @@ local function decode(data)
     return s
 end
 
+-- 和风的晴、多云图标区分昼夜；其余天气按当地日出日落选择背景。
+local function stone_scene(icon, at, sunrise, sunset)
+    local code = tonumber(icon) or -1
+    if code == 100 or code == 150 then return "clear", code == 100 end
+    if code >= 101 and code <= 103 or code >= 151 and code <= 153 then return "cloud", code < 150 end
+    -- shortcut: 缺日照数据时以当地 6–18 点估算昼夜，接口提供昼夜标志后改用标志。
+    local day = at and at >= (sunrise or "06:00") and at < (sunset or "18:00")
+    if code == 104 then return "overcast", day end
+    if code >= 302 and code <= 304 then return "storm", day end
+    if code >= 300 and code < 400 then return "rain", day end
+    if code >= 400 and code < 500 then return "snow", day end
+    if code >= 500 and code <= 515 then return "fog", day end
+    return "unknown", day
+end
+
+local function stone_data(reply)
+    if reply and tonumber(reply.code) == 200 and type(reply.data) == "table" then return reply.data end
+    return {}
+end
+
+local function record(list, i)
+    return type(list[i]) == "table" and list[i] or {}
+end
+
+local function decode_stoeaves(realtime, hourly, daily)
+    local c, hours, days = stone_data(realtime), stone_data(hourly), stone_data(daily)
+    local at, temp = clock(c.obsTime), tonumber(c.temp)
+    local temperature = at and degrees(temp)
+    if not temperature then return end
+    local date, stamp = c.obsTime:sub(1, 10), c.obsTime:sub(1, 16)
+    -- 三份数据可跨整点或午夜更新。只认同日的温差和日照，不把明天当今天。
+    local today, offset = {}, 0
+    for i = 1, 7 do
+        local d = record(days, i)
+        if d.fxDate == date then today, offset = d, i; break end
+    end
+    -- 和风风速是 km/h，统一换算为 m/s；能见度已是 km。
+    local velocity, pressure = number(tonumber(c.windSpeed), 0, 720), number(tonumber(c.pressure), 0, 1200)
+    local s = {
+        at = at, temperature = temperature, feels = degrees(tonumber(c.feelsLike)) or "—",
+        weather = label(c.text) or "天气未知", wind = velocity == 0 and "静风" or label(c.windDir),
+        speed = velocity and velocity / 3.6, extra = "气压", extra_value = pressure and ("%.0f hPa"):format(pressure),
+        humidity = number(tonumber(c.humidity), 0, 100), visibility = number(tonumber(c.vis), 0, 1000),
+        sunrise = hhmm(today.sunrise), sunset = hhmm(today.sunset),
+        uv = number(tonumber(today.uvIndex), 0, 100), uv_label = "今日紫外线",
+    }
+    s.kind, s.day = stone_scene(c.icon, at, s.sunrise, s.sunset)
+    set_range(s, temp, tonumber(today.tempMin), tonumber(today.tempMax))
+    -- 24h 通常从下一整点开始，只跳过已过期的开头，缺测不挪动后续列。
+    local first = 1
+    while first <= 24 do
+        local value = record(hours, first).fxTime
+        if not clock(value) or value:sub(1, 16) > stamp then break end
+        first = first + 1
+    end
+    local hcols, dcols = { amount_label = "降水 mm" }, { amount_label = "降水 mm" }
+    for i = 1, 6 do
+        local h, d = record(hours, first + i - 1), record(days, offset + i)
+        local time, when = clock(h.fxTime), future_date(d.fxDate, date)
+        if time and h.fxTime:sub(1, 16) > stamp then s.hours = hcols else h, time = {}, nil end
+        if when then s.days = dcols else d = {} end
+        local kind, day = stone_scene(h.icon, time)
+        hcols[i] = { at = time or "—", temperature = degrees(tonumber(h.temp)) or "—", kind = kind, day = day,
+            chance = number(tonumber(h.pop), 0, 100), amount = number(tonumber(h.precip), 0, 1000) }
+        dcols[i] = { at = when or "—", low = degrees(tonumber(d.tempMin)) or "—", high = degrees(tonumber(d.tempMax)) or "—",
+            kind = stone_scene(d.iconDay), day = true, amount = number(tonumber(d.precip), 0, 3000) }
+    end
+    return s
+end
+
 local function location(place)
-    return place and ("latitude=%.5f&longitude=%.5f"):format(place.latitude, place.longitude)
+    return place and ("%.5f,%.5f"):format(place.latitude, place.longitude)
 end
 
 local function caption(value, tint)
@@ -302,6 +405,8 @@ local function temperature_range(d)
 end
 
 local function chart(d, daily)
+    local series = d[daily and "days" or "hours"]
+    if not series then return ui.text((daily and "逐日" or "逐时") .. "预报暂不可用，请刷新") end
     local cols = { frame = { w = "fill" }, padding = { x = 10 } }
     local function column(at, sky, first, second, last)
         local header = #cols == 0
@@ -310,14 +415,15 @@ local function chart(d, daily)
             metric(second, daily and gold or sky_blue), caption(last) }
     end
     local weather = ui.text("天气", { style = "caption", color = ice, frame = { h = 22 } })
-    if daily then column("当地日期", weather, "最低气温", "最高气温", "降水概率")
-    else column("当地时间", weather, "气温", "降水概率", "雨量 mm") end
-    for i, item in ipairs(daily and d.days or d.hours) do
+    if daily then column("当地日期", weather, "最低气温", "最高气温", series.amount_label or "降水概率")
+    else column("当地时间", weather, "气温", "降水概率", series.amount_label) end
+    for i, item in ipairs(series) do
         local sky = item.kind ~= "unknown" and icon(item.kind, item.day, 22, (daily and "day:" or "hour:") .. i)
             or ui.text("—", { frame = { h = 22 } })
         local chance = item.chance and ("%.0f%%"):format(item.chance) or "—"
-        if daily then column(item.at, sky, item.low, item.high, chance)
-        else column(item.at, sky, item.temperature, chance, item.rain and ("%.1f"):format(item.rain) or "—") end
+        local amount = item.amount and ("%.1f"):format(item.amount) or "—"
+        if daily then column(item.at, sky, item.low, item.high, series.amount_label and amount or chance)
+        else column(item.at, sky, item.temperature, chance, amount) end
     end
     return ui.hstack(cols)
 end
@@ -329,19 +435,14 @@ local function open(url)
     return ffi.load("shell32").ShellExecuteA(nil, "open", url, nil, nil, 1) > 32
 end
 
-local function source()
-    if not open("https://open-meteo.com/") then act:set { source_error = true } end
-end
-
 local function details(d)
-    local function speed(value) return value and ("%.1f m/s"):format(value) end
     return ui.vstack { spacing = 16, frame = { w = "fill" },
         ui.hstack {
-            reading("风向", d.wind), reading("风速", speed(d.speed)), reading("阵风", speed(d.gust)),
+            reading("风向", d.wind), reading("风速", speed(d.speed)), reading(d.extra, d.extra_value),
             reading("相对湿度", d.humidity and ("%.0f%%"):format(d.humidity)) },
         ui.hstack {
-            reading("紫外线指数", d.uv and ("%.1f"):format(d.uv)),
-            reading("能见度", d.visibility and ("%.1f km"):format(d.visibility / 1000)),
+            reading(d.uv_label or "紫外线指数", d.uv and ("%.1f"):format(d.uv)),
+            reading("能见度", d.visibility and ("%.1f km"):format(d.visibility)),
             reading("日出", d.sunrise), reading("日落", d.sunset) },
     }
 end
@@ -390,7 +491,7 @@ local function pages(s)
         accessible_name = s.details and (s.daily and "查看未来6天预报" or "查看逐时预报") or "查看天气详情",
         frame = { w = "fill", h = 112 }, accent = "#FFFFFF00" })
         or ui.zstack { frame = { w = "fill", h = 112 },
-            ui.text(s.failed and "暂时无法获取天气，请重试" or "正在获取天气…") }
+            ui.text(s.failed or "正在获取天气…") }
     local stamp = d and (s.failed and "上次 " .. d.at or d.at .. " 更新") or "重试"
     local update = footnote("Refresh", stamp, function() refresh(true) end,
         { key = "refresh" .. revision, accessible_name = "刷新天气", loading = s.loading, shrink = false })
@@ -403,8 +504,10 @@ local function pages(s)
     end
     footer[#footer + 1] = ui.spacer()
     if d and s.details then
-        footer[#footer + 1] = footnote("Globe", s.source_error and "见插件偏好" or "Open-Meteo", source,
-            { key = "source", accessible_name = "打开天气数据来源 Open-Meteo" })
+        local source = d.source
+        footer[#footer + 1] = footnote("Globe", s.source_error and "见插件偏好" or source.name, function()
+            if not open(source.url) then act:set { source_error = true } end
+        end, { key = "source" .. revision, accessible_name = "打开天气数据来源 " .. source.name })
     elseif #s.cities > 1 then footer[#footer + 1] = caption(d and "点开详情，滚动选城" or "滚动选城")
     elseif d then footer[#footer + 1] = caption("点按预报看详情") end
     local home = ui.vstack { key = "overview", spacing = gap.title, frame = { w = "fill" }, body, ui.hstack(footer) }
@@ -477,26 +580,22 @@ island.preview(function(r)
         weather_code = {80, 61, 2, 0, 1, 95, 80}, precipitation_probability_max = {90, 75, 30, 5, 15, 80, 60},
     }
     return { accent = sky_blue, view = view { cities = {{ name = "杭州" }}, index = 1,
-        data = decode { current = current, hourly = hourly, daily = daily } } }
+        data = decode_meteo { current = current, hourly = hourly, daily = daily } } }
 end)
 
 local http, json = require "island.http", require "island.json"
 
-local function request(url, done)
+local function request(url, done, headers, timeout_ms)
     local active = true
     local function receive(reply)
         if not active then return end
         active = false
         local value = reply and reply.status == 200 and json.decode(reply.body)
-        done(type(value) == "table" and value or nil)
+        done(type(value) == "table" and value or nil, reply and reply.status)
     end
-    local cancel = http.request_async({ url = url, timeout_ms = 10000 }, receive)
-    if not cancel then receive(); return end
-    return function() active = false; cancel() end
-end
-
-local function label(value)
-    return type(value) == "string" and #value <= 160 and value:find("%S") and not value:find("%c") and value
+    local ok, cancel = pcall(http.request_async, { url = url, headers = headers, timeout_ms = timeout_ms or 10000 }, receive)
+    if not ok or not cancel then receive(); return end
+    return function() if active then active = false; cancel() end end
 end
 
 local function city(value)
@@ -522,12 +621,68 @@ local function cities(value)
 end
 
 local visible, pending, timer
-local forecast = "https://api.open-meteo.com/v1/forecast?%s"
+local forecast = "https://api.open-meteo.com/v1/forecast?latitude=%.5f&longitude=%.5f"
     .. "&current=temperature_2m,weather_code,is_day,wind_speed_10m,wind_direction_10m,"
     .. "apparent_temperature,relative_humidity_2m,uv_index,visibility,wind_gusts_10m"
     .. "&hourly=temperature_2m,weather_code,is_day,precipitation_probability,rain,showers"
     .. "&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset,weather_code,precipitation_probability_max"
     .. "&timezone=auto&wind_speed_unit=ms&forecast_hours=7&forecast_days=7"
+
+-- 数据源只定义署名、请求和解码。各响应按声明顺序传给解码器，失败的位置保留 nil。
+local providers = {
+    open_meteo = {
+        name = "Open-Meteo", url = "https://open-meteo.com/", decode = decode_meteo,
+        requests = function(place) return { forecast:format(place.latitude, place.longitude) } end,
+    },
+    stoeaves = {
+        name = "StoneLeaves · 和风天气", url = "https://www.qweather.com/", decode = decode_stoeaves,
+        secret = "stoeaves_key",
+        requests = function(place, key)
+            local function url(path)
+                return ("https://api.stoeaves.com/weather/%s?lat=%.5f&lon=%.5f"):format(path, place.latitude, place.longitude)
+            end
+            return { url("realtime"), url("24h"), url("7d") }, key and { Authorization = "Bearer " .. key }
+        end,
+    },
+}
+
+local function selected(settings)
+    local provider = providers[settings.provider] or providers.open_meteo
+    local slot = provider.secret and settings[provider.secret]
+    return provider, slot ~= "" and slot or provider.secret
+end
+
+local provider, slot = selected(island.settings)
+local function fetch(place, done)
+    local key
+    if slot then
+        -- 托管密钥可在不改变槽名的情况下替换或清除，每轮只在发请求前读取一次。
+        local ok, value = pcall(island.secrets.get, slot)
+        if not ok or value and value:find("[^!-~]") then
+            done(nil, "请检查天气数据源的密钥")
+            return
+        end
+        if value ~= "" then key = value end
+    end
+    local urls, headers = provider.requests(place, key)
+    local remaining, replies, cancels, reason = #urls, {}, {}
+    for i, url in ipairs(urls) do
+        cancels[i] = request(url, function(data, status)
+            if status == 429 then reason = "请求受限，请稍后重试"
+            elseif slot and (status == 401 or status == 403) then reason = "请检查天气数据源的密钥" end
+            replies[i], remaining = data, remaining - 1
+            if remaining == 0 then
+                local result = provider.decode(unpack(replies, 1, #urls))
+                if result then result.source = provider end
+                done(result, reason)
+            end
+        end, headers)
+    end
+    -- 启动失败会同步回调，不能留下假的在途请求，也不能因中间空位漏取消。
+    if remaining > 0 then
+        return function() for _, cancel in pairs(cancels) do cancel() end end
+    end
+end
 
 local function stop()
     if pending then pending(); pending = nil end
@@ -546,21 +701,21 @@ refresh = function(force)
         return
     end
     act:set { loading = true, source_error = false }
-    pending = request(forecast:format(key), function(data)
+    pending = fetch(s.cities[s.index], function(result, reason)
         pending = nil
-        local result = decode(data)
         local report = result or last and last.data or false
-        cache[key] = { due = os.time() + 900, data = report, failed = not result }
-        act:set { data = report, failed = not result, loading = false }
+        local failed = not result and (reason or "暂时无法获取天气，请重试")
+        cache[key] = { due = os.time() + 900, data = report, failed = failed }
+        act:set { data = report, failed = failed, loading = false }
         refresh()
     end)
 end
 
-activate = function(list, index)
+activate = function(list, index, changed)
     local s = act.state
     local key = location(list[index])
     local next_state = { cities = list, index = index, revision = s.revision + 1, group_start = 1 }
-    if key ~= location(s.cities[s.index]) then
+    if changed or key ~= location(s.cities[s.index]) then
         stop()
         local last = cache[key]
         next_state.data, next_state.failed = last and last.data or false, last and last.failed or false
@@ -570,26 +725,30 @@ activate = function(list, index)
     refresh()
 end
 
-local function apply(value)
-    local list, indices, _, located = cities(value)
+local function apply(settings)
+    local list, indices, _, located = cities(settings.cities)
+    local source, secret = selected(settings)
+    local changed = provider ~= source or slot ~= secret
+    -- 换源时同一坐标也必须重新查询，城市列表和失败回退都不能借用旧源读数。
+    if changed then provider, slot, cache = source, secret, {} end
     for key in pairs(cache) do if not indices[key] then cache[key] = nil end end
     local current = act.state.cities[act.state.index]
-    activate(list, current and current.located and located or indices[location(current)] or 1)
+    activate(list, current and current.located and located or indices[location(current)] or 1, changed)
 end
 
 act = island.activity {
     id = "forecast", channel = "forecast", accent = sky_blue, view = view,
     state = { cities = cities(island.settings.cities), index = 1, revision = 0, group_start = 1 },
 }
-island.on("settings", function(settings) apply(settings.cities) end)
+island.on("settings", apply)
 island.on("presentation", function(id, mode)
     if id ~= "forecast" then return end
     visible = mode
     if not visible then stop() end
-    -- 展开体随预报一起发布，滚动画布由宿主按可见性推进；收起仅在需要复位时重发。
+    -- 收起只复位选城分组，保留预报类型和详情；完全隐藏时清除已取消的加载状态。
     local s = act.state
-    if mode ~= "expanded" and (s.details or s.daily or s.group_start ~= 1 or not visible and s.loading) then
-        act:set { loading = visible and s.loading or false, details = false, daily = false, group_start = 1 }
+    if mode ~= "expanded" and (s.group_start ~= 1 or not visible and s.loading) then
+        act:set { loading = visible and s.loading or false, group_start = 1 }
     end
     refresh()
 end)
@@ -598,12 +757,13 @@ island.on("unload", stop)
 local prefs = island.prefs
 local function mount(ctx)
     local query, results, notice, search = "", {}
-    local fix, tick, denied
+    local fix, tick, reverse, denied
     local function cancel_location()
         if not fix then return end
-        tick:cancel()
+        if tick then tick:cancel() end
+        if reverse then reverse() end
         fix:cancel()
-        fix, tick = nil, nil
+        fix, tick, reverse = nil, nil, nil
         if act.state.locating then act:set { locating = false } end
     end
     local function reset()
@@ -621,7 +781,7 @@ local function mount(ctx)
         if ok then
             reset()
             query = ""
-            apply(ctx.settings.cities)
+            apply(ctx.settings)
         else notice, denied = "无法保存城市，请重试", nil end
         ctx.session:set {}
     end
@@ -669,27 +829,42 @@ local function mount(ctx)
         local job, err = gps.request()
         if not job then return failed(err) end
         fix = job
+        -- 取点和查名期间都可能取消或修改列表，写入前再次核对同一请求和设置。
+        local function current()
+            if fix ~= job or not ctx.session:is_open() then return false end
+            if ctx.settings.location_tried == true and unchanged() then return true end
+            cancel_location()
+            ctx.session:set {}
+            return false
+        end
         tick = island.every(250, function()
-            if fix ~= job or not ctx.session:is_open() then return end
-            if ctx.settings.location_tried ~= true or not unchanged() then
-                cancel_location()
-                return ctx.session:set {}
-            end
+            if not tick or not current() then return end
             local point, reason = job:poll()
             if not point and not reason then return end
-            cancel_location()
-            if not point then return failed(reason) end
+            if not point then cancel_location(); return failed(reason) end
             local list, indices, _, index = cities(ctx.settings.cities)
             local duplicate = indices[location(point)]
             if duplicate and duplicate ~= index then
+                cancel_location()
                 notice = "此地点已在关注列表中"
                 return ctx.session:set {}
             end
-            -- 只更新同一个固定地点，保留排序和实体身份，不保存移动轨迹。
+            tick:cancel()
+            tick = nil
+            -- 只用本次设备定位的大致坐标查名；查不到时仅同一坐标可沿用旧名。
+            local previous = duplicate and list[duplicate].name
             point.id, point.located = index and list[index].id or ctx.new_id(), true
-            point.name, point.region = "上次定位", os.date("%Y-%m-%d %H:%M")
+            point.region = "定位于 " .. os.date("%Y-%m-%d %H:%M")
             list[index or #list + 1] = point
-            save(list)
+            local url = "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=%.1f&longitude=%.1f&localityLanguage=zh"
+            reverse = request(url:format(point.latitude, point.longitude), function(data)
+                if not current() then return end
+                -- 不接受接口的 IP 回退，也不用返回的中心点替换天气坐标。
+                point.name = data and data.lookupSource == "coordinates" and (label(data.city) or label(data.locality))
+                    or previous or "上次定位"
+                save(list)
+            end, nil, 3000)
+            if reverse then ctx.session:set {} end
         end)
         if empty(before) then act:set { locating = true } end
         ctx.session:set {}
@@ -754,9 +929,10 @@ local function mount(ctx)
         },
         view = function()
             local list, indices, by_id, located = cities(ctx.settings.cities)
+            local source = selected(ctx.settings)
             -- 输入在失焦时才提交，定位期间先提供切换入口，避免结果覆盖编辑中的文字。
             local rows = {
-                prefs.row { visible = fix ~= nil, title = "正在获取电脑位置…", icon = "Location",
+                prefs.row { visible = fix ~= nil, title = reverse and "正在识别城市…" or "正在获取电脑位置…", icon = "Location",
                     trailing = prefs.action { label = "手动选城", style = "subtle", on_click = "cancel" } },
                 collection(list, by_id),
                 prefs.text { visible = not fix, id = "query", label = "城市名称", value = query, placeholder = "例如 杭州", on_change = "edit" },
@@ -780,12 +956,15 @@ local function mount(ctx)
                 prefs.section { title = "关注的城市", children = rows,
                     actions = { prefs.action { label = fix and "取消定位" or located and "重新定位" or "使用电脑定位",
                         icon = fix and "Dismiss" or "Location", on_click = fix and "cancel" or "locate" } },
-                    description = "拖动排序，启动时显示第一项。电脑定位只保存大致位置，不随设备移动而更新。" },
-                prefs.section { title = "数据来源", description = "向 Open-Meteo 搜索时只发送搜索词，查询天气只发送城市中心或大致位置。免费接口仅限非商业使用。天气值已取整或换算，雨量合计降雨与阵雨。", children = {
-                    prefs.link { label = "天气数据 · Open-Meteo", url = "https://open-meteo.com/" },
+                    description = "拖动排序，启动时显示第一项。电脑定位时将大致坐标发给 BigDataCloud 查询城市名，不随设备移动而更新。" },
+                prefs.section { title = "数据来源", description = "天气查询只向所选天气源发送当前城市的中心坐标或大致位置。天气值已取整或换算。城市搜索由 Open-Meteo 提供，其免费接口仅限非商业使用。", children = {
+                    prefs.setting { key = "provider" },
+                    prefs.setting { key = source.secret, visible = source.secret ~= nil },
+                    prefs.link { label = "天气数据 · " .. source.name, url = source.url },
+                    prefs.link { label = "定位城市名 · BigDataCloud", url = "https://www.bigdatacloud.com/free-api/free-reverse-geocode-to-city-api" },
                     prefs.link { label = "地名数据 · GeoNames", url = "https://www.geonames.org/" },
-                    prefs.link { label = "署名许可 · CC BY 4.0", url = "https://creativecommons.org/licenses/by/4.0/" },
-                    prefs.link { label = "使用条款与隐私", url = "https://open-meteo.com/en/terms" },
+                    prefs.link { label = "Open-Meteo 及地名数据 · CC BY 4.0", url = "https://creativecommons.org/licenses/by/4.0/" },
+                    prefs.link { label = "Open-Meteo 使用条款与隐私", url = "https://open-meteo.com/en/terms" },
                 } },
             } }} }
         end,

@@ -312,8 +312,10 @@ fn post(item: roxmltree::Node<'_, '_>) -> Option<Value> {
     let (post, page) = path.split_once('-')?;
     number(page).filter(|n| *n > 0)?;
     let post = number(post).filter(|n| *n > 0)?.to_string();
+    let category = field("category")
+        .filter(|s| s.len() <= 32 && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
     Some(json!({
-        "id": post, "post": post, "kind": "posts", "unread": true,
+        "id": post, "post": post, "kind": "posts", "unread": true, "category": category,
         "created_at": field("pubDate").filter(|s| s.len() <= 128).and_then(super::transport::unix_seconds),
         "actor": clean(field("creator").unwrap_or("NodeSeek"), 48), "title": clean(field("title")?, 256),
     }))
@@ -627,8 +629,9 @@ mod tests {
 
     #[test]
     fn rss_uses_titles_only_and_rejects_foreign_or_malformed_links() {
-        let rss = r#"<rss xmlns:dc="urn:test"><channel>
+        let rss = r#"<rss xmlns:dc="urn:test"><channel><category>daily</category>
           <item><title>中文 &amp; 测试</title><description>其他内容</description>
+            <category><![CDATA[photo-share]]></category>
             <pubDate>Tue, 15 Dec 2026 13:03:14 GMT</pubDate>
             <dc:creator><![CDATA[作者]]></dc:creator><link>https://www.nodeseek.com/post-19-1</link></item>
           <item><title>伪造</title><link>https://www.nodeseek.com.example.org/post-4-1</link></item>
@@ -637,7 +640,8 @@ mod tests {
         assert_eq!(
             parse("posts", rss.as_bytes()).unwrap(),
             json!({"items":[{
-                "id":"19","post":"19","kind":"posts","title":"中文 & 测试","actor":"作者","created_at":1797339794,"unread":true
+                "id":"19","post":"19","kind":"posts","category":"photo-share",
+                "title":"中文 & 测试","actor":"作者","created_at":1797339794,"unread":true
             }]})
         );
         assert_eq!(

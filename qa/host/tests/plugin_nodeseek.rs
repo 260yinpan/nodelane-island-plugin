@@ -13,14 +13,19 @@ use island_core::{
     },
     arbiter::Owner,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint},
-    prefs::{ActionId, PrefsNode},
+    prefs::{ActionId, PrefsInput, PrefsNode, PrefsPage, SelectValue, SettingValue},
     stage::StageEvent,
     view::{Key, ViewKind},
 };
 use island_script::{
     PluginEvent, PluginHost, PluginRouter, PrefsSession, PrefsUpdate, UnloadResult, discover,
 };
-use std::{fs, os::windows::io::AsRawHandle, path::PathBuf, sync::LazyLock};
+use std::{
+    fs,
+    os::windows::io::AsRawHandle,
+    path::PathBuf,
+    sync::{Arc, LazyLock},
+};
 use support::{Fixture, next};
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0},
@@ -37,7 +42,11 @@ const EMPTY: &str = r#"{"items":[]}"#;
 const AT: &str = r#"at {"items":[{"id":"22","uid":"2","actor":"星夜","kind":"at","title":"冬夜星图","unread":true,"post":"500","floor":"13","comment_id":"123"}]}"#;
 const REPLY: &str = r#"reply {"items":[{"id":"33","uid":"2","actor":"星夜","kind":"reply","title":"冬夜星图","unread":true,"post":"500","floor":"13","comment_id":"123"}]}"#;
 const MESSAGE: &str = r#"message {"items":[{"id":"99","actor":"来信","uid":"2","receiver":"1","title":"一起看星星吗？","unread":true,"kind":"message"}]}"#;
-const POSTS: &str = r#"posts {"items":[{"id":"101","actor":"小云","kind":"posts","post":"101","title":"VPS [云] 小机","unread":true}]}"#;
+const POSTS: &str = r#"posts <rss xmlns:dc="urn:test"><channel><item>
+    <link>https://www.nodeseek.com/post-101-1</link><dc:creator>小云</dc:creator>
+    <category><![CDATA[trade]]></category><title>VPS [云] 小机</title>
+</item></channel></rss>"#;
+const GRAY: u8 = 128;
 
 fn install(native: bool) -> Fixture {
     const LIBS: [&str; 2] = ["json", "nodeseek"];
@@ -53,7 +62,7 @@ fn install(native: bool) -> Fixture {
         .unwrap();
     }
     if !native {
-        // 会话由夹具回放，头像通过同一 luaopen_island_nodeseek 入口加载真实解码器。
+        // 会话由夹具回放，RSS、原帖和头像通过同一入口加载真实解析器。
         fs::copy(
             DLL.join("island_nodeseek.dll"),
             f.dir.join("plugins/island_nodeseek.dll"),
@@ -127,7 +136,14 @@ fn faces(v: &Layout) -> Vec<u8> {
     v.primitives
         .iter()
         .filter_map(|p| match &p.paint {
-            Paint::Image(image, _) => Some(image.bgra[0]),
+            Paint::Image(image, _) => {
+                if image.bgra[0] == GRAY {
+                    assert_eq!(&*image.bgra, &[GRAY, GRAY, GRAY, 255]);
+                    assert_eq!(p.rect.width, p.rect.height);
+                    assert_eq!(p.radius, p.rect.width / 2.);
+                }
+                Some(image.bgra[0])
+            }
             _ => None,
         })
         .collect()
@@ -279,7 +295,7 @@ fn old_unread_has_no_alert_and_new_comments_are_combined() {
     let minimal = layout::minimal(&activity.views, None, &Monospace);
     assert_eq!(faces(&compact), [0]);
     assert_eq!(faces(&minimal), [0]);
-    assert_eq!(faces(&inbox(&cmds)), [0]);
+    assert_eq!(faces(&inbox(&cmds)), [0, GRAY]);
     step(&host, "face2 403");
     let mut overview = inbox(&cmds);
     for kind in ["at", "posts"] {
@@ -342,7 +358,10 @@ fn avatars_follow_each_sender_despite_rejection_and_out_of_order_replies() {
     assert!(step(&host, "face2 403").is_empty());
     assert!(step(&host, "face3 <html>verification</html>").is_empty());
     check_sender(&step(&host, "face4 pixel"), "message", "来信", &[4]);
-    assert_eq!(faces(&inbox(&step(&host, "face1 pixel"))), [1, 4]);
+    assert_eq!(
+        faces(&inbox(&step(&host, "face1 pixel"))),
+        [1, 4, GRAY, GRAY]
+    );
     step(&host, "timer 60000");
     step(&host, QUIET);
     step(&host, "absent face2");
@@ -368,9 +387,9 @@ fn avatar_checks_mime_and_size_before_decoding_and_recovers_on_refresh() {
         assert!(step(&host, &format!("face1 {arg}")).is_empty());
         click(&host, &view, "refresh");
         view = inbox(&empty_round(&host));
-        assert!(faces(&view).is_empty());
+        assert_eq!(faces(&view), [GRAY, GRAY, GRAY]);
     }
-    assert_eq!(faces(&inbox(&step(&host, "face1 svg"))), [0xab]);
+    assert_eq!(faces(&inbox(&step(&host, "face1 svg"))), [0xab, GRAY, GRAY]);
     let list = inbox(&step(&host, "face2 pixel"));
     click(&host, &list, "system");
     click(&host, &inbox(&step(&host, "absent face2")), "back");
@@ -389,7 +408,7 @@ fn corrected_comment_uid_updates_only_its_live_alert_from_cache() {
         step(&host, COUNTS);
         step(&host, &AT.replace(r#""uid":"2","#, invalid));
         step(&host, &format!("reply {EMPTY}"));
-        check_sender(&step(&host, MESSAGE), "at", "星夜", &[]);
+        check_sender(&step(&host, MESSAGE), "at", "星夜", &[GRAY]);
         // 私信已缓存同一个 UID，回复补齐评论者时只更新原提及。
         assert_eq!(channels(&step(&host, "face2 pixel")), ["message"]);
         step(&host, "timer 60000");
@@ -407,7 +426,9 @@ fn corrected_comment_uid_updates_only_its_live_alert_from_cache() {
 
 #[test]
 fn keyword_posts_are_newer_than_baseline_and_use_literal_titles() {
-    let f = files(&format!("{SIGNED}\nkeywords = ['vps [云]']"));
+    let f = files(&format!(
+        "{SIGNED}\npost_rules = [{{id='one', scope='all', keywords=['vps [云]']}}]"
+    ));
     let mut host = f.start();
     empty_round(&host);
     assert!(channels(&step(&host, POSTS)).is_empty());
@@ -448,8 +469,71 @@ fn keyword_posts_are_newer_than_baseline_and_use_literal_titles() {
 }
 
 #[test]
+fn rss_rules_keep_keywords_with_their_boards_and_reset_on_a_board_change() {
+    let f = files(&format!(
+        "{SIGNED}\n{NO_MESSAGES}\npost_rules = [
+            {{id='a', scope='selected', categories=['trade','tech'], keywords=[' VPS ', '主机']}},
+            {{id='b', scope='selected', categories=['photo-share'], keywords=['相册']}},
+            {{id='c', scope='all', keywords=['抽奖']}}
+        ]"
+    ));
+    let mut host = f.start();
+    step(&host, PROFILE);
+    assert!(!inbox_activity(&step(&host, POSTS)).active);
+    step(&host, "face1 pixel");
+    for (id, board, title, expected) in [
+        ("102", "daily", "VPS", false),
+        ("103", "trade", "相册", false),
+        ("104", "tech", "vPs 方案", true),
+        ("105", "trade", "主机", true),
+        ("106", "photo-share", "相册", true),
+        ("107", "dev", "抽奖", true),
+        ("108", "trade", "VPS 主机抽奖", true),
+        ("109", "promotion", "抽奖", false),
+        ("110", "", "抽奖", false),
+    ] {
+        step(&host, "timer 60000");
+        let xml = POSTS
+            .replace("101", id)
+            .replace("trade", board)
+            .replace("VPS [云] 小机", title);
+        let cmds = step(&host, &xml);
+        if expected {
+            assert_eq!(channels(&cmds), ["posts"]);
+            let a = alert(&cmds, "posts");
+            let v = layout::expanded(&a.views, a.views.expanded.size, 1280., &Monospace);
+            assert!(has(&v, title) && !has(&v, "共 2 条"));
+            step(&host, &format!("post{id} 403"));
+        } else {
+            assert!(channels(&cmds).is_empty());
+            step(&host, &format!("absent post{id}"));
+        }
+    }
+    let mut settings = host.plugins()[0].settings.clone();
+    settings["post_rules"][0]["categories"] = vec!["daily"].into();
+    // SAFETY: 只替换本测试临时插件的板块，保留同一组关键词。
+    unsafe { host.update_settings("nodeseek", settings.clone(), None) }.unwrap();
+    let daily = POSTS.replace("trade", "daily");
+    let baseline = step(&host, &daily.replace("101", "111"));
+    assert!(channels(&baseline).is_empty() && !inbox_activity(&baseline).active);
+    step(&host, "timer 60000");
+    assert_eq!(
+        channels(&step(&host, &daily.replace("101", "112"))),
+        ["posts"]
+    );
+    settings["post_rules"] = toml::Value::Array(vec![]);
+    // SAFETY: 仅清除夹具的规则，检查订阅和未读一同停止。
+    unsafe { host.update_settings("nodeseek", settings, None) }.unwrap();
+    assert!(!inbox_activity(&step(&host, "absent posts")).active);
+    step(&host, "absent post112");
+    assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
+}
+
+#[test]
 fn keyword_posts_reuse_sender_avatars_and_only_the_opened_post_is_read() {
-    let f = files(&format!("{SIGNED}\n{NO_MESSAGES}\nkeywords = ['vps']"));
+    let f = files(&format!(
+        "{SIGNED}\n{NO_MESSAGES}\npost_rules = [{{id='one', scope='all', keywords=['vps']}}]"
+    ));
     let mut host = f.start();
     step(&host, PROFILE);
     step(&host, POSTS);
@@ -457,12 +541,14 @@ fn keyword_posts_reuse_sender_avatars_and_only_the_opened_post_is_read() {
     step(&host, "timer 60000");
     let posts = step(
         &host,
-        r#"posts {"items":[
-        {"id":"103","actor":"小云","kind":"posts","post":"103","title":"VPS 甲","unread":true,"created_at":1799999700},
-        {"id":"102","actor":"小云","kind":"posts","post":"102","title":"VPS 乙","unread":true}
-    ]}"#,
+        r#"posts <rss xmlns:dc="urn:test"><channel>
+        <item><link>https://www.nodeseek.com/post-103-1</link><dc:creator>小云</dc:creator>
+            <title>VPS 甲</title><category>trade</category><pubDate>Fri, 15 Jan 2027 07:55:00 GMT</pubDate></item>
+        <item><link>https://www.nodeseek.com/post-102-1</link><dc:creator>小云</dc:creator>
+            <title>VPS 乙</title><category>tech</category></item>
+        </channel></rss>"#,
     );
-    check_sender(&posts, "posts", "小云", &[]);
+    check_sender(&posts, "posts", "小云", &[GRAY]);
     // 两个原帖的 temp-script 都指向小云（UID 7），先返回的旧帖拿到头像。
     step(
         &host,
@@ -563,7 +649,7 @@ fn private_messages_respect_recipient_and_recover_after_failure() {
     assert!(has(&inbox(&fresh), "晚霞") && has(&inbox(&fresh), "1 条未读"));
     assert!(step(&host, "!face1 pixel").is_empty());
     assert!(step(&host, "!face2 pixel").is_empty());
-    assert_eq!(faces(&inbox(&step(&host, "face4 pixel"))), [4]);
+    assert_eq!(faces(&inbox(&step(&host, "face4 pixel"))), [4, GRAY]);
     assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
 }
 
@@ -598,15 +684,19 @@ fn account(session: &PrefsSession, text: &str, i: usize) -> ActionId {
     section_action(session, 0, text, i)
 }
 
+fn prefs_page(session: &PrefsSession) -> Arc<PrefsPage> {
+    // SAFETY: 句柄由借用的偏好会话拥有，等待期间保持有效。
+    let wake = unsafe { WaitForSingleObject(HANDLE(session.wake_handle().as_raw_handle()), 5000) };
+    assert_eq!(wake, WAIT_OBJECT_0);
+    let Some(PrefsUpdate::Page(page)) = session.try_take() else {
+        panic!("偏好页加载失败")
+    };
+    page
+}
+
 fn section_action(session: &PrefsSession, section: usize, text: &str, i: usize) -> ActionId {
     loop {
-        // SAFETY: 句柄由借用的偏好会话拥有，等待期间保持有效。
-        let wake =
-            unsafe { WaitForSingleObject(HANDLE(session.wake_handle().as_raw_handle()), 5000) };
-        assert_eq!(wake, WAIT_OBJECT_0);
-        let Some(PrefsUpdate::Page(page)) = session.try_take() else {
-            panic!("偏好页加载失败")
-        };
+        let page = prefs_page(session);
         let PrefsNode::Section {
             actions,
             description,
@@ -849,6 +939,10 @@ fn editable(f: &Fixture) -> PluginHost {
     router.set_draft_writer(move |draft| {
         let mut settings = defaults.clone();
         settings.extend(draft.settings.clone());
+        if draft.settings.contains_key("post_rules") {
+            assert!(draft.secrets.is_empty());
+            return Ok(settings);
+        }
         assert_eq!(draft.secrets.len(), 1);
         assert!(!draft.settings.to_string().contains("v2:"));
         if let Some(value) = draft.secrets.values().next().unwrap() {
@@ -861,6 +955,77 @@ fn editable(f: &Fixture) -> PluginHost {
     // SAFETY: 仅加载本地临时目录中的已知夹具。
     unsafe { host.load(spec, None) }.unwrap();
     host
+}
+
+#[test]
+fn post_editor_offers_all_or_nine_fixed_boards_without_a_login() {
+    let f = files("");
+    let mut host = editable(&f);
+    let s = host.router().open_preferences("nodeseek").unwrap().unwrap();
+    let page = prefs_page(&s);
+    let PrefsNode::Section { actions, .. } = page.tabs[1].children[1].content() else {
+        panic!("缺少监控规则")
+    };
+    assert!(s.action(actions[0].on_click.clone(), None));
+    let change = |p: &PrefsPage, i: usize, value| {
+        let PrefsNode::Input { on_change, .. } = p.subview.as_ref().unwrap().children[i].content()
+        else {
+            panic!("缺少规则字段")
+        };
+        assert!(s.action(on_change.clone(), Some(value)));
+        prefs_page(&s)
+    };
+    let tags = |values: &[&str]| {
+        SettingValue::Array(
+            values
+                .iter()
+                .map(|v| SettingValue::String((*v).into()))
+                .collect(),
+        )
+    };
+    let edit = change(&prefs_page(&s), 0, tags(&["云", "VPS"]));
+    let fields = &edit.subview.as_ref().unwrap().children;
+    assert_eq!(fields.len(), 2);
+    assert!(matches!(fields[1].content(), PrefsNode::Input {
+        field: PrefsInput::Select { value: SelectValue::String(scope), .. }, ..
+    } if scope == "all"));
+    let edit = change(&edit, 1, SettingValue::String("selected".into()));
+    let draft = edit.subview.as_ref().unwrap();
+    let PrefsNode::Input {
+        field: PrefsInput::MultiSelect { options, .. },
+        ..
+    } = draft.children[2].content()
+    else {
+        panic!("缺少板块多选")
+    };
+    assert_eq!(
+        options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(),
+        [
+            "日常", "技术", "情报", "测评", "交易", "拼车", "Dev", "贴图", "曝光"
+        ]
+    );
+    // 指定板块后不能把空选区保存为全站监控。
+    assert!(s.action(draft.footer_actions[0].on_click.clone(), None));
+    let edit = change(&prefs_page(&s), 2, tags(&["trade", "photo-share"]));
+    assert!(
+        s.action(
+            edit.subview.as_ref().unwrap().footer_actions[0]
+                .on_click
+                .clone(),
+            None
+        )
+    );
+    let saved = prefs_page(&s);
+    let PrefsNode::Section { children, .. } = saved.tabs[1].children[1].content() else {
+        panic!()
+    };
+    let PrefsNode::Collection { items, .. } = children[0].content() else {
+        panic!()
+    };
+    assert_eq!(items[0].title, "云、VPS");
+    assert_eq!(items[0].subtitle.as_deref(), Some("交易、贴图"));
+    step(&host, "idle");
+    assert_eq!(host.unload("nodeseek"), UnloadResult::Exited);
 }
 
 #[test]

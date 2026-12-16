@@ -13,7 +13,7 @@ use island_core::{
     arbiter::Owner,
     geometry::Viewport,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
-    stage::{Gesture, Input, StageEvent},
+    stage::{Gesture, Input, NavigationKey, StageEvent},
     view::{Color, Rect, SeriesKind, Size, SymbolId},
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
@@ -48,6 +48,7 @@ fn discover_reads_the_media_header_settings_and_channel() {
     );
     assert_eq!(spec.author.as_deref(), Some("NodeLane"));
     assert_eq!(spec.api, 1);
+    assert_eq!(spec.min_host.as_deref(), Some("0.4.4"));
     assert_eq!(
         spec.settings,
         toml::Table::from_iter([
@@ -1234,6 +1235,66 @@ fn wheel_selects_lyrics_and_keeps_the_page_through_a_player_gap() {
         });
         assert!(visible, "换曲后仍应显示{text}的歌词");
     }
+}
+
+#[test]
+fn reopening_remembers_the_last_page_and_details_without_reversing_navigation() {
+    let p = Playback::with_session("plain", Clock::Virtual, "");
+    p.present(Some(Presentation::Expanded));
+    p.click(&expanded(&p.snapshot()), "fold");
+    let (mut stage, mut now) = open_stage(&p, p.snapshot());
+    let turn = |stage: &mut Stage<Monospace>| {
+        let event = stage.drain_events().next().unwrap();
+        assert!(matches!(event, StageEvent::PageChanged(_)));
+        assert!(p.host.route(event));
+        p.sync();
+        assert!(p.host.drain().is_empty(), "翻页时不应重排");
+    };
+    let showing_lyrics = |stage: &Stage<Monospace>| {
+        let mut lyrics = false;
+        stage.draw_commands(|cmd| {
+            lyrics |=
+                matches!(cmd.paint, Paint::Text(run) if &*run.text.content == "正在匹配歌词…");
+        });
+        lyrics
+    };
+    let point = stage.frame().blobs.last().unwrap().contour.center;
+    stage.handle(Input::Wheel { point, delta: -120 }, now);
+    turn(&mut stage);
+    settle(&mut stage, &mut now);
+    assert!(showing_lyrics(&stage));
+
+    stage.handle(Input::OutsideDown, now);
+    p.present(Some(Presentation::Compact));
+    stage.handle(Input::Command(p.host.try_recv().unwrap()), now);
+    p.session("track:新歌");
+    let compact = p.snapshot();
+    assert_folded(&compact, true);
+    stage.handle(Input::Command(HostCommand::Upsert(Box::new(compact))), now);
+    settle(&mut stage, &mut now);
+    // 键盘没有 Compact 命中图元，须在收到 expanded 之前就能打开歌词。
+    stage.handle(Input::BeginNavigation, now);
+    stage.handle(Input::Key(NavigationKey::Enter), now);
+    settle(&mut stage, &mut now);
+    assert!(showing_lyrics(&stage));
+    p.present(Some(Presentation::Expanded));
+    stage.handle(Input::Command(p.host.try_recv().unwrap()), now);
+    settle(&mut stage, &mut now);
+    assert!(showing_lyrics(&stage));
+    stage.handle(Input::Key(NavigationKey::PageUp), now);
+    turn(&mut stage);
+    settle(&mut stage, &mut now);
+    assert!(!showing_lyrics(&stage));
+
+    p.present(None);
+    p.session("closed");
+    p.advance(1800);
+    assert_eq!(p.host.drain(), [HostCommand::End(playback_id())]);
+    p.session("plain");
+    let next = p.snapshot();
+    assert_folded(&next, true);
+    let (reopened, _) = open_stage(&p, next);
+    assert!(!showing_lyrics(&reopened));
 }
 
 #[test]

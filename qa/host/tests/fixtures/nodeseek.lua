@@ -105,7 +105,8 @@ island.on("step", function(input)
     island.activity { id = "receipt" }
 end)
 return {
-    -- 仅解析原帖或 SVG 时加载真实模块，避免所有 VM 同时加载网络模块。
+    -- 仅解析 RSS、原帖或 SVG 时加载真实模块，避免所有 VM 同时加载网络模块。
+    posts = function(body) return require("island_nodeseek").posts(body) end,
     post_uid = function(...) return require("island_nodeseek").post_uid(...) end,
     avatar_png = function(bytes) return require("island_nodeseek").avatar_png(bytes) end,
     open = function(profile, kind, id, floor)
@@ -130,5 +131,4 @@ return {
     close = function() auth, worker = nil, false end,
     authorization = function() return auth end,
     retry_after = function(value) return tonumber(value) * 1000 end,
-    posts = function(body) return body end,
 }

@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          nodeseek
 @name        NodeSeek
-@description 每日签到，查看鸡腿和等级，接收提及、回复、私信、系统通知和关键词新帖
-@version     0.2.0
+@description 每日签到，查看鸡腿和等级，接收提及、回复、私信、系统通知，按板块和关键词监控新帖
+@version     0.2.1
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -18,7 +18,7 @@ at = { type = "toggle", label = "@我的", default = true }
 reply = { type = "toggle", label = "回复我的", default = true }
 message = { type = "toggle", label = "私信", default = true, description = "显示发件人和简短正文。已超时的提醒可在待阅中单独清除。" }
 system = { type = "toggle", label = "系统通知", default = true }
-keywords = { type = "tags", item_type = "string", label = "新帖标题关键词", default = [], unique = true, max_items = 32, description = "命中任一关键词时提醒，忽略英文字母大小写。留空不监控。" }
+post_rules = { type = "custom", label = "新帖监控规则", default = [] }
 ==/Settings==
 
 ==Channels==
@@ -32,6 +32,7 @@ posts = { kind = "alert", label = "关键词新帖", level = "banner" }
 ]]
 local ns, http, json = require "island.nodeseek", require "island.http", require "island.json"
 local ui, p, prefs = island.ui, require "island.presentation", island.prefs
+local f = require "island.forms"
 local color = p.color
 local kinds = { "at", "reply", "message", "system", "posts" }
 local labels = { at = "@我的", reply = "回复", message = "私信", system = "系统", posts = "新帖" }
@@ -46,21 +47,66 @@ local limited = "请求受限，将按网站要求稍后重试"
 local open_failed = "无法打开默认浏览器"
 local max_wait_s = 366 * 24 * 3600
 
+-- 固定使用公开 RSS 的九个板块，不随本轮返回的帖子变化。
+local boards = {
+    { value = "daily", label = "日常" }, { value = "tech", label = "技术" },
+    { value = "info", label = "情报" }, { value = "review", label = "测评" },
+    { value = "trade", label = "交易" }, { value = "carpool", label = "拼车" },
+    { value = "dev", label = "Dev" }, { value = "photo-share", label = "贴图" },
+    { value = "expose", label = "曝光" },
+}
+local board_names = {}
+for _, board in ipairs(boards) do board_names[board.value] = board.label end
+
+local function post_filters(rules)
+    local filters, signature = {}, {}
+    local function add(id, words)
+        for _, word in ipairs(words) do
+            local term = type(word) == "string" and word:match("^%s*(.-)%s*$"):lower()
+            if term and term ~= "" then
+                filters[id] = filters[id] or {}
+                filters[id][term] = true
+                -- 加长度区分关键词里的分隔符，其他偏好变化时保留新帖起点。
+                signature[#signature + 1] = id .. ":" .. #term .. ":" .. term
+            end
+        end
+    end
+    -- 无效或空的指定范围不能退化为全部板块。
+    for _, rule in ipairs(type(rules) == "table" and rules or {}) do
+        if type(rule) == "table" and type(rule.keywords) == "table" then
+            if rule.scope == "all" then add("all", rule.keywords)
+            elseif rule.scope == "selected" and type(rule.categories) == "table" then
+                for _, id in ipairs(rule.categories) do
+                    if board_names[id] then add(id, rule.keywords) end
+                end
+            end
+        end
+    end
+    return filters, table.concat(signature)
+end
+
+local filters, filter_key = post_filters(cfg.post_rules)
+
 local function show_page()
     if page and page:is_open() then page:set {} end
 end
 
 local function enabled(kind)
     if kind ~= "posts" then return cfg[kind] end
-    for _, word in ipairs(cfg.keywords) do if word:find("%S") then return true end end
+    return next(filters) ~= nil
 end
 
-local function matches(title)
-    local text = title:lower()
-    for _, word in ipairs(cfg.keywords) do
-        local term = word:match("^%s*(.-)%s*$")
-        if term ~= "" and text:find(term:lower(), 1, true) then return true end
-    end
+local function contains(terms, text)
+    if not terms then return false end
+    for term in pairs(terms) do if text:find(term, 1, true) then return true end end
+    return false
+end
+
+local function matches(row)
+    -- 「全部」也只覆盖固定的九个板块，忽略缺失或未知的板块标识。
+    if not board_names[row.category] then return false end
+    local text = row.title:lower()
+    return contains(filters.all, text) or contains(filters[row.category], text)
 end
 
 -- 系统会话编号只用于跳转。公开原帖可以确认楼主是本人。
@@ -68,12 +114,15 @@ local function sender(s, row)
     if row.kind == "posts" or (row.kind ~= "system" and row.uid ~= s.uid) then return row.uid end
 end
 
+local function category_icon(kind, size)
+    if kind == "at" then return ui.text("@", { color = tints.at, style = "title" }) end
+    return ui.symbol(icons[kind], { size = math.min(size, 26), color = tints[kind] })
+end
+
 local function avatar(s, uid, kind, size, key)
+    if kind == "system" then return category_icon(kind, size) end
     local photo = uid and s.faces[uid]
-    if photo and photo[size] then return photo[size] end
-    local tint = tints[kind] or color.accent
-    if kind == "at" then return ui.text("@", { key = key, color = tint, style = "title" }) end
-    return ui.symbol(icons[kind] or "Bell", { key = key, size = math.min(size, 26), color = tint })
+    return photo and photo[size] or ui.image(nil, { key = key, size = size, corner = size / 2, placeholder = "#808080" })
 end
 
 local function counter(count, key)
@@ -129,7 +178,7 @@ local function view(s)
             local label = labels[kind]
             categories[#categories + 1] = ui.vstack { spacing = 5, frame = { w = "fill" },
                 ui.zstack { align = "end", frame = { w = 52, h = 46 },
-                    ui.button(avatar(s, nil, kind, 20), function()
+                    ui.button(category_icon(kind, 20), function()
                         s.focus = kind
                         publish()
                     end, { key = kind, frame = { w = 48, h = 44 }, accent = tint,
@@ -433,14 +482,14 @@ local function merge(s, source, rows, fresh)
         local kind, key = row.kind, identity(row)
         local last = s.latest[kind]
         local other = source ~= "message" or (row.receiver == s.uid and row.uid ~= s.uid)
-        local match = source ~= "posts" or (last and matches(row.title))
         if enabled(kind) and other and newer(row.id, high[kind] or last) then high[kind] = row.id end
         local prior = known[key]
         -- 同一评论可同时出现在提及和回复中，只按确切评论编号和作者补齐缺失的头像编号。
         if prior and row.comment_id and prior.actor == row.actor and not sender(s, prior) and sender(s, row) then
             set_sender(s, prior, row.uid)
             updated = true
-        elseif enabled(kind) and other and match and row.unread and newer(row.id, last) and not prior then
+        elseif enabled(kind) and other and row.unread and newer(row.id, last) and not prior
+            and (source ~= "posts" or (last and matches(row))) then
             if kind == "system" and not cfg.message then row.title = "打开 NodeSeek 查看系统消息" end
             row.key = key
             known[key] = row
@@ -805,46 +854,78 @@ local function logout(ctx)
     end)
 end
 
-island.preferences { mount = function(ctx)
+local function account_section(ctx)
     page = ctx.session
-    return { view = function()
-        local label = gate == "verify" and "验证并同步" or (profile and "重新登录并同步" or "登录并同步")
-        local login_action = not clearing and prefs.action { label = label, style = "primary", disabled = authorizing or gate == "limited",
-            on_click = function() login(ctx) end }
-        local clear = profile and prefs.action { label = "退出并清除", style = "destructive", loading = clearing == true,
-            on_click = function() logout(ctx) end } or nil
-        local s = state
-        local info = notice or (s and ("已登录 · 等级 Lv." .. (s.level or "—") .. " · 鸡腿 " .. (s.coin or "—") .. " 个")
-            or "在独立的 Edge WebView2 窗口登录 NodeSeek，成功后自动同步消息和新帖。")
-        local sign = s and not (s.day == today() and s.signed) and prefs.action {
-            label = "立即签到", loading = s.checking, disabled = gate ~= nil or s.loading,
-            on_click = function()
-                if s ~= state or gate or s.checking or s.loading or (s.day == today() and s.signed) then return end
-                pause()
-                refresh(true, s)
-            end,
-        }
-        return prefs.page { tabs = {{ id = "account", title = "社区消息", children = {
-            prefs.section { title = state and state.name or "NodeSeek", description = info,
-                actions = clearing and { clear } or { login_action, clear }, children = {
-                    prefs.row { title = "专用会话由当前 Windows 用户加密保存",
-                        description = "帖子和私信在默认浏览器打开，可能需要单独登录。" },
-                } },
-            prefs.section { title = "每日签到", description = s and sign_status(s) or "登录后可签到",
-                actions = sign and { sign } or nil,
-                children = { prefs.settings_section { keys = { "auto_sign", "sign_mode" } } } },
-            prefs.section { title = "计入未读并提醒",
-                description = "退出会清除专用会话、网页资料和本机未读。待阅仍可能包含私信片段，可逐条清除，停用或重载插件也会清除。",
-                children = { prefs.settings_section { keys = { "at", "reply", "message", "system" } } } },
-            prefs.section { title = "监控新帖", description = "从公开 RSS 订阅，只检查标题。首次同步仅记录起点。",
-                children = { prefs.setting { key = "keywords" } } },
-        } }} }
-    end, close = function() page = nil end }
-end }
+    local label = gate == "verify" and "验证并同步" or (profile and "重新登录并同步" or "登录并同步")
+    local login_action = not clearing and prefs.action { label = label, style = "primary", disabled = authorizing or gate == "limited",
+        on_click = function() login(ctx) end }
+    local clear = profile and prefs.action { label = "退出并清除", style = "destructive", loading = clearing == true,
+        on_click = function() logout(ctx) end } or nil
+    local s = state
+    local info = notice or (s and ("已登录 · 等级 Lv." .. (s.level or "—") .. " · 鸡腿 " .. (s.coin or "—") .. " 个")
+        or "在独立的 Edge WebView2 窗口登录 NodeSeek，成功后自动同步消息和新帖。")
+    return prefs.section { title = s and s.name or "NodeSeek", description = info,
+        actions = clearing and { clear } or { login_action, clear }, children = {
+            prefs.row { title = "专用会话由当前 Windows 用户加密保存",
+                description = "帖子和私信在默认浏览器打开，可能需要单独登录。" },
+        } }
+end
+
+local function sign_section()
+    local s = state
+    local sign = s and not (s.day == today() and s.signed) and prefs.action {
+        label = "立即签到", loading = s.checking, disabled = gate ~= nil or s.loading,
+        on_click = function()
+            if s ~= state or gate or s.checking or s.loading or (s.day == today() and s.signed) then return end
+            pause()
+            refresh(true, s)
+        end,
+    }
+    return prefs.section { title = "每日签到", description = s and sign_status(s) or "登录后可签到",
+        actions = sign and { sign } or nil,
+        children = { prefs.settings_section { keys = { "auto_sign", "sign_mode" } } } }
+end
+
+local post_rules = f.entities {
+    key = "post_rules", title = "监控规则", add_label = "添加规则",
+    editor = f.form { title = "新帖监控规则", fields = {
+        f.tags("keywords", "标题关键词", { required = true, validate = function(words)
+            if #words > 32 then return "每条规则最多添加 32 个关键词" end
+            for _, word in ipairs(words) do
+                if type(word) ~= "string" or not word:find("%S") then return "关键词不能为空" end
+            end
+        end }),
+        f.select("scope", "监控范围", { options = {
+            { value = "all", label = "全部板块" }, { value = "selected", label = "指定板块" },
+        } }),
+        f.multiselect("categories", "板块（可多选）", { options = boards, required = true, visible_when = { scope = "selected" } }),
+    } },
+    item = function(rule)
+        local names = {}
+        for i, id in ipairs(rule.categories or {}) do names[i] = board_names[id] or id end
+        return { title = table.concat(rule.keywords, "、"),
+            subtitle = rule.scope == "all" and "全部板块" or table.concat(names, "、") }
+    end,
+}
+
+island.preferences { mount = f.page { close = function() page = nil end, tabs = {
+    { id = "account", title = "社区消息", children = {
+        account_section, sign_section,
+        prefs.section { title = "计入未读并提醒",
+            description = "退出会清除专用会话、网页资料和本机未读。待阅仍可能包含私信片段，可逐条清除，停用或重载插件也会清除。",
+            children = { prefs.settings_section { keys = { "at", "reply", "message", "system" } } } },
+    } },
+    { id = "posts", title = "监控新帖", children = {
+        prefs.row { title = "所选板块的新帖标题含任一关键词时提醒，英文不区分大小写。",
+            description = "仅监控公开 RSS 的 9 个板块。首次同步和修改规则后的首轮同步不提醒。删除全部规则可停止监控。" },
+        post_rules,
+    } },
+} } }
 
 island.on("settings", function(settings)
-    local previous = cfg
+    local previous, previous_key = cfg, filter_key
     cfg = settings
+    filters, filter_key = post_filters(cfg.post_rules)
     if slot ~= account_slot(cfg) then return restore() end
     if clearing or authorizing or not profile or (gate and gate ~= "limited") then return end
     if not gate then pause() end
@@ -853,7 +934,7 @@ island.on("settings", function(settings)
         s.focus, s.loading = nil, false
         for _, kind in ipairs(kinds) do
             if not enabled(kind) or (kind == "system" and previous.message and not cfg.message)
-                or (kind == "posts" and table.concat(previous.keywords, "\n") ~= table.concat(cfg.keywords, "\n")) then
+                or (kind == "posts" and previous_key ~= filter_key) then
                 if alerts[kind] then alerts[kind].handle:dismiss(); alerts[kind] = nil end
                 for i = #s.rows, 1, -1 do if s.rows[i].kind == kind then table.remove(s.rows, i) end end
                 s.latest[kind] = nil

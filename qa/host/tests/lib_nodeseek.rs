@@ -42,7 +42,7 @@ fn dll_validates_targets_and_releases_the_worker_on_close_and_unload() {
         assert(not ns.posts("<invalid/>"))
         assert(not ns.post_uid("<html/>", "3", "作者"))
         local json = assert(ns.posts("<rss><channel><item><title>test</title><link>https://www.nodeseek.com/post-3-1</link></item></channel></rss>"))
-        assert(json:find("test", 1, true))
+        assert(json:find("test", 1, true) and json:find('"category":null', 1, true))
         assert(not ns.request(id, "not-a-source", function() end))
         local kinds = {"counts", "attendance", "sign_fixed", "sign_random"}
         local function check(i)

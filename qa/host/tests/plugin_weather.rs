@@ -12,7 +12,7 @@ use island_core::{
     arbiter::Owner,
     geometry::Contour,
     layout::{self, CompactKind, Layout, Monospace, Paint, Primitive, Slot},
-    prefs::{Action, PrefsNode, SettingValue},
+    prefs::{Action, PrefsNode, PrefsPage, SettingType, SettingValue},
     stage::StageEvent,
     view::{CanvasOp, CanvasScroll, Rect, Size},
 };
@@ -20,7 +20,12 @@ use island_script::{
     PluginEvent, PluginHost, PluginRouter, PrefsSession, PrefsUpdate, SettingsUpdate, UnloadResult,
     discover,
 };
-use std::{fs, os::windows::io::AsRawHandle, sync::mpsc, time::Duration};
+use std::{
+    fs,
+    os::windows::io::AsRawHandle,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 use support::{Fixture, next};
 use windows::Win32::{
     Foundation::{HANDLE, WAIT_OBJECT_0},
@@ -48,8 +53,33 @@ const REPORT: &str = r#"forecast {
         "precipitation_probability":[98,85,null,75,30,0,9],"rain":[44,2.1,1.3,null,0.4,0,0.1],"showers":[0,0.3,0.2,0,0,0,0.1]}
 }"#;
 
+const REALTIME: &str = r#"realtime {"code":200,"data":{
+    "obsTime":"2026-12-31T22:37+08:00","temp":"-1","icon":"104","text":"阴","feelsLike":"-4",
+    "windDir":"西北风","windSpeed":"11","humidity":"33","pressure":"1022","vis":"30"}}"#;
+const HOURLY: &str = r#"24h {"code":200,"data":[
+    {"fxTime":"2026-12-31T23:00+08:00","temp":"-2","icon":"150","pop":"3","precip":"0.0"},
+    {"fxTime":"2027-01-01T00:00+08:00","temp":"-3","icon":"400","pop":"78","precip":"1.2"},
+    null,{"fxTime":"bad","temp":"99","icon":"100","pop":"31"},
+    {"fxTime":"2027-01-01T03:00+08:00","temp":"-7","icon":"151","pop":"110","precip":"-1"},
+    {"fxTime":"2027-01-01T04:00+08:00","temp":"-8","icon":"302","pop":"0","precip":"2.3"},
+    {"fxTime":"2027-01-01T05:00+08:00","temp":"-9","icon":"104"}]}"#;
+const DAILY: &str = r#"7d {"code":200,"data":[
+    {"fxDate":"2026-12-31","tempMin":"-4","tempMax":"0","sunrise":"07:25","sunset":"17:15","uvIndex":"1"},
+    {"fxDate":"2027-01-01","tempMin":"-5","tempMax":"4","iconDay":"101","precip":"12.3"},
+    null,{"fxDate":"2027-01-03","tempMin":"-2","tempMax":"7","iconDay":"100","precip":"0.0"},
+    {"fxDate":"2027-01-04","iconDay":"999"},{"fxDate":"2027-01-05","iconDay":"501"},
+    {"fxDate":"2027-01-06","tempMin":"-6","tempMax":"9","iconDay":"400","precip":"0.1"}]}"#;
+
 const HTTP: &str = r#"
 local pending, late, urls, now = {}, {}, {}, 1700000000
+local key, fail_start
+island.secrets.get = function(slot)
+    assert(island.settings.provider == "stoeaves")
+    assert(slot == (island.settings.stoeaves_key == "" and "stoeaves_key" or island.settings.stoeaves_key))
+    if key == "invalid" then return "bad\r\nX-Test: invalid" end
+    if key == "error" then error("credential detail") end
+    return key
+end
 local function schedule(id, fn)
     assert(not pending[id], id)
     pending[id] = fn
@@ -85,6 +115,8 @@ end
 island.on("step", function(input)
     local id, data = input:match("^(%S+)%s*(.*)$")
     if id == "idle" then assert(not next(pending) and not fix)
+    elseif id == "key" then key = data ~= "" and data or nil
+    elseif id == "fail_start" then fail_start = data
     elseif id == "deny" then denied = true
     elseif id == "attempts" then assert(attempts == tonumber(data))
     elseif id == "fix" or id == "!fix" then
@@ -105,12 +137,19 @@ island.on("step", function(input)
     island.activity {id = "receipt"}
 end)
 return { request_async = function(opts, callback)
-    assert(opts.timeout_ms <= 10000 and not opts.body and not opts.headers)
+    assert(opts.timeout_ms <= 10000 and not opts.body and not opts.follow_redirects)
     local url = opts.url
     urls[#urls + 1] = url
     local id = url:match("^https://geocoding%-api%.open%-meteo%.com/v1/(search)%?")
         or url:match("^https://api%.open%-meteo%.com/v1/(forecast)%?")
-    assert(id)
+        or url:match("^https://api%.bigdatacloud%.net/data/(reverse)%-geocode%-client%?latitude=%-?%d+%.%d&longitude=%-?%d+%.%d&localityLanguage=zh$")
+    if not id then
+        id = url:match("^https://api%.stoeaves%.com/weather/(%w+)%?lat=%-?%d+%.%d+&lon=%-?%d+%.%d+$")
+        assert(id == "realtime" or id == "24h" or id == "7d")
+        if key then assert(opts.headers.Authorization == "Bearer " .. key)
+        else assert(not opts.headers) end
+    else assert(not opts.headers) end
+    if fail_start == id or fail_start == "all" then return nil, "private detail" end
     if id == "forecast" then
         assert(url:find("forecast_hours=7", 1, true) and url:find("wind_speed_unit=ms", 1, true))
         assert(url:find("hourly=temperature_2m,weather_code,is_day", 1, true) and url:find("timezone=auto", 1, true))
@@ -138,6 +177,18 @@ fn present(host: &PluginHost, mode: Option<Presentation>) {
         "weather",
         PluginEvent::Presentation("forecast".into(), mode)
     ));
+}
+
+fn change(host: &mut PluginHost, settings: &str) {
+    let spec = &host.plugins()[0];
+    let mut values = spec.settings.clone();
+    values.extend(settings.parse::<toml::Table>().unwrap());
+    let settings = spec.validate_settings(&values).unwrap();
+    // SAFETY: 本次更新只重用隔离目录中的受信任脚本和 DLL。
+    assert_eq!(
+        unsafe { host.update_settings("weather", settings, None) }.unwrap(),
+        SettingsUpdate::Applied
+    );
 }
 
 fn step(host: &PluginHost, input: &str) -> Option<Box<ActivitySnapshot>> {
@@ -242,7 +293,17 @@ fn click(host: &PluginHost, view: &Layout, label: &str) {
 #[test]
 #[ignore = "使用公开的杭州中心坐标验证 Open-Meteo 和实际异步 HTTP 模块"]
 fn live_forecast_and_unload_during_refresh() {
-    let f = files(CITIES, true);
+    live_forecast(CITIES, "降水概率");
+}
+
+#[test]
+#[ignore = "使用公开的杭州中心坐标和匿名 StoneLeaves 接口验证并发请求与卸载"]
+fn live_stoeaves_forecast_and_unload_during_refresh() {
+    live_forecast(&format!("{CITIES}provider = 'stoeaves'"), "降水 mm");
+}
+
+fn live_forecast(config: &str, daily_metric: &str) {
+    let f = files(config, true);
     let mut host = f.start();
     present(&host, Some(Presentation::Expanded));
     loop {
@@ -253,17 +314,20 @@ fn live_forecast_and_unload_during_refresh() {
         assert!(!has(&view, "暂时无法获取天气，请重试"));
         if has(&view, "降水概率") {
             readings(&view, &["杭州", "气温", "最高", "最低"]);
-            assert!(
-                !view.primitives.iter().any(|p| p.path.slot == Slot::Trailing
-                    && matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == "—"))
-            );
             click(&host, &view, "查看未来6天预报");
             let HostCommand::Upsert(days) = next(&host) else {
                 panic!("逐日预报切换失败")
             };
             let view = expanded(&days);
-            readings(&view, &["当地日期", "最低气温", "最高气温", "降水概率"]);
+            readings(&view, &["当地日期", "最低气温", "最高气温", daily_metric]);
             assert_eq!(forecast_icons(&view), 6);
+            // 午夜实况与逐日预报可能不同日。联网核对六组高低温，今天的温差用固定日期回放。
+            let temperatures = view.primitives.iter().filter(|p| {
+                p.path.slot == Slot::Bottom
+                    && p.page == Some(0)
+                    && matches!(&p.paint, Paint::Text(t) if t.text.content.ends_with('°'))
+            });
+            assert_eq!(temperatures.count(), 12);
             click(&host, &view, "刷新天气");
             let HostCommand::Upsert(loading) = next(&host) else {
                 panic!("刷新失败")
@@ -277,6 +341,161 @@ fn live_forecast_and_unload_during_refresh() {
             break;
         }
     }
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
+fn stoeaves_combines_out_of_order_replies_and_preserves_units_and_gaps() {
+    let f = files(&format!("{CITIES}provider = 'stoeaves'"), false);
+    let mut host = f.start();
+    preview::check(&host, "weather", "forecast", "杭州");
+    step(&host, "count 0");
+    present(&host, Some(Presentation::Expanded));
+    step(&host, "url lat=30.29365&lon=120.16142");
+    assert!(step(&host, DAILY).is_none());
+    assert!(step(&host, REALTIME).is_none());
+    let hours = view_after(&host, HOURLY);
+    readings(
+        &hours,
+        &["22:37 更新", "-1°", "阴", "体感 -4°", "-4°", "0°"],
+    );
+    assert!((0.7..0.75).contains(&marker(&hours).unwrap()));
+    readings(&hours, &["23:00", "3%", "00:00", "78%", "降水 mm"]);
+    readings(&hours, &["1.2", "—", "04:00", "0%", "2.3"]);
+    assert_eq!(forecast_icons(&hours), 4);
+    for invalid in ["雨量 mm", "05:00", "99°", "31%", "110%", "-1.0"] {
+        assert!(!has(&hours, invalid));
+    }
+    click(&host, &hours, "查看未来6天预报");
+    let days = view_after(&host, "count 3");
+    readings(
+        &days,
+        &["01/01", "-5°", "4°", "降水 mm", "12.3", "01/06", "0.1"],
+    );
+    assert_eq!(forecast_icons(&days), 4);
+    assert!(!has(&days, "降水概率") && !has(&days, "12/31"));
+    click(&host, &days, "查看天气详情");
+    let details = view_after(&host, "count 3");
+    readings(
+        &details,
+        &["西北风", "3.1 m/s", "33%", "1022 hPa", "30.0 km"],
+    );
+    readings(&details, &["今日紫外线", "1.0", "07:25", "17:15"]);
+    button(&details, "打开天气数据来源 StoneLeaves · 和风天气");
+
+    // 一项预报超时仍能看另一项和实况；实况失败时只保留上轮同源的结果。
+    click(&host, &details, "查看未来6天预报");
+    step(&host, "timer");
+    step(&host, "7d timeout");
+    let lagged = HOURLY.replace("23:00+08:00", "22:00+08:00");
+    step(&host, &lagged);
+    let partial = view_after(&host, REALTIME);
+    readings(&partial, &["逐日预报暂不可用，请刷新", "-1°"]);
+    assert!(marker(&partial).is_none());
+    click(&host, &partial, "查看逐时预报");
+    let hours = view_after(&host, "count 6");
+    readings(&hours, &["00:00", "05:00", "78%"]);
+    assert!(!has(&hours, "22:00"));
+    click(&host, &hours, "刷新天气");
+    step(&host, DAILY);
+    step(&host, "24h invalid");
+    let stale = view_after(&host, &REALTIME.replace("200", "403"));
+    readings(&stale, &["上次 22:37", "更新失败", "05:00", "78%"]);
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
+fn provider_changes_cancel_the_batch_clear_cached_cities_and_scope_the_key() {
+    let f = files(CITIES, false);
+    let mut host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let first = view_after(&host, REPORT);
+    click(&host, &first, "查看北京天气");
+    let beijing = view_after(&host, REPORT);
+    click(&host, &beijing, "刷新天气");
+    step(&host, "key sample-token");
+    assert!(matches!(
+        host.plugins()[0].schema.get("stoeaves_key").unwrap().kind,
+        SettingType::SecretRef { .. }
+    ));
+    let session = host.router().open_preferences("weather").unwrap().unwrap();
+    let controls = || {
+        let page = prefs_page(&session);
+        let PrefsNode::Section { children, .. } = page.tabs[0].children[1].content() else {
+            panic!("缺少数据来源区")
+        };
+        children
+            .iter()
+            .filter_map(|n| match n.content() {
+                PrefsNode::ManagedSetting { key } => Some(key.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(controls(), ["provider"]);
+    change(&mut host, "provider='stoeaves'\nstoeaves_key='custom'");
+    assert_eq!(controls(), ["provider", "stoeaves_key"]);
+    let loading = view_after(&host, "url lat=39.90000&lon=116.40000");
+    readings(&loading, &["北京", "正在获取天气…"]);
+    assert!(
+        !loading
+            .primitives
+            .iter()
+            .any(|p| matches!(&p.paint, Paint::Text(t) if t.text.content.contains("18°")))
+    );
+    assert!(step(&host, &format!("!{REPORT}")).is_none());
+    step(&host, "count 6");
+    step(&host, HOURLY);
+    step(&host, DAILY);
+    let forecast = view_after(&host, REALTIME);
+    readings(&forecast, &["北京", "体感 -4°"]);
+    click(&host, &forecast, "刷新天气");
+    step(&host, "count 9");
+    change(&mut host, "provider='open_meteo'");
+    assert_eq!(controls(), ["provider"]);
+    let loading = view_after(&host, "count 10");
+    assert!(!has(&loading, "-1°"));
+    for old in [HOURLY, DAILY, REALTIME] {
+        assert!(step(&host, &format!("!{old}")).is_none());
+    }
+    let back = view_after(&host, REPORT);
+    readings(&back, &["北京", "18°", "雨量 mm"]);
+    assert_eq!(host.unload("weather"), UnloadResult::Exited);
+}
+
+#[test]
+fn stoeaves_reloads_the_optional_key_and_recovers_from_start_failures() {
+    let f = files(&format!("{CITIES}provider='stoeaves'"), false);
+    let mut host = f.start();
+    step(&host, "key invalid");
+    present(&host, Some(Presentation::Expanded));
+    let failed = view_after(&host, "count 0");
+    readings(&failed, &["请检查天气数据源的密钥"]);
+    step(&host, "key error");
+    click(&host, &failed, "刷新天气");
+    let failed = view_after(&host, "count 0");
+    readings(&failed, &["请检查天气数据源的密钥"]);
+    step(&host, "key sample-token");
+    step(&host, "fail_start all");
+    click(&host, &failed, "刷新天气");
+    let failed = view_after(&host, "count 3");
+    readings(&failed, &["暂时无法获取天气，请重试"]);
+    step(&host, "fail_start 24h");
+    click(&host, &failed, "刷新天气");
+    step(&host, "count 6");
+    present(&host, None);
+    step(&host, "idle");
+    assert!(step(&host, &format!("!{DAILY}")).is_none());
+    step(&host, "key");
+    present(&host, Some(Presentation::Expanded));
+    step(&host, "timer");
+    // 实况尚在前一天，首日预报不能填入它的温差，也不能从逐日表中跳过。
+    step(&host, &REALTIME.replace("12-31T22:37", "12-30T23:37"));
+    let partial = view_after(&host, DAILY);
+    readings(&partial, &["逐时预报暂不可用，请刷新", "-1°"]);
+    assert!(marker(&partial).is_none());
+    click(&host, &partial, "查看未来6天预报");
+    readings(&view_after(&host, "count 9"), &["12/31", "01/01", "12.3"]);
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
 }
 
@@ -417,8 +636,18 @@ fn daily_forecast_reuses_the_chart_and_returns_from_details_without_fetching() {
     click(&host, &days, "查看天气详情");
     let detail = view_after(&host, "count 1");
     readings(&detail, &["北风", "05:22", "Open-Meteo"]);
+    // 隐藏时取消在途刷新，保留详情和返回目标。重开直接复用快照。
+    click(&host, &detail, "刷新天气");
+    step(&host, "count 2");
+    present(&host, None);
+    let detail = view_after(&host, "idle");
+    readings(&detail, &["北风", "05:22", "Open-Meteo"]);
+    assert!(matches!(&button(&detail, "刷新天气").paint, Paint::Button(b) if !b.loading));
+    assert!(step(&host, &format!("!{REPORT}")).is_none());
+    present(&host, Some(Presentation::Expanded));
+    assert!(step(&host, "count 2").is_none());
     click(&host, &detail, "查看未来6天预报");
-    let back = view_after(&host, "count 1");
+    let back = view_after(&host, "count 2");
     readings(&back, &["当地日期", "01/06"]);
     click(&host, &back, "刷新天气");
     let stale = view_after(&host, "forecast timeout");
@@ -429,7 +658,7 @@ fn daily_forecast_reuses_the_chart_and_returns_from_details_without_fetching() {
     assert!(!has(&partial, "31%") && !has(&partial, "更新失败"));
     readings(&partial, &["01/04", "42%", "01/06"]);
     click(&host, &partial, "查看逐时预报");
-    let hours = view_after(&host, "count 3");
+    let hours = view_after(&host, "count 4");
     readings(&hours, &["当地时间", "22:00", "雨量 mm"]);
 }
 
@@ -458,9 +687,9 @@ fn city_pages_cover_all_groups_without_fetching_until_selection() {
         let city = button(&view, &format!("查看城市{i}天气"));
         assert_eq!(city.page, Some((i - 1) % 21 / 3 + 1));
     }
-    present(&host, Some(Presentation::Compact));
+    present(&host, Some(Presentation::Minimal));
     let home = view_after(&host, "count 1");
-    readings(&home, &["当地时间", "22:00"]);
+    readings(&home, &["当地日期", "01/06"]);
     present(&host, Some(Presentation::Expanded));
     click(&host, &home, "下一组");
     click(&host, &view_after(&host, "count 1"), "查看城市23天气");
@@ -495,16 +724,15 @@ fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
         has(&failed, "哈尔滨") && has(&failed, "暂时无法获取天气，请重试") && !has(&failed, "18°")
     );
     click(&host, &failed, "刷新天气");
-    let second = view_after(&host, &REPORT.replace("17.5", "-8.3"));
-    assert!(has(&second, "哈尔滨") && has(&second, "-8°"));
+    let snapshot = step(&host, &REPORT.replace("17.5", "-8.3")).unwrap();
     present(&host, Some(Presentation::Compact));
-    let snapshot = step(&host, "count 4").unwrap();
+    assert!(step(&host, "count 4").is_none());
     assert!(has(&compact(&snapshot, None), "-8°"));
-    let reopened = expanded(&snapshot);
-    readings(&reopened, &["哈尔滨", "当地时间"]);
-    assert!(movement(&reopened).unwrap().vertical);
     present(&host, Some(Presentation::Expanded));
     assert!(step(&host, "count 4").is_none());
+    let reopened = expanded(&snapshot);
+    readings(&reopened, &["哈尔滨", "-8°", "当地日期", "01/06"]);
+    assert!(movement(&reopened).unwrap().vertical);
     click(&host, &reopened, "查看杭州天气");
     let cached = view_after(&host, "count 4");
     assert!(has(&cached, "18°"));
@@ -521,13 +749,6 @@ fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
     assert!(has(&view_after(&host, "idle"), "杭州"));
     present(&host, Some(Presentation::Expanded));
     step(&host, "count 1");
-    fn change(host: &mut PluginHost, settings: &str) {
-        // SAFETY: 本次更新只重用隔离目录中的受信任脚本和 DLL。
-        assert_eq!(
-            unsafe { host.update_settings("weather", settings.parse().unwrap(), None) }.unwrap(),
-            SettingsUpdate::Applied
-        );
-    }
     change(
         &mut host,
         "cities = [{ id = 'nb', name = '宁波', latitude = 29.88, longitude = 121.55 }]",
@@ -548,13 +769,18 @@ fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
 }
 
-fn section(session: &PrefsSession) -> (Vec<PrefsNode>, Action) {
+fn prefs_page(session: &PrefsSession) -> Arc<PrefsPage> {
     // SAFETY: 会话持有唤醒事件，直到本次有界等待结束。
     let wake = unsafe { WaitForSingleObject(HANDLE(session.wake_handle().as_raw_handle()), 5000) };
     assert_eq!(wake, WAIT_OBJECT_0);
     let Some(PrefsUpdate::Page(page)) = session.try_take() else {
         panic!("天气偏好加载失败")
     };
+    page
+}
+
+fn section(session: &PrefsSession) -> (Vec<PrefsNode>, Action) {
+    let page = prefs_page(session);
     let PrefsNode::Section {
         children, actions, ..
     } = page.tabs[0].children[0].content()
@@ -657,23 +883,46 @@ fn first_setup_saves_a_fixed_place_and_only_manual_relocation_changes_it() {
     assert!(has(&compact(&loading, None), "定位中"));
     echo_marker(&f, &mut host, &session);
     assert!(rx.try_recv().is_err());
-    let fixed = view_after(&host, "fix 30.3 120.2");
-    assert!(has(&fixed, "上次定位"));
-    let (_, update) = section(&session);
+    step(&host, "fix 30.3 120.2");
+    assert!(rx.try_recv().is_err());
+    step(
+        &host,
+        "url latitude=30.3&longitude=120.2&localityLanguage=zh",
+    );
+    let fixed = view_after(
+        &host,
+        r#"reverse {"lookupSource":"coordinates","city":"杭州市","locality":"上城区"}"#,
+    );
+    assert!(has(&fixed, "杭州市"));
+    let (page, update) = section(&session);
+    assert!(
+        matches!(page[0].content(), PrefsNode::Collection { items, .. }
+        if items[0].title == "杭州市" && items[0].subtitle.is_some())
+    );
     assert_eq!(update.label, "重新定位");
     let (first, _) = rx.try_recv().unwrap();
     assert_eq!(first.len(), 1);
     assert_eq!(first[0]["latitude"].as_float(), Some(30.3));
     assert_eq!(first[0]["longitude"].as_float(), Some(120.2));
-    step(&host, "count 0");
+    step(&host, "count 1");
     present(&host, Some(Presentation::Expanded));
     step(&host, "url latitude=30.30000&longitude=120.20000");
-    readings(&view_after(&host, REPORT), &["上次定位", "18°"]);
+    readings(&view_after(&host, REPORT), &["杭州市", "18°"]);
     step(&host, "timer");
     step(&host, "attempts 1");
+    step(&host, "count 3");
     assert!(session.action(update.on_click, None));
     rows(&session);
     step(&host, "fix -33.9 151.2");
+    step(
+        &host,
+        "url latitude=-33.9&longitude=151.2&localityLanguage=zh",
+    );
+    let moved = view_after(
+        &host,
+        r#"reverse {"lookupSource":"coordinates","city":"","locality":"悉尼"}"#,
+    );
+    assert!(has(&moved, "悉尼"));
     rows(&session);
     let (second, _) = rx.try_recv().unwrap();
     assert_eq!(second.len(), 1);
@@ -681,6 +930,61 @@ fn first_setup_saves_a_fixed_place_and_only_manual_relocation_changes_it() {
     step(&host, "url latitude=-33.90000&longitude=151.20000");
     assert!(step(&host, &format!("!{REPORT}")).is_none());
     assert_eq!(host.unload("weather"), UnloadResult::Exited);
+
+    let cold = f.start();
+    assert!(has(&view_after(&cold, "count 0"), "悉尼"));
+}
+
+#[test]
+fn city_lookup_can_be_cancelled_and_never_substitutes_an_ip_or_stale_city() {
+    let f = files(
+        r#"[plugins.weather.settings]
+        location_tried = true
+        cities = [{id = "gps", name = "上次定位", located = true, latitude = 30.3, longitude = 120.2}]"#,
+        false,
+    );
+    let (host, rx) = editable(&f);
+    let session = host.router().open_preferences("weather").unwrap().unwrap();
+    let relocate = |point| {
+        let (_, action) = section(&session);
+        assert_eq!(action.label, "重新定位");
+        assert!(session.action(action.on_click, None));
+        rows(&session);
+        step(&host, point);
+    };
+    step(&host, "count 0");
+    relocate("fix 30.3 120.2");
+    let (_, cancel) = section(&session);
+    assert_eq!(cancel.label, "取消定位");
+    assert!(session.action(cancel.on_click, None));
+    step(&host, "idle");
+    relocate("fix 30.3 120.2");
+    step(
+        &host,
+        r#"!reverse {"lookupSource":"coordinates","city":"旧结果"}"#,
+    );
+    assert!(rx.try_recv().is_err());
+    step(
+        &host,
+        r#"reverse {"lookupSource":"coordinates","city":"杭州市"}"#,
+    );
+    assert_eq!(rx.try_recv().unwrap().0[0]["name"].as_str(), Some("杭州市"));
+
+    relocate("fix 30.3 120.2");
+    step(&host, "reverse timeout");
+    assert_eq!(rx.try_recv().unwrap().0[0]["name"].as_str(), Some("杭州市"));
+    relocate("fix 34.8 113.7");
+    step(&host, r#"reverse {"lookupSource":"ip","city":"杭州市"}"#);
+    let (saved, _) = rx.try_recv().unwrap();
+    assert_eq!(saved[0]["name"].as_str(), Some("上次定位"));
+    assert_eq!(saved[0]["latitude"].as_float(), Some(34.8));
+    step(&host, "fail_start reverse");
+    relocate("fix 39.9 116.4");
+    assert_eq!(
+        rx.try_recv().unwrap().0[0]["latitude"].as_float(),
+        Some(39.9)
+    );
+    step(&host, "idle");
 }
 
 #[test]

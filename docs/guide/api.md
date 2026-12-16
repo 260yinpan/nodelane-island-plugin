@@ -26,6 +26,7 @@
 - 一次提醒用 `island.alert`，同时提供 Compact 和 Expanded 内容。用 `:update()` 更新，`:dismiss()` 撤回。`@min_host 0.4.2` 起可传 `on_click` 响应整条点击，见 [QQ 消息](../examples/qq.md)。
 - 在 `==Channels==` 声明常驻策略 `resident` 和打扰等级 `level`。省略时 Activity 使用 `default`，Alert 使用 `alert`。
 - 事件更新状态，`view` 只构建视图。同一对象和操作保持 Key，切换目标时换 Key。动效交给宿主。
+- 宿主 `0.4.4` 起，`ui.pager` 可用 `on_change(page, key)` 接收用户翻页后的页码和页根 Key。首次展开和刷新不通知。见[正在播放](../examples/plugins.md#正在播放)。
 - `island.preview(fn)` 复用同一构建函数。请求从入队起限时 300 ms，可能早于偏好页挂载。不要发请求或执行动作，未实现的渠道返回 `nil`。
 
 ## 编辑偏好

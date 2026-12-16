@@ -165,7 +165,8 @@ fn resident_plugin_samples_windows_previews_and_releases_the_dll() {
         spec.policy.channels["speed"],
         ChannelPolicy::DEFAULT_ACTIVITY
     );
-    assert_eq!(spec.settings["online_ip"].as_bool(), Some(true));
+    assert_eq!(spec.settings["style"].as_str(), Some("stacked"));
+    assert_eq!(spec.settings.len(), 1);
     let view = expanded(&snapshot(&host));
     assert!(loaded());
     preview::check(&host, "network", "speed", "203.0.113.42");
@@ -246,9 +247,9 @@ fn send(host: &PluginHost, name: &str, message: &str) {
     ));
 }
 
-fn setting(host: &mut PluginHost, key: &str, value: impl Into<toml::Value>) {
+fn set_style(host: &mut PluginHost, style: &str) {
     let mut settings = host.plugins()[0].settings.clone();
-    settings[key] = value.into();
+    settings["style"] = style.into();
     // SAFETY: 热应用时仍只加载本仓库插件和测试夹具。
     assert_eq!(
         unsafe { host.update_settings("network", settings, None) }.unwrap(),
@@ -258,59 +259,93 @@ fn setting(host: &mut PluginHost, key: &str, value: impl Into<toml::Value>) {
 
 #[test]
 fn stacked_rates_stay_aligned_and_narrow_across_units_and_outages() {
+    // 用半角字宽区分短读数和长读数，整格的 Monospace 会把两者都撑满。
+    struct HalfWidth;
+    impl layout::TextMeasurer for HalfWidth {
+        fn measure(&self, text: &str, style: TextStyle, width: f32, lines: u8) -> Size {
+            let mut size = Monospace.measure(text, style, width * 2., lines);
+            size.width *= 0.5;
+            size
+        }
+    }
+
     let f = simulated();
     let mut host = f.start();
     let idle = snapshot(&host);
     // 首帧发布时可能尚未注册设置监听；收到采样回执后再热切换。
     send(&host, "sample", "1 A 192.0.2.8 4000001 999009000000");
-    let inline = snapshot(&host);
-    setting(&mut host, "style", "stacked");
     let active = snapshot(&host);
+    set_style(&mut host, "inline");
+    let inline = snapshot(&host);
     assert_eq!(active.views.expanded, inline.views.expanded);
     assert_eq!(active.views.minimal, inline.views.minimal);
+    set_style(&mut host, "stacked");
+    assert_eq!(
+        snapshot(&host).views.compact_leading,
+        active.views.compact_leading
+    );
     send(&host, "sample", "offline");
     let offline = snapshot(&host);
+    assert!(!f.dir.join("plugins/events").exists());
 
     let segment = CompactKind::Segment {
         first: true,
         last: false,
     };
-    for kind in [CompactKind::Single, segment] {
+    for (kind, pad) in [(CompactKind::Single, 12.), (segment, 8.)] {
         let compact =
-            |s: &ActivitySnapshot| layout::compact(&s.views, 240., kind, None, &Monospace);
+            |s: &ActivitySnapshot| layout::compact(&s.views, 240., kind, None, &HalfWidth);
         let view = compact(&active);
-        assert!(view.size.width < compact(&inline).size.width);
-        assert_eq!(compact(&idle).size, compact(&inline).size);
-        assert_eq!(view.size, compact(&offline).size);
-        let [up, down] = [("Upload", "1 B/s"), ("Download", "999 GB/s")].map(|(icon, value)| {
-            let key = format!("{icon}:rate");
-            assert_eq!(reading(&view, &key, None), value);
-            let arrow = primitive(&view, icon).rect;
-            let rate = primitive(&view, &key).rect;
-            assert_eq!(arrow.center().1, rate.center().1);
-            assert_eq!(arrow.x, view.size.width - rate.right());
-            rate
-        });
-        assert!(up.x == down.x && up.bottom() <= down.y);
+        let horizontal = compact(&inline);
+        assert!(view.size.width < horizontal.size.width);
+        let digits_end = primitive(&view, "Upload:rate").rect.right();
+        for v in [&view, &compact(&idle), &compact(&offline)] {
+            assert_eq!(v.size.width, 60.5 + pad * 2.);
+            for icon in ["Upload", "Download"] {
+                let arrow = primitive(v, icon).rect;
+                let rate = primitive(v, &format!("{icon}:rate")).rect;
+                let unit = primitive(v, &format!("{icon}:unit")).rect;
+                assert_eq!(arrow.x, pad);
+                assert_eq!(rate.right(), digits_end);
+                assert_eq!(v.size.width - unit.right(), pad);
+                assert_eq!(arrow.center().1, rate.center().1);
+                assert!(rate.x - arrow.right() >= 2. && unit.x - rate.right() >= 2.);
+            }
+        }
+        assert_eq!(
+            primitive(&horizontal, "Upload").rect.x,
+            horizontal.size.width - primitive(&horizontal, "Download:unit").rect.right()
+        );
+        assert_eq!(
+            primitive(&horizontal, "Download").path.slot,
+            Slot::CompactTrailing
+        );
+        assert_eq!(reading(&view, "Upload:rate", None), "1");
+        assert_eq!(reading(&view, "Upload:unit", None), "B/s");
+        assert_eq!(reading(&view, "Download:rate", None), "999");
+        assert_eq!(reading(&view, "Download:unit", None), "GB/s");
+        let up = primitive(&view, "Upload:rate").rect;
+        let down = primitive(&view, "Download:rate").rect;
+        assert!(up.width < down.width && up.bottom() <= down.y);
     }
 }
 
 fn check(s: &ActivitySnapshot, rates: [&str; 2], totals: [&str; 2]) -> Layout {
     let compact = layout::compact(&s.views, 1280., CompactKind::Single, None, &Monospace);
     let large = expanded(s);
-    assert_eq!(compact.primitives.len(), 4);
-    for (slot, icon, value) in [
-        (Slot::CompactLeading, "Upload", rates[0]),
-        (Slot::CompactTrailing, "Download", rates[1]),
-    ] {
+    assert_eq!(compact.primitives.len(), 6);
+    for (icon, value) in [("Upload", rates[0]), ("Download", rates[1])] {
         let symbol = primitive(&compact, icon);
-        assert_eq!(symbol.path.slot, slot);
+        assert_eq!(symbol.path.slot, Slot::CompactLeading);
         assert!(matches!(&symbol.paint, Paint::Symbol(s) if Some(s.id) == SymbolId::parse(icon)));
-        let key = format!("{icon}:rate");
-        assert_eq!(primitive(&compact, &key).path.slot, slot);
-        assert_eq!(primitive(&large, &key).path.slot, Slot::Trailing);
-        assert_eq!(reading(&compact, &key, None), value);
-        assert_eq!(reading(&large, &key, None), value);
+        let (number, unit) = value.split_once(' ').unwrap();
+        for (field, expected) in [("rate", number), ("unit", unit)] {
+            let key = format!("{icon}:{field}");
+            assert_eq!(primitive(&compact, &key).path.slot, Slot::CompactLeading);
+            assert_eq!(primitive(&large, &key).path.slot, Slot::Trailing);
+            assert_eq!(reading(&compact, &key, None), expected);
+            assert_eq!(reading(&large, &key, None), expected);
+        }
     }
     assert_eq!(large.size, Size::new(480., 260.));
     assert!(
@@ -355,11 +390,6 @@ fn check(s: &ActivitySnapshot, rates: [&str; 2], totals: [&str; 2]) -> Layout {
 #[test]
 fn counters_use_elapsed_time_and_rebase_across_resets_switches_and_outages() {
     let f = simulated();
-    fs::write(
-        f.dir.join("config.toml"),
-        "[plugins.network.settings]\nonline_ip = false\n",
-    )
-    .unwrap();
     let mut host = f.start();
     let idle = ["0 B/s"; 2];
     assert!(snapshot(&host).views.expanded.bottom.is_none());
@@ -446,7 +476,6 @@ fn counters_use_elapsed_time_and_rebase_across_resets_switches_and_outages() {
     assert_eq!(reading(&unknown, "utilization", Some(3)), "—");
     assert_eq!(reading(&unknown, "Upload:mean", Some(3)), "1.0 KB/s");
     assert_eq!(host.unload("network"), UnloadResult::Exited);
-    assert!(!f.dir.join("plugins/events").exists());
     assert_eq!(
         fs::read_to_string(f.dir.join("plugins/traffic")).unwrap(),
         format!(
@@ -554,11 +583,19 @@ fn connection_window_includes_idle_samples_and_retires_the_oldest_rate() {
 }
 
 #[test]
-fn expanded_only_lookup_handles_failure_manual_refresh_cache_settings_and_late_replies() {
+fn every_expansion_queries_again_and_ignores_late_replies() {
     let f = simulated();
+    // 升级前关闭过联网查询的配置也应按新规则展开。
+    fs::write(
+        f.dir.join("config.toml"),
+        "[plugins.network.settings]\nonline_ip = false\n",
+    )
+    .unwrap();
     let mut host = f.start();
     snapshot(&host);
     let next = || expanded(&snapshot(&host));
+    preview::check(&host, "network", "speed", "203.0.113.42");
+    assert!(!f.dir.join("plugins/events").exists());
     present(&host, Presentation::Expanded);
     assert!(has(&next(), "查询中…"));
     send(&host, "island.network.1", "");
@@ -568,7 +605,8 @@ fn expanded_only_lookup_handles_failure_manual_refresh_cache_settings_and_late_r
     send(&host, "sample", "1 A 192.0.2.8 4003000 9000000");
     let backoff = next();
     assert_eq!(reading(&backoff, "wan", None), "查询失败");
-    assert_eq!(reading(&backoff, "Upload:rate", None), "3.0 KB/s");
+    assert_eq!(reading(&backoff, "Upload:rate", None), "3.0");
+    assert_eq!(reading(&backoff, "Upload:unit", None), "KB/s");
     refresh(&host, &backoff);
     assert!(has(&next(), "查询中…"));
     send(&host, "island.network.2", "203.0.113.9\n加拿大");
@@ -580,41 +618,35 @@ fn expanded_only_lookup_handles_failure_manual_refresh_cache_settings_and_late_r
     present(&host, Presentation::Compact);
     assert!(snapshot(&host).views.expanded.bottom.is_none());
     present(&host, Presentation::Expanded);
-    assert_eq!(reading(&next(), "lan", Some(3)), "192.0.2.8");
+    let reopened = next();
+    assert_eq!(reading(&reopened, "wan", None), "查询中…");
+    assert_eq!(reading(&reopened, "country", None), "网卡 A");
+    assert_eq!(reading(&reopened, "lan", Some(3)), "192.0.2.8");
+    send(&host, "island.network.3", "203.0.113.10\n新加坡");
+    assert_eq!(reading(&next(), "wan", None), "203.0.113.10");
     send(&host, "sample", "299 A 192.0.2.8 4003000 9000000");
-    assert!(has(&next(), "加拿大"));
+    assert!(has(&next(), "新加坡"));
     send(&host, "sample", "302 A 192.0.2.8 4003000 9000000");
     assert!(has(&next(), "查询中…"));
     present(&host, Presentation::Compact);
     next();
     present(&host, Presentation::Expanded);
     assert!(has(&next(), "查询中…"));
-    send(&host, "island.network.3", "203.0.113.7\n旧地址");
+    send(&host, "island.network.4", "203.0.113.7\n旧地址");
     send(&host, "sample", "303 B 192.0.2.1 0 0");
     let changed = next();
     assert_eq!(reading(&changed, "wan", None), "查询中…");
     assert_eq!(reading(&changed, "country", None), "网卡 B");
     assert_eq!(reading(&changed, "lan", Some(3)), "192.0.2.1");
-    send(&host, "island.network.4", "203.0.113.8\n切网前");
+    send(&host, "island.network.5", "203.0.113.8\n切网前");
     send(&host, "sample", "309 B 192.0.2.1 3000 6000");
     let lost = next();
     assert!(has(&lost, "查询失败"));
-    refresh(&host, &lost);
+    // 刚超时也不能让上次的重试间隔挡住重新展开。
+    present(&host, Presentation::Compact);
+    next();
+    present(&host, Presentation::Expanded);
     assert!(has(&next(), "查询中…"));
-
-    for enabled in [false, true] {
-        setting(&mut host, "online_ip", enabled);
-        let view = expanded(&snapshot(&host));
-        assert!(view.buttons().next().is_none());
-        assert!(has(
-            &view,
-            if enabled {
-                "查询中…"
-            } else {
-                "联网查询已关闭"
-            }
-        ));
-    }
     assert_eq!(host.unload("network"), UnloadResult::Exited);
     let trace = fs::read_to_string(f.dir.join("plugins/events")).unwrap();
     assert_eq!(trace.matches("island.network.").count(), 7);
