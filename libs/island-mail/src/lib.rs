@@ -5,6 +5,7 @@ mod inbox;
 #[path = "../../lua.rs"]
 mod lua;
 mod message;
+mod state;
 mod tls;
 
 use inbox::{Account, Inbox, Request};
@@ -275,5 +276,9 @@ extern "C-unwind" fn luaopen_island_mail(lua: Lua) -> c_int {
         lua_pushboolean(lua, 0);
         lua.set(c"__metatable");
     }
-    lua.module(&[(c"open", open), (c"test", test)])
+    lua.module(&[
+        (c"open", open),
+        (c"test", test),
+        (c"read_state", state::read_state),
+    ])
 }

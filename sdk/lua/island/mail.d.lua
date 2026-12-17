@@ -9,7 +9,7 @@
 
 ---@class IslandMailMessage
 ---@field uid integer
----@field unread boolean
+---@field unread boolean # 邮箱服务器的未读标志，不含本机静默与已读状态。
 ---@field time integer # INTERNALDATE 的 Unix 秒，缺失时为 0。
 ---@field sender string
 ---@field address string
@@ -53,5 +53,11 @@ function mail.open(options) end
 ---@param options IslandMailOptions
 ---@return IslandMailSession? session, "invalid"|"unavailable"|nil err
 function mail.test(options) end
+
+---读写本机已读记录。省略 data 时读取，首次读取返回空串。不会修改 IMAP 标志。
+---@param key string # 账号标识、服务器、端口和登录名组成的稳定键，不含授权码。
+---@param data? string # 冒号分隔的 UIDVALIDITY、首次收信起点、普通邮件静默水位和至多 12 个已读 UID。
+---@return string? data, "invalid"|"unavailable"|nil err
+function mail.read_state(key, data) end
 
 return mail

@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          mail
 @name        邮箱
-@description 合并多个 IMAP 邮箱，阅读时同步已读，自动识别验证码，点按即可复制
-@version     0.1.5
+@description 合并多个 IMAP 邮箱，阅读时同步已读，可只弹验证码，点按即可复制
+@version     0.1.6
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -12,6 +12,7 @@
 
 ==Settings==
 accounts = { type = "custom", label = "邮箱账号", default = [] }
+code_only = { type = "toggle", label = "只弹验证码", default = false, description = "普通邮件在本机自动已读，仍可查看。开启后，阅读和复制验证码也不会改变邮箱里的已读状态。" }
 interval = { type = "number", label = "收信间隔", default = 30, min = 10, max = 600, step = 5, unit = "秒" }
 ==/Settings==
 
@@ -159,11 +160,11 @@ local accounts = f.entities {
 }
 island.preferences { mount = f.page { tabs = {
     { id = "mail", title = "收信", children = {
-        accounts, island.prefs.settings_section { keys = { "interval" } },
+        accounts, island.prefs.settings_section { keys = { "code_only", "interval" } },
         island.prefs.row { title = "先在邮箱中开启 IMAP",
             description = "QQ、网易和腾讯企业邮箱请使用客户端授权码；Gmail 和 iCloud 请生成应用专用密码。自定义服务器需支持直接 TLS。更换服务器请新增账号。" },
         island.prefs.row { title = "阅读与提醒",
-            description = "每个账号预览最近 12 封邮件。打开邮件或成功复制验证码时，会在对应邮箱标为已读。新验证码会出现在桌面，可在「渠道与诊断」关闭提醒。" },
+            description = "每个账号预览最近 12 封。首次收信时已有的邮件不亮红点，不改动邮箱。默认在打开邮件或成功复制验证码时，将该封邮件同步为已读。" },
     } },
 } } }
 
@@ -185,13 +186,57 @@ local function retract(row)
     if alerts[kind] and alerts[kind].key == row.key then dismiss(kind) end
 end
 
+-- 首次接入和 UID 有效期变化时以最新 UID 为起点。重启后仍能看到离线期间的新信。
+local function load_reads(box, rows)
+    local fields, seen = {}, {}
+    box.saved = mail.read_state(box.key)
+    for n in (box.saved or ""):gmatch("%d+") do fields[#fields + 1] = tonumber(n) end
+    if fields[1] == rows.validity then
+        box.baseline, box.muted = fields[2], fields[3]
+        for i = 4, #fields do seen[fields[i]] = true end
+        for _, row in ipairs(rows) do row.seen = seen[row.uid] end
+    else
+        box.baseline = rows[1] and rows[1].uid or 0
+        box.muted = box.baseline
+    end
+end
+
+-- 普通信按 UID 整段静默，验证码只记实际读过的那封。保留 IMAP 未读标志，避免静默变成写入。
+local function apply_reads(box)
+    if not box.high then return end
+    local quiet = island.settings.code_only
+    if quiet then box.muted = math.max(box.muted, box.high) end
+    local fields = { box.rows.validity, box.baseline, box.muted }
+    for _, row in ipairs(box.rows) do
+        -- 开启静默时把尚在排队的已读改为本地处理，旧快照回来也不再提交。
+        if quiet and row.pending then row.pending, row.seen = nil, true end
+        if row.uid <= (row.code and box.baseline or box.muted) then row.seen = true
+        elseif row.seen then fields[#fields + 1] = row.uid end
+    end
+    local data = table.concat(fields, ":")
+    -- 不覆盖无法读取的原记录；存盘失败仍可使用本轮的本机已读。
+    if box.saved and data ~= box.saved then
+        box.saved = mail.read_state(box.key, data)
+    end
+end
+
+local function flagged(row) return row.unread and not row.seen end
+
 local function read(row)
     retract(row)
     if not row.unread then return end
-    -- 先消除红点；收信占用连接时，由该账号的下一份快照继续提交。
-    row.unread, row.pending = false, true
     for _, box in ipairs(boxes) do
-        if box.a == row.account then start(box, false, row); break end
+        if box.a == row.account then
+            if island.settings.code_only then
+                row.seen = true
+                apply_reads(box)
+            else
+                -- 先消除红点；收信占用连接时，由该账号的下一份快照继续提交。
+                row.unread, row.pending = false, true
+                start(box, false, row)
+            end
+            return
+        end
     end
 end
 
@@ -255,7 +300,7 @@ local function list(s)
         for j = i, math.min(i + 1, #s.rows) do
             local row = s.rows[j]
             local item = ui.hstack { spacing = 8, padding = { x = 10 }, frame = { w = "fill" },
-                logo(row.account.provider, 22, row.unread),
+                logo(row.account.provider, 22, flagged(row)),
                 ui.vstack { align = "start", spacing = 2, frame = { w = "fill" },
                     ui.hstack { spacing = 4, frame = { w = "fill" },
                         ui.text(row.sender), ui.spacer(),
@@ -270,7 +315,7 @@ local function list(s)
                     current = row
                     publish()
                 end, { key = "open:" .. row.key, frame = { w = "fill", h = 46 },
-                    accessible_name = (row.unread and "未读，" or "") .. "阅读 " .. row.sender .. "，" .. row.subject }),
+                    accessible_name = (flagged(row) and "未读，" or "") .. "阅读 " .. row.sender .. "，" .. row.subject }),
                 code_button(row),
             }
         end
@@ -346,9 +391,10 @@ function publish()
         if box.loading then s.loading = true end
         if not selected or box == selected then
             s.problem = box.problem or s.problem
+            if box.high and not box.saved then s.problem = s.problem or "本机已读未保存" end
             for _, row in ipairs(box.rows) do
                 s.rows[#s.rows + 1] = row
-                if row.unread then s.unread = true end
+                if flagged(row) then s.unread = true end
             end
         end
     end
@@ -360,7 +406,7 @@ function publish()
         end)
     end
     s.status = s.empty and "请添加或启用邮箱" or s.problem or (s.loading and "正在收信…")
-        or (#s.rows == 0 and "暂无邮件" or (s.unread and "有未读邮件" or "全部已读"))
+        or (#s.rows == 0 and "暂无邮件" or (s.unread and "有未读邮件" or "暂无新邮件"))
     if act then act:set { inbox = s }
     else
         act = island.activity { id = "inbox", channel = "inbox", accent = blue,
@@ -372,10 +418,11 @@ local function merge(box, rows)
     local known, fresh, pending = {}, nil, nil
     local changed = #rows ~= #box.rows
     for _, row in ipairs(box.rows) do known[row.uid] = row end
-    -- 首轮和 UIDVALIDITY 变化时只建基线；重连沿用旧水位，删信也不倒退。
+    -- 红点沿用首次接入的起点；弹窗只看本次运行中新到的邮件，重连、删信都不回退。
     local same = box.rows.validity == rows.validity
+    if not same then load_reads(box, rows) end
     local high = same and box.high
-    local top = high or 0
+    local top = high or box.muted
     for i, row in ipairs(rows) do
         local old = same and known[row.uid]
         if old then
@@ -398,7 +445,8 @@ local function merge(box, rows)
         retract(old)
     end
     box.high, box.rows = top, rows
-    if fresh then notify(fresh) end
+    if changed or not same then apply_reads(box) end
+    if fresh and flagged(fresh) then notify(fresh) end
     return changed, pending
 end
 
@@ -441,8 +489,11 @@ function start(box, manual, mark)
     if not box.session then
         local ok, password = pcall(island.secrets.get, a.password)
         if not ok or not password then return receive(box, nil, "secret") end
-        local session, err = mail.open(options(a, password))
+        local opts = options(a, password)
+        local session, err = mail.open(opts)
         if not session then return receive(box, nil, err) end
+        -- 同一条配置更换登录名也要重新建立起点，换授权码则沿用。
+        box.key = table.concat({ a.id, opts.host, opts.port, opts.user }, "\0")
         box.session = session
     end
     box.loading = manual or not box.rows.validity
@@ -462,13 +513,29 @@ local function stop()
 end
 
 local function configure(cfg)
-    stop()
+    local active, changed = {}, not act
     for _, a in ipairs(cfg.accounts) do
         if type(a) == "table" and a.enabled ~= false and type(a.id) == "string" and type(a.email) == "string" then
-            boxes[#boxes + 1] = { a = a, rows = {} }
+            active[#active + 1] = { a = a, rows = {} }
+            local old = boxes[#active]
+            for _, key in ipairs { "id", "provider", "host", "port", "email", "username", "password" } do
+                if not old or old.a[key] ~= a[key] then changed = true; break end
+            end
         end
     end
-    refresh(true)
+    if changed or #active ~= #boxes then
+        stop()
+        boxes = active
+        refresh(true)
+    else
+        -- 只改提醒或间隔时保留连接、收信水位与当前详情，立即撤回普通邮件提醒。
+        if timer then timer:cancel() end
+        if cfg.code_only then
+            dismiss("newmail")
+            for _, box in ipairs(boxes) do apply_reads(box) end
+        end
+        publish()
+    end
     if #boxes > 0 then timer = island.every(cfg.interval * 1000, refresh) end
 end
 

@@ -83,7 +83,7 @@ pub fn login<T: Read + Write>(stream: T, account: Account) -> Result<Session<T>,
     ) {
         session
             .run_command_and_check_ok(
-                r#"ID ("name" "NodeLane Island" "version" "0.1.5" "vendor" "NodeLane")"#,
+                r#"ID ("name" "NodeLane Island" "version" "0.1.6" "vendor" "NodeLane")"#,
             )
             .map_err(|e| error(e, "protocol"))?;
     }
