@@ -17,7 +17,7 @@
 | [`quota`](quota.md) | `island/json.dll`、`island/quota.dll`、`quota.store/logos/` | 宿主 0.4.4 起。自动识别 Codex、Claude Code 和 Antigravity，每页最多两张订阅卡，点卡片查本机 Token。四个平台的余额共用一张钱包卡，重启记住翻页位置 |
 | `timer` | 无 | 宿主 0.4.2 起。用 FFI 计时。「倒计时」渠道默认为「始终」；设为「按需」后，计时中自动显示，暂停、复位或结束后恢复按需唤出。到期后可选「再来一次」或关闭 |
 | [`translate`](translate.md) | `island/clipboard.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll` | 选中文字后点「译」，网页表格中也可只选单词的一部分。支持免密钥的 Google 网页翻译或 DeepL 官方 API，长译文可滚动阅读并复制全文 |
-| [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或手动选城；可选 Open-Meteo 或 StoneLeaves（可填 Key），查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |
+| [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或按区县、乡镇搜索选城；默认和风天气（StoneLeaves 匿名接口），可切换 Open-Meteo，查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |
 
 哔哩哔哩、正在播放、NodeSeek、AI 额度、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
 

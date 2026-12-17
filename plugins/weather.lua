@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          weather
 @name        天气
-@description 电脑定位或手动选城，使用 Open-Meteo 或 StoneLeaves 查看实况、逐时和未来 6 天预报
-@version     0.2.3
+@description 电脑定位或手动选城（可到区县乡镇），使用和风天气或 Open-Meteo 查看实况、逐时和未来 6 天预报
+@version     0.3.0
 @author      NodeLane
 @api         1
 @min_host    0.4.2
@@ -17,15 +17,9 @@ location_tried = { type = "custom", label = "已尝试电脑定位", default = f
 [provider]
 type = "select"
 label = "天气数据源"
-default = "open_meteo"
+default = "stoeaves"
 style = "dropdown"
-options = [{ value = "open_meteo", label = "Open-Meteo" }, { value = "stoeaves", label = "StoneLeaves · 和风天气" }]
-
-[stoeaves_key]
-type = "secret_ref"
-label = "StoneLeaves API Key（可选）"
-description = "只填 Token，保存在 Windows 凭据库，下次刷新生效。留空使用有频率限制的匿名接口。"
-default = ""
+options = [{ value = "stoeaves", label = "StoneLeaves · 和风天气" }, { value = "open_meteo", label = "Open-Meteo" }]
 ==/Settings==
 
 ==Channels==
@@ -545,10 +539,11 @@ local function view(s)
         return ui.text(d and d.temperature or fallback,
             { key = "temperature", style = style, transition = "numeric", shrink = false })
     end
-    local small, reading = sky(p.size.cover), temperature("metric")
-    if warning then reading = ui.hstack { spacing = gap.inline, reading, warning } end
+    local small = sky(p.size.cover)
     return {
-        compact = { leading = small, trailing = reading,
+        compact = {
+            -- 横排只占一个槽，拖出单独固定时胶囊才能按内容收拢。
+            leading = ui.hstack { frame = { w = "fit" }, spacing = gap.inline, small, temperature("metric"), warning },
             vertical = ui.vstack { spacing = 4, small, warning or d and temperature("caption") or ui.spinner() },
         }, minimal = small,
         expanded = { size = "xl", leading = sky(56), bottom = pages(s),
@@ -638,47 +633,33 @@ local providers = {
     },
     stoeaves = {
         name = "StoneLeaves · 和风天气", url = "https://www.qweather.com/", decode = decode_stoeaves,
-        secret = "stoeaves_key",
-        requests = function(place, key)
+        requests = function(place)
             local function url(path)
                 return ("https://api.stoeaves.com/weather/%s?lat=%.5f&lon=%.5f"):format(path, place.latitude, place.longitude)
             end
-            return { url("realtime"), url("24h"), url("7d") }, key and { Authorization = "Bearer " .. key }
+            return { url("realtime"), url("24h"), url("7d") }
         end,
     },
 }
 
 local function selected(settings)
-    local provider = providers[settings.provider] or providers.open_meteo
-    local slot = provider.secret and settings[provider.secret]
-    return provider, slot ~= "" and slot or provider.secret
+    return providers[settings.provider] or providers.stoeaves
 end
 
-local provider, slot = selected(island.settings)
+local provider = selected(island.settings)
 local function fetch(place, done)
-    local key
-    if slot then
-        -- 托管密钥可在不改变槽名的情况下替换或清除，每轮只在发请求前读取一次。
-        local ok, value = pcall(island.secrets.get, slot)
-        if not ok or value and value:find("[^!-~]") then
-            done(nil, "请检查天气数据源的密钥")
-            return
-        end
-        if value ~= "" then key = value end
-    end
-    local urls, headers = provider.requests(place, key)
+    local urls = provider.requests(place)
     local remaining, replies, cancels, reason = #urls, {}, {}
     for i, url in ipairs(urls) do
         cancels[i] = request(url, function(data, status)
-            if status == 429 then reason = "请求受限，请稍后重试"
-            elseif slot and (status == 401 or status == 403) then reason = "请检查天气数据源的密钥" end
+            if status == 429 then reason = "请求受限，请稍后重试" end
             replies[i], remaining = data, remaining - 1
             if remaining == 0 then
                 local result = provider.decode(unpack(replies, 1, #urls))
                 if result then result.source = provider end
                 done(result, reason)
             end
-        end, headers)
+        end)
     end
     -- 启动失败会同步回调，不能留下假的在途请求，也不能因中间空位漏取消。
     if remaining > 0 then
@@ -729,10 +710,10 @@ end
 
 local function apply(settings)
     local list, indices, _, located = cities(settings.cities)
-    local source, secret = selected(settings)
-    local changed = provider ~= source or slot ~= secret
+    local source = selected(settings)
+    local changed = provider ~= source
     -- 换源时同一坐标也必须重新查询，城市列表和失败回退都不能借用旧源读数。
-    if changed then provider, slot, cache = source, secret, {} end
+    if changed then provider, cache = source, {} end
     for key in pairs(cache) do if not indices[key] then cache[key] = nil end end
     local current = act.state.cities[act.state.index]
     activate(list, current and current.located and located or indices[location(current)] or 1, changed)
@@ -896,30 +877,41 @@ local function mount(ctx)
         reset()
         local term = label(query:match("^%s*(.-)%s*$"))
         if not term then
-            notice = "请输入城市名称，最多 160 字节"
+            notice = "请输入地名，最多 160 字节"
             return ctx.session:set {}
         end
         local encoded = term:gsub("[^A-Za-z0-9_.~-]", function(c) return ("%%%02X"):format(c:byte()) end)
-        search = request("https://geocoding-api.open-meteo.com/v1/search?language=zh&count=5&name=" .. encoded, function(data)
+        -- 只在点按时查询一次居民点，符合 Nominatim 不做联想、标明应用的使用政策。
+        local url = "https://nominatim.openstreetmap.org/search?format=jsonv2&accept-language=zh-CN,zh"
+            .. "&featureType=settlement&limit=5&q=" .. encoded
+        search = request(url, function(data)
             if not ctx.session:is_open() then return end
             search = nil
-            local list = data and data.results
-            if type(list) == "table" then
-                for i = 1, 5 do
-                    local item = city(list[i])
-                    if item then
-                        local region = {}
-                        for _, key in ipairs({"admin2", "admin1", "country"}) do
-                            if label(item[key]) and item[key] ~= item.name then region[#region + 1] = item[key] end
-                        end
-                        results[#results + 1] = { name = item.name, region = table.concat(region, " · "),
-                            latitude = item.latitude, longitude = item.longitude }
+            -- 多语地名以分号分隔，只取第一种写法。
+            local function first(value)
+                return label(value) and label(value:match("^%s*([^;]*)"):match("^(.-)%s*$"))
+            end
+            local seen = {}
+            for i = 1, 5 do
+                local item = data and type(data[i]) == "table" and data[i] or {}
+                local place = city { name = first(item.name), latitude = tonumber(item.lat), longitude = tonumber(item.lon) }
+                if place then
+                    -- 地址从近到远，去掉地名自身和邮编；过长时先省略最近的一级。
+                    local region = {}
+                    for part in (type(item.display_name) == "string" and item.display_name or ""):gmatch("[^,]+") do
+                        part = first(part)
+                        if part and part ~= place.name and not part:find("^[%d%s-]+$") then region[#region + 1] = part end
                     end
+                    while #table.concat(region, " · ") > 160 do table.remove(region, 1) end
+                    place.region = table.concat(region, " · ")
+                    -- 同一行政区可能同时作为市、区和街区返回，只保留第一条。
+                    local key = place.name .. "\n" .. place.region
+                    if not seen[key] then seen[key], results[#results + 1] = true, place end
                 end
             end
-            if #results == 0 then notice = data and "未找到城市，试试加上省份" or "搜索失败，请重试" end
+            if #results == 0 then notice = data and "未找到地点，试试加上省市或“区”“镇”" or "搜索失败，请重试" end
             ctx.session:set {}
-        end)
+        end, { ["User-Agent"] = "NodeLane Island Weather (+https://island.nodelane.net)" })
         ctx.session:set {}
     end
     return {
@@ -932,12 +924,13 @@ local function mount(ctx)
         view = function()
             local list, indices, by_id, located = cities(ctx.settings.cities)
             local source = selected(ctx.settings)
+            local meteo = source == providers.open_meteo
             -- 输入在失焦时才提交，定位期间先提供切换入口，避免结果覆盖编辑中的文字。
             local rows = {
                 prefs.row { visible = fix ~= nil, title = reverse and "正在识别城市…" or "正在获取电脑位置…", icon = "Location",
                     trailing = prefs.action { label = "手动选城", style = "subtle", on_click = "cancel" } },
                 collection(list, by_id),
-                prefs.text { visible = not fix, id = "query", label = "城市名称", value = query, placeholder = "例如 杭州", on_change = "edit" },
+                prefs.text { visible = not fix, id = "query", label = "地名", value = query, placeholder = "例如 杭州、闵行区", on_change = "edit" },
                 prefs.action { visible = not fix, label = "搜索城市", icon = "Search", on_click = "search", loading = search ~= nil },
             }
             if notice then
@@ -959,14 +952,13 @@ local function mount(ctx)
                     actions = { prefs.action { label = fix and "取消定位" or located and "重新定位" or "使用电脑定位",
                         icon = fix and "Dismiss" or "Location", on_click = fix and "cancel" or "locate" } },
                     description = "拖动排序，启动时显示第一项。电脑定位时将大致坐标发给 BigDataCloud 查询城市名，不随设备移动而更新。" },
-                prefs.section { title = "数据来源", description = "天气查询只向所选天气源发送当前城市的中心坐标或大致位置。天气值已取整或换算。城市搜索由 Open-Meteo 提供，其免费接口仅限非商业使用。", children = {
+                prefs.section { title = "数据来源", description = "天气查询只向所选天气源发送当前城市的中心坐标或大致位置。天气值已取整或换算。搜索只把输入的地名发给 OpenStreetMap Nominatim。", children = {
                     prefs.setting { key = "provider" },
-                    prefs.setting { key = source.secret, visible = source.secret ~= nil },
                     prefs.link { label = "天气数据 · " .. source.name, url = source.url },
                     prefs.link { label = "定位城市名 · BigDataCloud", url = "https://www.bigdatacloud.com/free-api/free-reverse-geocode-to-city-api" },
-                    prefs.link { label = "地名数据 · GeoNames", url = "https://www.geonames.org/" },
-                    prefs.link { label = "Open-Meteo 及地名数据 · CC BY 4.0", url = "https://creativecommons.org/licenses/by/4.0/" },
-                    prefs.link { label = "Open-Meteo 使用条款与隐私", url = "https://open-meteo.com/en/terms" },
+                    prefs.link { label = "地名数据 · © OpenStreetMap 贡献者 · ODbL", url = "https://www.openstreetmap.org/copyright" },
+                    prefs.link { label = "Open-Meteo 天气数据 · CC BY 4.0", url = "https://creativecommons.org/licenses/by/4.0/", visible = meteo },
+                    prefs.link { label = "Open-Meteo 使用条款与隐私（仅限非商业使用）", url = "https://open-meteo.com/en/terms", visible = meteo },
                 } },
             } }} }
         end,
