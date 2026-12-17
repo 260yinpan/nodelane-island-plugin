@@ -1,4 +1,4 @@
-//! 真实宿主、表单和 JSON DLL；按北京时间回放行情，无需等开盘。
+//! 真实宿主、表单和 JSON DLL；按交易所当地时间回放行情，无需等开盘。
 #[path = "common/activity.rs"]
 mod activity;
 #[path = "common/cdylib.rs"]
@@ -58,34 +58,48 @@ local function take(key)
     return fn
 end
 -- 保留报价接口中间的空字段，避免用压缩过的数组掩盖下标错误。
-local function quote(name, code, last, base, stamp)
+local function quote(name, code, last, base, stamp, unit)
     local pct = ("%.2f"):format((last/base - 1)*100)
-    return ('["1","%s","%s","%s","%s","%s","100",%s"%s","0","%s","12.00","3.00"]')
-        :format(name,code,last,base,base,('\"\",'):rep(23),stamp,pct)
+    local tail = unit == "HKD" and ',"10.100"'..(',""'):rep(39)..',"HKD"' or unit == "USD" and ',"USD"' or ''
+    return ('["1","%s","%s","%s","%s","%s","100",%s"%s","0","%s","12.00","3.00"%s]')
+        :format(name,code,last,base,base,('\"\",'):rep(23),stamp,pct,tail)
+end
+local function quotes(arg)
+    local last, etf, stamp = arg:match("^(%S+) (%S+)%s*(.*)$")
+    if last == "us" then
+        return '{"r_usBRK.B":'..quote("伯克希尔B","BRK.B.N",etf,10,stamp,"USD")..'}'
+    elseif last == "hk" then
+        return '{"r_hk00700":'..quote("腾讯控股","00700",etf,10,stamp,"HKD")..'}'
+    elseif arg == "mixed" then
+        return '{"sz000001":'..quote("平安银行","000001","10.10",10,"20261217100000")
+            ..',"r_hk00700":'..quote("腾讯控股","00700","10.150",10,"2026/12/17 10:00:00","HKD")
+            ..',"r_usBRK.B":'..quote("伯克希尔B","BRK.B.N","10.23",10,"2026-12-16 16:04:26","USD")..'}'
+    end
+    if stamp == "" then stamp = os.date("!%Y%m%d%H%M%S",now+28800) end
+    local bank = last == "-" and "null" or quote("平安银行","000001",last,10,stamp)
+    local fund = quote("沪深300ETF","510300",etf,4,stamp)
+    return '{"sz000001":'..bank..',"sh510300":'..fund..'}'
 end
 island.on("step", function(input)
     local cmd, arg = input:match("^(%S+)%s*(.*)$")
     if cmd == "tick" then now = tonumber(arg) or now + delay; take("tick")()
     elseif cmd == "delay" then assert(delay == tonumber(arg))
-    elseif cmd == "expect" then assert(urls[#urls] == arg)
+    elseif cmd == "expect" then assert(urls[#urls] == arg, urls[#urls])
     elseif cmd == "idle" then assert(not next(pending))
     elseif cmd == "lunch" then assert(not pending.quotes and not pending.minutes)
     elseif cmd == "fail" then take("quotes")(nil, "timeout")
     elseif cmd == "minutes" then take(cmd)({status = 200, body = arg})
     elseif cmd == "late" then assert(late.minutes)({status = 200, body = arg})
     elseif cmd == "quotes" or cmd == "alert" then
-        local last, etf, stamp = arg:match("^(%S+) (%S+)%s*(.*)$")
-        if stamp == "" then stamp = os.date("!%Y%m%d%H%M%S",now+28800) end
-        local bank = last == "-" and "null" or quote("平安银行","000001",last,10,stamp)
-        local fund = quote("沪深300ETF","510300",etf,4,stamp)
-        take("quotes")({status = 200, body = '{"sz000001":'..bank..',"sh510300":'..fund..'}'})
+        take("quotes")({status = 200, body = quotes(arg)})
         if cmd == "alert" then return end
     else error(cmd) end
     island.activity { id = "receipt" }
 end)
 return { request_async = function(opts, done)
-    local query = opts.url:match("^https://qt%.gtimg%.cn/utf8/q=([%w,]+)&fmt=json$")
-    local code = opts.url:match("^https://web%.ifzq%.gtimg%.cn/appstock/app/minute/query%?code=(%w+)$")
+    local query = opts.url:match("^https://qt%.gtimg%.cn/utf8/q=([%w,_.]+)&fmt=json$")
+    local api, code = opts.url:match("^https://web%.ifzq%.gtimg%.cn/appstock/app/(%a+)/query%?code=([%w.]+)$")
+    if code then assert(api == (code:match("^us") and "UsMinute" or "minute")) end
     assert((query or code) and not opts.body and opts.timeout_ms <= 10000)
     urls[#urls + 1] = query or code
     return register(query and "quotes" or "minutes", done)
@@ -208,6 +222,104 @@ fn quotes_selection_minute_cancellation_and_unload() {
         "watchlist=[{id='a',code='600519'}]".parse().unwrap(),
     );
     step(&host, "expect sh600519");
+    assert_eq!(host.unload("stocks"), UnloadResult::Exited);
+}
+
+#[test]
+fn mixed_watchlist_uses_each_markets_session_and_minute_axis() {
+    let f = fixture(
+        r#"[plugins.stocks.settings]
+watchlist = [
+    {id="hk",code="0700.HK",upper="10.3"}, {id="us",code="brk.b"}, {id="cn",code="000001"},
+    {id="alias",code="hk00700"}, {id="class",code="BRK-B.US"}, {id="bad",code="AAPL,TSLA"}
+]"#,
+    );
+    let mut host = f.start();
+    step(&host, "expect r_hk00700,r_usBRK.B,sz000001");
+    let v = view_after(&host, "quotes mixed");
+    assert!(has(&v, "00700.HK") && has(&v, "HKD") && has(&v, "10.150"));
+    present(&host, Some(Presentation::Expanded));
+    step(&host, "expect hk00700");
+    let v = view_after(
+        &host,
+        r#"minutes {"code":0,"data":{"hk00700":{"data":{"date":"20261217","data":["0930 10 1","1200 10.1 2","1300 10.1 2","1600 10.15 3"]}}}}"#,
+    );
+    assert!(has(&v, "12:00 / 13:00") && has(&v, "16:00"));
+    click(&host, &v, "关注伯克希尔B");
+    let v = view_after(&host, "expect usBRK.B");
+    assert!(has(&v, "BRK.B.US") && has(&v, "USD") && has(&v, "16:04 ET") && has(&v, "收盘"));
+    // 391 个点含正午与收盘；复用 A 股的午休或长度上限都会让整张图消失。
+    let lines = (570..=960)
+        .map(|m| format!(r#""{:02}{:02} 10.23 1""#, m / 60, m % 60))
+        .collect::<Vec<_>>()
+        .join(",");
+    let v = view_after(
+        &host,
+        &r#"minutes {"code":0,"data":{"usBRK.B":{"data":{"date":"20261216","data":[LINES]}}}}"#
+            .replace("LINES", &lines),
+    );
+    assert!(has(&v, "美东时间") && has(&v, "16:00"));
+    // 北京 11:45 只有港股还在交易，不能把其他市场当缺报，也不应重拉美股分时。
+    step(&host, "tick 1797479100");
+    step(&host, "expect r_hk00700");
+    let v = view_after(&host, "quotes hk 10.200 2026/12/17 11:45:00");
+    assert!(has(&v, "收盘") && has(&v, "10.23") && has(&v, "+1.00%"));
+    step(&host, "lunch");
+    let a = triggered(&host, "hk 10.300 2026/12/17 11:45:15");
+    assert!(has(&banner(&a), "涨至 10.3") && has(&banner(&a), "HKD"));
+    step(&host, "tick 1797480120");
+    step(&host, "lunch");
+    step(&host, "tick 1797494760");
+    step(&host, "expect r_hk00700");
+    // 按盘价高于最高成交价 12.00，最近成交价仍在区间内。
+    let v = view_after(&host, "quotes hk 12.320 2026/12/17 16:06:00");
+    assert!(has(&v, "+23.20%"));
+    step(&host, "tick 1797495120");
+    step(&host, "lunch");
+    step(&host, "tick 1797517800");
+    step(&host, "expect r_usBRK.B");
+    assert_eq!(host.unload("stocks"), UnloadResult::Exited);
+}
+
+#[test]
+fn us_alerts_survive_beijing_midnight_and_expire_at_eastern_midnight() {
+    let f = fixture("[plugins.stocks.settings]\nwatchlist=[{id='us',code='usBRK.B'}]");
+    let mut host = f.start();
+    step(&host, "quotes us 10.00 2026-12-16 16:04:26");
+    step(&host, "tick 1797523185");
+    let v = view_after(&host, "quotes us 10.00 2026-12-17 10:59:45");
+    click(&host, &v, "今日盯住涨跌幅 3%");
+    let a = triggered(&host, "us 10.31 2026-12-17 11:00:00");
+    let v = banner(&a);
+    assert!(has(&v, "涨幅达 3%") && has(&v, "USD") && has(&v, "11:00 ET"));
+    step(&host, "tick 1797541320");
+    step(&host, "lunch");
+    let v = view_after(&host, "tick 1797570000");
+    assert!(has(&v, "±3%") && has(&v, "盘前"));
+    assert_eq!(host.unload("stocks"), UnloadResult::Exited);
+}
+
+#[test]
+fn us_open_follows_both_daylight_saving_changes() {
+    let f = fixture("[plugins.stocks.settings]\nwatchlist=[{id='us',code='BRK.B.US'}]");
+    let mut host = f.start();
+    step(&host, "fail");
+    // 均为周五或周一 13:30 UTC。冬令时还要一小时开盘，夏令时正好开盘。
+    for (tick, day, summer) in [
+        (1772803800, "2026-03-06", false),
+        (1773063000, "2026-03-09", true),
+        (1793367000, "2026-10-30", true),
+        (1793626200, "2026-11-02", false),
+    ] {
+        step(&host, &format!("tick {tick}"));
+        if !summer {
+            step(&host, "lunch");
+            step(&host, "delay 3600");
+            step(&host, "tick");
+        }
+        let q = step(&host, &format!("quotes us 10.00 {day} 09:30:00")).unwrap();
+        assert!(q.active && has(&expanded(&q), "盘中"));
+    }
     assert_eq!(host.unload("stocks"), UnloadResult::Exited);
 }
 

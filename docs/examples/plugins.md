@@ -15,7 +15,7 @@
 | `privacy` | 无 | 用 FFI 聚合传感器来源。隐藏应用名的设置也适用于预览 |
 | [`qq`](qq.md) | `qq.store/mail.png` | 默认接收好友、群、频道、新邮件和运营活动五类 QQ 系统通知。新邮件用邮箱图标；点带红点的企鹅可查看积压消息 |
 | [`quota`](quota.md) | `island/json.dll`、`island/quota.dll`、`quota.store/logos/` | 宿主 0.4.4 起。自动识别 Codex、Claude Code 和 Antigravity，每页最多两张订阅卡，点卡片查本机 Token。四个平台的余额共用一张钱包卡，重启记住翻页位置 |
-| [`stocks`](stocks.md) | `island/json.dll` | 宿主 0.4.2 起。沪深京自选、指数与场内 ETF，点选切换常驻行情，展开看分时，支持到价和涨跌幅提醒、今日静音及低调模式 |
+| [`stocks`](stocks.md) | `island/json.dll` | 宿主 0.4.2 起。A 股、港股、美股混合自选，点选切换常驻行情，展开看分时。按各市场当地时间检查到价和涨跌幅，支持今日静音及低调模式 |
 | `timer` | 无 | 宿主 0.4.2 起。用 FFI 计时。「倒计时」渠道默认为「始终」；设为「按需」后，计时中自动显示，暂停、复位或结束后恢复按需唤出。到期后可选「再来一次」或关闭 |
 | [`translate`](translate.md) | `island/clipboard.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll` | 选中文字后点「译」，网页表格中也可只选单词的一部分。支持免密钥的 Google 网页翻译或 DeepL 官方 API，长译文可滚动阅读并复制全文 |
 | [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或按区县、乡镇搜索选城；默认和风天气（StoneLeaves 匿名接口），可切换 Open-Meteo，查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |
