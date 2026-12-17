@@ -33,6 +33,8 @@ cities = [
 ]
 "#;
 
+const METEO: &str = "provider = 'open_meteo'\n";
+
 const REPORT: &str = r#"forecast {
     "current":{"temperature_2m":17.5,"time":"2026-12-31T21:45","weather_code":80,"is_day":0,"wind_speed_10m":3.6,"wind_direction_10m":359,
         "wind_gusts_10m":6.3,"apparent_temperature":15.3,"relative_humidity_2m":79,"visibility":13820,"uv_index":0},
@@ -64,14 +66,8 @@ const DAILY: &str = r#"7d {"code":200,"data":[
 
 const HTTP: &str = r#"
 local pending, late, urls, now = {}, {}, {}, 1700000000
-local key, fail_start
-island.secrets.get = function(slot)
-    assert(island.settings.provider == "stoeaves")
-    assert(slot == (island.settings.stoeaves_key == "" and "stoeaves_key" or island.settings.stoeaves_key))
-    if key == "invalid" then return "bad\r\nX-Test: invalid" end
-    if key == "error" then error("credential detail") end
-    return key
-end
+local fail_start
+island.secrets.get = function() error("天气不再读取凭据") end
 local function schedule(id, fn)
     assert(not pending[id], id)
     pending[id] = fn
@@ -107,7 +103,6 @@ end
 island.on("step", function(input)
     local id, data = input:match("^(%S+)%s*(.*)$")
     if id == "idle" then assert(not next(pending) and not fix)
-    elseif id == "key" then key = data ~= "" and data or nil
     elseif id == "fail_start" then fail_start = data
     elseif id == "deny" then denied = true
     elseif id == "attempts" then assert(attempts == tonumber(data))
@@ -132,14 +127,15 @@ return { request_async = function(opts, callback)
     assert(opts.timeout_ms <= 10000 and not opts.body and not opts.follow_redirects)
     local url = opts.url
     urls[#urls + 1] = url
-    local id = url:match("^https://geocoding%-api%.open%-meteo%.com/v1/(search)%?")
+    local id = url:match("^https://nominatim%.openstreetmap%.org/(search)%?")
         or url:match("^https://api%.open%-meteo%.com/v1/(forecast)%?")
         or url:match("^https://api%.bigdatacloud%.net/data/(reverse)%-geocode%-client%?latitude=%-?%d+%.%d&longitude=%-?%d+%.%d&localityLanguage=zh$")
     if not id then
         id = url:match("^https://api%.stoeaves%.com/weather/(%w+)%?lat=%-?%d+%.%d+&lon=%-?%d+%.%d+$")
         assert(id == "realtime" or id == "24h" or id == "7d")
-        if key then assert(opts.headers.Authorization == "Bearer " .. key)
-        else assert(not opts.headers) end
+    end
+    -- 只有地名搜索按 Nominatim 政策标明应用，天气和定位查名不带请求头。
+    if id == "search" then assert(opts.headers["User-Agent"]:find("^NodeLane Island Weather"))
     else assert(not opts.headers) end
     if fail_start == id or fail_start == "all" then return nil, "private detail" end
     if id == "forecast" then
@@ -221,13 +217,13 @@ fn movement(view: &Layout) -> Option<CanvasScroll> {
 #[test]
 #[ignore = "使用公开的杭州中心坐标验证 Open-Meteo 和实际异步 HTTP 模块"]
 fn live_forecast_and_unload_during_refresh() {
-    live_forecast(CITIES, "降水概率");
+    live_forecast(&format!("{CITIES}{METEO}"), "降水概率");
 }
 
 #[test]
 #[ignore = "使用公开的杭州中心坐标和匿名 StoneLeaves 接口验证并发请求与卸载"]
 fn live_stoeaves_forecast_and_unload_during_refresh() {
-    live_forecast(&format!("{CITIES}provider = 'stoeaves'"), "降水 mm");
+    live_forecast(CITIES, "降水 mm");
 }
 
 fn live_forecast(config: &str, daily_metric: &str) {
@@ -273,8 +269,8 @@ fn live_forecast(config: &str, daily_metric: &str) {
 }
 
 #[test]
-fn stoeaves_combines_out_of_order_replies_and_preserves_units_and_gaps() {
-    let f = files(&format!("{CITIES}provider = 'stoeaves'"), false);
+fn stoeaves_is_the_default_and_combines_out_of_order_replies_with_units_and_gaps() {
+    let f = files(CITIES, false);
     let mut host = f.start();
     // 先等 VM 完成冷启动，预览的 300 ms 预算只覆盖实际请求。
     step(&host, "idle");
@@ -335,19 +331,20 @@ fn stoeaves_combines_out_of_order_replies_and_preserves_units_and_gaps() {
 }
 
 #[test]
-fn provider_changes_cancel_the_batch_clear_cached_cities_and_scope_the_key() {
-    let f = files(CITIES, false);
+fn provider_changes_cancel_the_batch_and_clear_cached_cities_without_a_key() {
+    let f = files(&format!("{CITIES}{METEO}"), false);
     let mut host = f.start();
     present(&host, Some(Presentation::Expanded));
     let first = view_after(&host, REPORT);
     click(&host, &first, "查看北京天气");
     let beijing = view_after(&host, REPORT);
     click(&host, &beijing, "刷新天气");
-    step(&host, "key sample-token");
-    assert!(matches!(
-        host.plugins()[0].schema.get("stoeaves_key").unwrap().kind,
-        SettingType::SecretRef { .. }
-    ));
+    let schema = &host.plugins()[0].schema;
+    assert!(
+        !schema
+            .iter()
+            .any(|(_, s)| matches!(s.kind, SettingType::SecretRef { .. }))
+    );
     let session = host.router().open_preferences("weather").unwrap().unwrap();
     let controls = || {
         let page = prefs_page(&session);
@@ -363,11 +360,8 @@ fn provider_changes_cancel_the_batch_clear_cached_cities_and_scope_the_key() {
             .collect::<Vec<_>>()
     };
     assert_eq!(controls(), ["provider"]);
-    change(
-        &mut host,
-        toml::toml! { provider = "stoeaves" stoeaves_key = "custom" },
-    );
-    assert_eq!(controls(), ["provider", "stoeaves_key"]);
+    change(&mut host, toml::toml! { provider = "stoeaves" });
+    assert_eq!(controls(), ["provider"]);
     let loading = view_after(&host, "url lat=39.90000&lon=116.40000");
     readings(&loading, &["北京", "正在获取天气…"]);
     assert!(
@@ -397,20 +391,11 @@ fn provider_changes_cancel_the_batch_clear_cached_cities_and_scope_the_key() {
 }
 
 #[test]
-fn stoeaves_reloads_the_optional_key_and_recovers_from_start_failures() {
-    let f = files(&format!("{CITIES}provider='stoeaves'"), false);
+fn stoeaves_recovers_from_start_failures() {
+    let f = files(CITIES, false);
     let mut host = f.start();
-    step(&host, "key invalid");
-    present(&host, Some(Presentation::Expanded));
-    let failed = view_after(&host, "count 0");
-    readings(&failed, &["请检查天气数据源的密钥"]);
-    step(&host, "key error");
-    click(&host, &failed, "刷新天气");
-    let failed = view_after(&host, "count 0");
-    readings(&failed, &["请检查天气数据源的密钥"]);
-    step(&host, "key sample-token");
     step(&host, "fail_start all");
-    click(&host, &failed, "刷新天气");
+    present(&host, Some(Presentation::Expanded));
     let failed = view_after(&host, "count 3");
     readings(&failed, &["暂时无法获取天气，请重试"]);
     step(&host, "fail_start 24h");
@@ -419,7 +404,6 @@ fn stoeaves_reloads_the_optional_key_and_recovers_from_start_failures() {
     present(&host, None);
     step(&host, "idle");
     assert!(step(&host, &format!("!{DAILY}")).is_none());
-    step(&host, "key");
     present(&host, Some(Presentation::Expanded));
     step(&host, "timer");
     // 实况尚在前一天，首日预报不能填入它的温差，也不能从逐日表中跳过。
@@ -434,7 +418,7 @@ fn stoeaves_reloads_the_optional_key_and_recovers_from_start_failures() {
 
 #[test]
 fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failure() {
-    let f = files(CITIES, false);
+    let f = files(&format!("{CITIES}{METEO}"), false);
     let mut host = f.start();
     present(&host, Some(Presentation::Compact));
     let loading = view_after(&host, "url latitude=30.29365&longitude=120.16142");
@@ -450,7 +434,12 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
         assert!(step(&host, "count 1").is_none());
     }
     let small = compact(&data, None);
-    assert!(has(&small, "18°") && data.views.minimal.is_some());
+    let sky = &small.primitives[0];
+    let temp = text_rect(&small, "18°").unwrap();
+    assert!(matches!(sky.paint, Paint::Canvas(_)) && data.views.minimal.is_some());
+    // 拖出单独固定时，图标和温度之间只留行内间距，两端各留宿主的 12 DIP 边距。
+    assert_eq!(temp.x - sky.rect.right(), 6.);
+    assert_eq!(small.size.width, sky.rect.width + 6. + temp.width + 24.);
     let full = expanded(&data);
     assert_eq!(full.size, Size::new(480., 260.));
     let narrow = layout::expanded(&data.views, data.views.expanded.size, 384., &Monospace);
@@ -508,6 +497,9 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
     assert!(has(&view_after(&host, "count 1"), "当地时间"));
     step(&host, "timer");
     let stale = step(&host, "forecast timeout").unwrap();
+    let stale_small = compact(&stale, None);
+    assert_eq!(text_rect(&stale_small, "18°"), Some(temp));
+    assert!(stale_small.size.width > small.size.width);
     let ViewKind::VStack(column) = &stale.views.compact_vertical.as_ref().unwrap().kind else {
         panic!("天气竖排应显示天气图标与读数或警告");
     };
@@ -544,7 +536,7 @@ fn forecast_keeps_midnight_and_missing_samples_aligned_and_recovers_after_failur
 
 #[test]
 fn daily_forecast_reuses_the_chart_and_returns_from_details_without_fetching() {
-    let f = files(CITIES, false);
+    let f = files(&format!("{CITIES}{METEO}"), false);
     let host = f.start();
     present(&host, Some(Presentation::Expanded));
     let hours = view_after(&host, REPORT);
@@ -605,7 +597,7 @@ fn city_pages_cover_all_groups_without_fetching_until_selection() {
         .map(|i| format!("{{id='c{i}',name='城市{i}',latitude={i}.0,longitude=120.0}},"))
         .collect();
     let f = files(
-        &format!("[plugins.weather.settings]\ncities=[{cities}]"),
+        &format!("[plugins.weather.settings]\n{METEO}cities=[{cities}]"),
         false,
     );
     let host = f.start();
@@ -635,7 +627,7 @@ fn city_pages_cover_all_groups_without_fetching_until_selection() {
 
 #[test]
 fn switching_cities_keeps_each_cache_and_restores_the_default_on_restart() {
-    let f = files(CITIES, false);
+    let f = files(&format!("{CITIES}{METEO}"), false);
     let mut host = f.start();
     present(&host, Some(Presentation::Expanded));
     let first = view_after(&host, REPORT);
@@ -793,7 +785,7 @@ fn location_dll_loads_and_unloads_without_requesting_access() {
 
 #[test]
 fn first_setup_saves_a_fixed_place_and_only_manual_relocation_changes_it() {
-    let f = files("", false);
+    let f = files(&format!("[plugins.weather.settings]\n{METEO}"), false);
     let (mut host, rx) = editable(&f);
     step(&host, "idle");
     preview::check(&host, "weather", "forecast", "杭州");
@@ -1005,8 +997,28 @@ fn setup_skips_saved_cities_and_external_edits_beat_manual_relocation() {
 }
 
 #[test]
+#[ignore = "使用公开的 Nominatim 搜索闵行区，验证可选到区县并显示所属城市"]
+fn live_search_reaches_districts() {
+    let f = files("[plugins.weather.settings]\nlocation_tried = true", true);
+    let host = f.start();
+    let session = host.router().open_preferences("weather").unwrap().unwrap();
+    let PrefsNode::Input { on_change, .. } = rows(&session)[1].content().clone() else {
+        panic!("缺少输入框")
+    };
+    assert!(session.action(on_change, Some(SettingValue::String("闵行区".into()))));
+    let PrefsNode::Action(button) = rows(&session)[2].content().clone() else {
+        panic!("缺少搜索按钮")
+    };
+    assert!(session.action(button.on_click, None));
+    rows(&session);
+    assert!(rows(&session).iter().any(|row| matches!(row.content(),
+        PrefsNode::Row { title, description: Some(region), .. }
+            if title == "闵行区" && region.contains("上海市"))));
+}
+
+#[test]
 fn manual_search_takes_priority_over_location_and_replies_are_scoped_to_the_session() {
-    let f = files("", false);
+    let f = files(&format!("[plugins.weather.settings]\n{METEO}"), false);
     let (mut host, rx) = editable(&f);
     let (open, requests) = mpsc::channel();
     assert!(
@@ -1050,11 +1062,14 @@ fn manual_search_takes_priority_over_location_and_replies_are_scoped_to_the_sess
         rows(&session);
         step(
             &host,
-            "url /search?language=zh&count=5&name=%E6%9D%AD%E5%B7%9E%26",
+            "url /search?format=jsonv2&accept-language=zh-CN,zh&featureType=settlement&limit=5&q=%E6%9D%AD%E5%B7%9E%26",
         );
         session
     };
-    let response = r#"search {"results":[{"name":"杭州","admin1":"四川","latitude":30.06517,"longitude":102.19527},{"name":"杭州","admin1":"浙江","latitude":30.29365,"longitude":120.16142},{"name":"非法","latitude":999,"longitude":0}]}"#;
+    // 多语名取首个写法，地址去掉自身和邮编；同名同地的重复行政区只留一条。
+    let response = r#"search [{"name":"杭州","display_name":"杭州, 四川","lat":"30.06517","lon":"102.19527"},
+        {"name":"杭州;Hangzhou","display_name":"杭州;Hangzhou, 310000, 浙江","lat":"30.29365","lon":"120.16142"},
+        {"name":"杭州","display_name":"杭州, 浙江","lat":"30.3","lon":"120.2"},{"name":"非法","lat":"999","lon":"0"}]"#;
     drop(search(0));
     let s = search(1);
     step(&host, &format!("!{response}"));
