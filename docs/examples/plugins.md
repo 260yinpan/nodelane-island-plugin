@@ -15,13 +15,14 @@
 | `privacy` | 无 | 用 FFI 聚合传感器来源。隐藏应用名的设置也适用于预览 |
 | [`qq`](qq.md) | `qq.store/mail.png` | 默认接收好友、群、频道、新邮件和运营活动五类 QQ 系统通知。新邮件用邮箱图标；点带红点的企鹅可查看积压消息 |
 | [`quota`](quota.md) | `island/json.dll`、`island/quota.dll`、`quota.store/logos/` | 宿主 0.4.4 起。自动识别 Codex、Claude Code 和 Antigravity，每页最多两张订阅卡，点卡片查本机 Token。四个平台的余额共用一张钱包卡，重启记住翻页位置 |
+| [`stocks`](stocks.md) | `island/json.dll` | 宿主 0.4.2 起。A 股、港股、美股混合自选，点选切换常驻行情，展开看分时。按各市场当地时间检查到价和涨跌幅，支持今日静音及低调模式 |
 | `timer` | 无 | 宿主 0.4.2 起。用 FFI 计时。「倒计时」渠道默认为「始终」；设为「按需」后，计时中自动显示，暂停、复位或结束后恢复按需唤出。到期后可选「再来一次」或关闭 |
 | [`translate`](translate.md) | `island/clipboard.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll` | 选中文字后点「译」，网页表格中也可只选单词的一部分。支持免密钥的 Google 网页翻译或 DeepL 官方 API，长译文可滚动阅读并复制全文 |
 | [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或按区县、乡镇搜索选城；默认和风天气（StoneLeaves 匿名接口），可切换 Open-Meteo，查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |
 
-哔哩哔哩、正在播放、NodeSeek、AI 额度、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
+哔哩哔哩、正在播放、NodeSeek、AI 额度、股票、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
 
-商店和安装后的 `@icon` 共用 `plugins/<id>.store/icon.png`，均为 256 × 256 PNG。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，QQ 使用 Windows 客户端图标。邮箱使用白底信封，岛内另绘透明底信封。AI 额度以 ChatGPT Windows 客户端标志为参考，用 `gpt-image-2.6-sunburst` 生成。其余九枚由同一模型成组生成后分切、调色。
+商店和安装后的 `@icon` 共用 `plugins/<id>.store/icon.png`，均为 256 × 256 PNG。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，QQ 使用 Windows 客户端图标。邮箱使用白底信封，岛内另绘透明底信封。股票使用自绘红绿蜡烛图。AI 额度以 ChatGPT Windows 客户端标志为参考，用 `gpt-image-2.6-sunburst` 生成。其余九枚由同一模型成组生成后分切、调色。
 
 各插件为每个 Channel 提供预览，以下内容分别展示。桌面同时最多有一个展开体。
 
