@@ -1,4 +1,6 @@
 //! 真宿主、LuaJIT 和偏好页。邮件与剪贴板用合成数据，TLS 测试只连接回环地址。
+#[path = "common/appdata.rs"]
+mod appdata;
 #[path = "common/cdylib.rs"]
 mod cdylib;
 #[path = "common/forms.rs"]
@@ -20,7 +22,7 @@ use island_core::{
     activity::{ActivitySnapshot, HostCommand},
     arbiter::Owner,
     layout::{Layout, Paint},
-    prefs::SettingValue,
+    prefs::{PrefsNode, SettingValue},
     view::{Color, Rect},
 };
 use island_script::{PluginEvent, PluginHost, UnloadResult, package};
@@ -135,7 +137,7 @@ fn blank_install_previews_and_custom_account_store_only_a_slot() {
     let f = Fixture::new();
     let dir = f.dir.join("plugins/mail");
     fs::create_dir(&dir).unwrap();
-    let bytes = fs::read("../../plugins/packages/mail-0.1.5.island").unwrap();
+    let bytes = fs::read("../../plugins/packages/mail-0.1.6.island").unwrap();
     let verified = package::verify_package(&bytes).unwrap();
     package::extract(&bytes, &verified, &dir).unwrap();
     for name in ICONS {
@@ -217,7 +219,7 @@ native.open = function(opts)
     pending = true
     return { refresh = function() assert(not pending); pending = true; return true end,
         mark_read = function(_, validity, uid)
-            assert(not pending)
+            assert(not pending and not island.settings.code_only)
             pending = uid .. " " .. validity
             return true
         end,
@@ -236,17 +238,24 @@ island.on("step", function(command)
     elseif command == "busy" then fail = true
     elseif command == "retry" then assert(not copied and not pending); fail = false
     elseif command == "copied" then assert(copied == "012345" and pending == "11 7")
+    elseif command == "local copy" then assert(copied == "012345" and not pending)
     elseif command == "writing" then assert(pending == "10 7")
     elseif command == "idle" then assert(not pending)
     elseif command == "refreshing" then assert(pending == true)
     else
-        local uid, epoch = command:match("^(%d+) (%d+)$")
+        -- m 前缀为普通信，裸 UID 为验证码；按服务器顺序一次返回多封。
+        local list, epoch = command:match("^([m%d,]*) (%d+)$")
         value = command
-        if uid then
-            if pending == command then seen[command] = true end
-            value = {validity = tonumber(epoch), {uid = tonumber(uid), unread = not seen[command], time = 1700000000,
-                sender = "示例", address = "demo@example.org", recipient = "alias@qq.com",
-                subject = "登录", body = "验证码 012345", code = "012345"}}
+        if list then
+            value = {validity = tonumber(epoch)}
+            for kind, uid in list:gmatch("(m?)(%d+)") do
+                local key = uid .. " " .. epoch
+                if pending == key then seen[key] = true end
+                local code = kind == "" and "012345" or nil
+                value[#value + 1] = {uid = tonumber(uid), unread = not seen[key], time = 1700000000,
+                    sender = "示例", address = "demo@example.org", recipient = "alias@qq.com",
+                    subject = code and "登录" or "普通邮件", body = code and "验证码 012345" or "普通正文", code = code}
+            end
         end
         ready()
         value = nil
@@ -258,10 +267,15 @@ end)
 #[test]
 fn testing_a_saved_account_reports_the_failure_without_changing_the_inbox() {
     let f = files(ACCOUNT, MOCK);
+    if !appdata::isolated(&f.dir).unwrap() {
+        return;
+    }
     let mut host = f.start();
     step(&host, "10 7");
     let session = host.router().open_preferences("mail").unwrap().unwrap();
     let home = page(&session);
+    assert!(rows(&home).iter().any(|node| matches!(node.content(),
+        PrefsNode::ManagedSettingsSection { keys: Some(keys), .. } if keys.iter().any(|k| k == "code_only"))));
     let (items, _) = collection(&home);
     assert!(session.action(items[0].on_edit.clone().unwrap(), None));
     let mut edit = page(&session);
@@ -287,8 +301,13 @@ fn testing_a_saved_account_reports_the_failure_without_changing_the_inbox() {
 #[test]
 fn reading_during_refresh_survives_collapse_and_reopen_or_reports_denial() {
     let f = files(ACCOUNT, MOCK);
+    if !appdata::isolated(&f.dir).unwrap() {
+        return;
+    }
     let mut host = f.start();
     let qq = Some(logo_hash("qq"));
+    assert!(!activity(&step(&host, " 7")).active);
+    step(&host, "tick");
     let home = inbox_view(activity(&step(&host, "10 7")), qq, true);
     assert!(has_code(&home));
     step(&host, "tick");
@@ -330,10 +349,9 @@ fn reading_during_refresh_survives_collapse_and_reopen_or_reports_denial() {
     let header = expanded(&activity(&step(&host, "writing")).views);
     click(&host, &header, "back");
     assert!(!activity(&step(&host, "10 7")).active);
-    assert!(host.send(
-        "mail",
-        PluginEvent::Settings(host.plugins()[0].settings.clone())
-    ));
+    step(&host, "tick");
+    step(&host, "timeout");
+    step(&host, "tick");
     assert!(!activity(&step(&host, "10 7")).active);
     assert_eq!(host.unload("mail"), UnloadResult::Exited);
 }
@@ -341,6 +359,9 @@ fn reading_during_refresh_survives_collapse_and_reopen_or_reports_denial() {
 #[test]
 fn copy_and_recover_without_replaying_old_codes() {
     let f = files(ACCOUNT, MOCK);
+    if !appdata::isolated(&f.dir).unwrap() {
+        return;
+    }
     let mut host = f.start();
     let silent = |reply| {
         let update = step(&host, reply);
@@ -352,7 +373,15 @@ fn copy_and_recover_without_replaying_old_codes() {
         );
         update
     };
-    silent("10 7");
+    let initial = inbox_view(activity(&silent("10 7")), Some(logo_hash("qq")), false);
+    assert!(has_code(&initial));
+    assert!(
+        !initial
+            .primitives
+            .iter()
+            .any(|p| matches!(p.paint, Paint::Progress(_)))
+    );
+    step(&host, "idle");
     step(&host, "tick");
     let fresh = step(&host, "11 7");
     let alert = fresh
@@ -392,10 +421,91 @@ fn copy_and_recover_without_replaying_old_codes() {
     let restored = refresh("11 7");
     let restored = activity(&restored);
     assert!(!restored.active && !has(&expanded(&restored.views), "超时"));
-    refresh("99 8");
+    assert!(!activity(&refresh("99 8")).active);
     refresh("auth");
     step(&host, "tick");
     step(&host, "idle");
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
+
+#[test]
+fn code_only_silences_ordinary_mail_and_keeps_reads_local_across_restarts() {
+    let f = files(ACCOUNT, MOCK);
+    if !appdata::isolated(&f.dir).unwrap() {
+        return;
+    }
+    let mut host = f.start();
+    let settings = |host: &PluginHost, enabled: bool| {
+        let mut cfg = host.plugins()[0].settings.clone();
+        cfg.insert("code_only".into(), enabled.into());
+        assert!(host.send("mail", PluginEvent::Settings(cfg)));
+        step(host, "idle")
+    };
+    let alerts = |batch: &[HostCommand], channel: &str| {
+        batch
+            .iter()
+            .any(|cmd| matches!(cmd, HostCommand::Alert(a) if &*a.channel == channel))
+    };
+    let silent = |batch: &[HostCommand]| {
+        assert!(!batch.iter().any(|cmd| matches!(cmd, HostCommand::Alert(_))));
+        let view = inbox_view(activity(batch), Some(logo_hash("qq")), false);
+        assert!(
+            !view
+                .primitives
+                .iter()
+                .any(|p| matches!(p.paint, Paint::Progress(_)))
+        );
+        view
+    };
+
+    // 初次导入只建立本机起点。打开开关时也要撤回已弹出的普通邮件。
+    let initial = silent(&step(&host, "m10,9 7"));
+    assert!(has_code(&initial) && has(&initial, "普通邮件"));
+    step(&host, "tick");
+    let ordinary = step(&host, "m11,m10 7");
+    assert!(alerts(&ordinary, "newmail") && activity(&ordinary).active);
+    let enabled = settings(&host, true);
+    assert!(
+        enabled
+            .iter()
+            .any(|cmd| matches!(cmd, HostCommand::Dismiss(_)))
+    );
+    silent(&enabled);
+
+    step(&host, "tick");
+    let list = silent(&step(&host, "m12,m11 7"));
+    click(&host, &list, "open:a:7:12");
+    let detail = silent(&step(&host, "idle"));
+    assert!(detail.primitives.iter().any(|p| matches!(&p.paint,
+        Paint::ScrollText(t) if &*t.content == "普通正文")));
+    click(&host, &detail, "back");
+    step(&host, "idle");
+
+    // 同批最新的普通信不遮挡验证码。复制后服务器持续返回未读，也不能再亮红点。
+    step(&host, "tick");
+    let mixed = step(&host, "m14,13 7");
+    assert!(alerts(&mixed, "code") && !alerts(&mixed, "newmail"));
+    assert!(activity(&mixed).active);
+    click(&host, &expanded(&activity(&mixed).views), "copy:a:7:13");
+    assert!(!activity(&step(&host, "local copy")).active);
+    step(&host, "tick");
+    assert!(step(&host, "m14,13 7").is_empty());
+    silent(&settings(&host, false));
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+    drop(host);
+
+    let mut host = f.start();
+    silent(&step(&host, "m14,13 7"));
+    step(&host, "tick");
+    let next = step(&host, "m15,m14 7");
+    assert!(activity(&next).active && alerts(&next, "newmail"));
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+    drop(host);
+
+    // 重启时不能把普通模式的新未读吞掉，也不能再弹一次。
+    let mut host = f.start();
+    let restored = step(&host, "m15,m14 7");
+    assert!(activity(&restored).active && !alerts(&restored, "newmail"));
     assert_eq!(host.unload("mail"), UnloadResult::Exited);
 }
 
@@ -438,6 +548,9 @@ accounts = [
         island.on("step", function() assert(not next(expected)); island.activity {id="receipt"} end)
         "#,
     );
+    if !appdata::isolated(&f.dir).unwrap() {
+        return;
+    }
     let mut host = f.start();
     assert!(host.send(
         "mail",
@@ -447,7 +560,7 @@ accounts = [
         }
     ));
     let batch = step(&host, "ready");
-    let mut list = inbox_view(activity(&batch), None, true);
+    let mut list = inbox_view(activity(&batch), None, false);
     assert!(!has(&list, "封未读"));
     for key in ["next", "refresh", "settings"] {
         circle_rect(&list, key);
@@ -464,7 +577,7 @@ accounts = [
         None,
     ] {
         click(&host, &list, "next");
-        list = inbox_view(activity(&step(&host, "next")), logo, true);
+        list = inbox_view(activity(&step(&host, "next")), logo, false);
     }
     assert!(has(&list, "收件箱"));
     click(&host, &list, "open:1:1:1");
