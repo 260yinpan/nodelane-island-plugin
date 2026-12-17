@@ -27,6 +27,7 @@ $modules = [ordered]@{
     qq = @()
     quota = @('json', 'quota')
     resources = @('resources')
+    stocks = @('json')
     timer = @()
     translate = @('clipboard', 'json', 'selection', 'utf8')
     weather = @('json', 'location')
