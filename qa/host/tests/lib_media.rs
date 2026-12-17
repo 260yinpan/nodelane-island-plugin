@@ -278,7 +278,9 @@ fn check_current(lua: &Lua) -> mlua::Result<bool> {
             local status = {closed=true, opened=true, changing=true, stopped=true, playing=true, paused=true}
             assert(status[s.status], "status")
             assert(s.playing == (s.status == "playing"), "playing")
+            assert(s.playback_rate >= 0 and s.playback_rate <= 16 and (s.playback_rate > 0) == s.playing)
             assert(s.cover == nil or (type(s.cover) == "string" and #s.cover > 0), "cover")
+            assert(s.cover_url == nil or (not s.cover and s.cover_url:match("^https://")), "cover_url")
             for _, key in ipairs({"position", "duration"}) do
                 local seconds = s[key]
                 assert(type(seconds) == "number" and seconds >= 0 and seconds < math.huge, key)
@@ -313,8 +315,10 @@ fn lua_state_and_all_controls_follow_the_session_and_watchdog_contract() -> Resu
             assert(s.artist == "artist" and s.album == "album")
             assert(s.status == (playing and "playing" or "paused") and s.playing == playing)
             assert(s.is_video == false)
-            assert(s.position == 1.25 and s.duration == 90)
+            assert(s.playback_rate == (playing and 1 or 0) and s.duration == 90)
+            assert(s.position >= 1.25 and s.position <= (playing and 1.5 or 1.25))
             assert(s.cover == (playing and string.char(255, 0, 129) or nil))
+            assert(s.cover_url == (not playing and "https://covers.example/1.jpg" or nil))
             for _, name in ipairs({"play", "pause", "toggle", "next", "previous", "seek"}) do
                 assert(s["can_" .. name] == (command == name), name)
             end
@@ -667,6 +671,93 @@ fn cancelling_one_subscription_keeps_the_other_names_and_cached_state_live() -> 
     vm.lua.load("b:cancel()").exec()?;
     assert!(vm.current_busy_pairs()? > 0);
     Ok(())
+}
+
+#[test]
+#[ignore = "手动验证当前桌面播放器的实际时间轴，不发送播控命令"]
+fn live_music_session_keeps_time_between_events() -> Result {
+    let files = test_files()?;
+    let vm = HostedVm::new(&files)?;
+    vm.lua.load("sub = assert(media.watch())").exec()?;
+    vm.first_post("island.media");
+    let read = || {
+        vm.lua
+            .load(
+                r#"
+        local s = assert(media.current())
+        assert(s.title ~= "" and s.duration > 0 and s.position >= 0 and s.position <= s.duration)
+        return s.session_id, s.title, s.app_id, s.position, s.duration, s.playback_rate, s.can_seek
+    "#,
+            )
+            .eval::<(String, String, String, f64, f64, f64, bool)>()
+    };
+    let (session, title, app, position, duration, rate, seek) = read()?;
+    let start = Instant::now();
+    thread::sleep(Duration::from_millis(1100));
+    let (next, song, _, current, _, speed, _) = read()?;
+    eprintln!("{app} {position:.3} -> {current:.3} / {duration:.3}s, rate={rate}, seek={seek}");
+    assert_eq!((next, song, speed), (session, title, rate));
+    let expected = (position + start.elapsed().as_secs_f64() * rate).min(duration);
+    assert!((current - expected).abs() < 0.25);
+    vm.lua.load("sub:cancel()").exec()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "手动验证网易云跳转：先暂停一首歌，按 ClearDesk 的四个位置跳转并尝试恢复原位置"]
+fn live_netease_seek_round_trip() -> Result {
+    let files = test_files()?;
+    let vm = HostedVm::new(&files)?;
+    vm.lua.load("sub = assert(media.watch())").exec()?;
+    vm.first_post("island.media");
+    let (original, duration) = vm
+        .lua
+        .load(
+            r#"
+        song = assert(media.current())
+        assert(song.app_id == "cloudmusic.exe" and song.status == "paused" and not song.is_video)
+        assert(song.can_seek and song.duration > 20)
+        assert(not media.seek(song, song.duration + 1))
+        -- 同一会话的旧标题必须在投递前被拒绝。
+        local stale = {}
+        for k, v in pairs(song) do stale[k] = v end
+        stale.title = song.title .. " (旧)"
+        local ok, err = media.seek(stale, song.position)
+        assert(not ok and err:find("media target changed", 1, true))
+        return song.position, song.duration
+    "#,
+        )
+        .eval::<(f64, f64)>()?;
+    let seek = |seconds: f64| -> Result {
+        let start = Instant::now();
+        vm.lua
+            .load("assert(media.seek(song, ...))")
+            .call::<()>(seconds)?;
+        let sent = start.elapsed();
+        loop {
+            let position = vm.lua.load(r#"
+                local s = assert(media.current())
+                assert(s.session_id == song.session_id and s.title == song.title and s.status == "paused")
+                return s.position
+            "#).eval::<f64>()?;
+            if (position - seconds).abs() < 1. {
+                eprintln!(
+                    "target={seconds:.3}s actual={position:.3}s sent={sent:?} readback={:?}",
+                    start.elapsed()
+                );
+                return Ok(());
+            }
+            vm.posts
+                .recv_timeout(Duration::from_secs(2).saturating_sub(start.elapsed()))?;
+        }
+    };
+    // 中途失败也只向原快照绑定的暂停曲目请求恢复。
+    let result = [0.2, 0.7, 0.4, 0.25]
+        .into_iter()
+        .try_for_each(|ratio| seek(ratio * duration));
+    let restore = seek(original);
+    vm.lua.load("sub:cancel()").exec()?;
+    result.and(restore)
 }
 
 #[test]

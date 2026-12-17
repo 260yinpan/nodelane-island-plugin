@@ -1,17 +1,15 @@
-use std::{
-    ffi::c_void,
-    ptr,
-    sync::Arc,
-    time::{Duration, UNIX_EPOCH},
-};
+pub(crate) mod bridge;
+
+use std::{ffi::c_void, ptr, sync::Arc};
 
 use windows::{
     Foundation::IReference,
     Media::Control::{
         GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
-        GlobalSystemMediaTransportControlsSessionMediaProperties as MediaProperties,
+        GlobalSystemMediaTransportControlsSessionMediaProperties,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
+        GlobalSystemMediaTransportControlsSessionTimelineProperties as TimelineProperties,
         IGlobalSystemMediaTransportControlsSessionManagerStatics as ManagerStatics,
     },
     Media::MediaPlaybackType,
@@ -25,10 +23,15 @@ use windows::{
     core::{Error, HRESULT, Interface, Result, Type, factory},
 };
 
-use crate::runtime::{Wait, nullable, required, wait_op};
+use crate::{
+    players::{self, Adapter, LocalTarget},
+    runtime::{Wait, nullable, required, wait_op},
+    timeline::{Sample, TICKS_PER_SECOND, Timeline, now},
+};
 
 pub(crate) type Manager = GlobalSystemMediaTransportControlsSessionManager;
 pub(crate) type Session = GlobalSystemMediaTransportControlsSession;
+pub(crate) type MediaProperties = GlobalSystemMediaTransportControlsSessionMediaProperties;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Command {
@@ -43,10 +46,11 @@ pub(crate) enum Command {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Track {
     pub app_id: String,
+    pub song_id: Option<u64>,
     pub title: String,
     pub artist: String,
     pub album: String,
-    is_video: bool,
+    pub is_video: bool,
     pub cover: Option<Vec<u8>>,
 }
 
@@ -83,7 +87,8 @@ pub(crate) fn changed() -> Error {
 // 同一应用可同时播放多份相同曲目。用原管理器和会话的 COM 身份区分，不向 Lua 暴露指针。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Source {
-    System(Manager, Session),
+    System(Manager, Session, Option<u64>, Option<LocalTarget>),
+    Local(Manager, LocalTarget),
     #[cfg(test)]
     Fixture(u32),
 }
@@ -92,6 +97,7 @@ pub(crate) enum Source {
 pub(crate) struct State {
     pub source: Source,
     pub track: Arc<Track>,
+    pub cover_url: Option<Arc<str>>,
     pub is_video: bool,
     pub status: &'static str,
     pub can_play: bool,
@@ -100,12 +106,12 @@ pub(crate) struct State {
     pub can_next: bool,
     pub can_previous: bool,
     pub can_seek: bool,
-    timeline: Timeline,
+    pub timeline: Timeline,
 }
 
 impl State {
     pub fn position(&self) -> f64 {
-        self.timeline.position_at(utc_ticks())
+        self.timeline.position_at(now())
     }
 
     pub fn duration(&self) -> f64 {
@@ -144,12 +150,18 @@ pub(crate) fn session(manager: &Manager) -> Result<Option<Session>> {
 pub(crate) fn current(wait: &Wait, previous: Option<&Source>) -> Result<Option<State>> {
     // 未订阅时也复用管理器；每次都从它获取当前会话，不能把上次会话当作当前值。
     let manager = match previous {
-        Some(Source::System(manager, _)) => manager,
+        Some(Source::System(manager, ..) | Source::Local(manager, _)) => manager,
         _ => &manager(wait)?,
     };
     match session(manager)? {
-        Some(session) => snapshot(manager, &session, wait, &mut None),
-        None => Ok(None),
+        Some(current) => snapshot(
+            manager,
+            &bridge::resolve(manager, &current, wait),
+            wait,
+            &mut Cache::default(),
+            None,
+        ),
+        None => Ok(Adapter::default().standalone(manager, true)),
     }
 }
 
@@ -168,32 +180,60 @@ fn metadata(session: &Session, wait: &Wait) -> Result<(Track, Option<MediaProper
         track.artist = p.Artist()?.to_string_lossy();
         track.album = p.AlbumTitle()?.to_string_lossy();
         track.is_video = video(p.PlaybackType());
+        // 快照和命令校验共用同一份归一化规则，避免歌词等动态字段误撤销播控。
+        players::normalize(&mut track, p);
     }
     Ok((track, properties))
 }
 
-fn track(session: &Session, wait: &Wait, cached: &mut Option<Arc<Track>>) -> Result<Arc<Track>> {
-    if let Some(track) = cached {
-        return Ok(track.clone());
-    }
-    let (mut track, properties) = metadata(session, wait)?;
-    // 播放器启动时可能还没有元数据，留待下次事件重新读取。
-    let Some(properties) = properties else {
-        return Ok(Arc::new(track));
+#[derive(Default)]
+pub(crate) struct Cache {
+    track: Option<Arc<Track>>,
+    has_timeline: bool,
+    pub adapter: Adapter,
+    pub recheck: bool,
+}
+
+pub(crate) fn sample(session: &Session) -> Result<Sample> {
+    let Some(t) = nullable(session.GetTimelineProperties())? else {
+        // 没有时间轴仍可暂停、切歌和显示封面。
+        return Ok(Sample::default());
     };
-    track.cover = optional_cover(properties.Thumbnail(), wait)?;
-    let track = Arc::new(track);
-    *cached = Some(track.clone());
-    Ok(track)
+    timeline_sample(&t)
+}
+
+fn timeline_sample(t: &TimelineProperties) -> Result<Sample> {
+    let start = t.StartTime()?.Duration;
+    let mut end = t.EndTime()?.Duration;
+    if end <= start {
+        end = t.MaxSeekTime().map_or(end, |v| v.Duration);
+    }
+    Ok(Sample::from_ticks(
+        start,
+        end,
+        t.Position()?.Duration,
+        t.LastUpdatedTime()?.UniversalTime,
+    ))
 }
 
 pub(crate) fn snapshot(
     manager: &Manager,
     session: &Session,
     wait: &Wait,
-    cached_track: &mut Option<Arc<Track>>,
+    cache: &mut Cache,
+    playback_update: Option<Sample>,
 ) -> Result<Option<State>> {
-    let track = track(session, wait, cached_track)?;
+    // 纯播放事件复用封面。完整刷新时在异步读取之后取时间轴，减少跨曲目采样。
+    let (track, sample) = match (&cache.track, playback_update) {
+        (Some(track), Some(update)) if !track.title.is_empty() => (track.clone(), update),
+        _ => {
+            let (mut track, properties) = metadata(session, wait)?;
+            if let Some(properties) = properties {
+                track.cover = optional_cover(properties.Thumbnail(), wait)?;
+            }
+            (Arc::new(track), sample(session)?)
+        }
+    };
     let Some(playback) = nullable(session.GetPlaybackInfo())? else {
         return Ok(None);
     };
@@ -201,29 +241,64 @@ pub(crate) fn snapshot(
     let Some(controls) = nullable(playback.Controls())? else {
         return Ok(None);
     };
-    let Some(timeline) = nullable(session.GetTimelineProperties())? else {
-        return Ok(None);
+    let is_video = track.is_video || video(playback.PlaybackType());
+    let switched = cache.track.as_ref().is_some_and(|old| {
+        // 编号可能在标题之后才到，补齐编号不应丢掉已经收到的暂停位置。
+        let new_id = old.song_id.zip(track.song_id).is_some_and(|(a, b)| a != b);
+        !track.title.is_empty()
+            && !old.title.is_empty()
+            && (new_id
+                || old.title != track.title
+                || !old.artist.is_empty() && !track.artist.is_empty() && old.artist != track.artist)
+    });
+    let rate = if status == "playing" {
+        playback
+            .PlaybackRate()
+            .and_then(|r| r.Value())
+            .ok()
+            .filter(|&v| v.is_finite() && v > 0. && v <= 16.)
+            .unwrap_or(1.)
+    } else {
+        0.
     };
+    let (timeline, local, cover_url) = cache.adapter.resolve(
+        &track,
+        is_video,
+        sample,
+        rate,
+        switched,
+        playback_update.is_none(),
+    );
+    let local_seek = local.filter(|_| matches!(status, "playing" | "paused"));
+    // 补充源先切歌会暂时匹配不上旧标题；即使缺少下一次属性通知也再读一次。
+    cache.recheck = switched
+        || cache.track.is_none() && track.title.is_empty()
+        || timeline.duration == 0. && (cache.track.is_none() || cache.has_timeline);
+    cache.has_timeline = timeline.duration > 0.;
+    // 切歌途中可能有一条空标题，保留上次有效曲目供新标题到达时识别切换。
+    if cache.track.is_none() || !track.title.is_empty() {
+        cache.track = Some(track.clone());
+    }
 
+    let can_seek = local_seek.is_some()
+        || sample.duration > 0.
+            && timeline.duration > 0.
+            && controls.IsPlaybackPositionEnabled()?;
     Ok(Some(State {
-        source: Source::System(manager.clone(), session.clone()),
+        // 同名歌曲也可能是不同版本。编号变化时同时更新 Lua 的动作身份。
+        source: Source::System(manager.clone(), session.clone(), track.song_id, local_seek),
         // 有些播放器只在播放状态里标记视频；它独立变化，不能写回曲目缓存。
-        is_video: track.is_video || video(playback.PlaybackType()),
+        is_video,
         track,
+        cover_url,
         status,
         can_play: controls.IsPlayEnabled()?,
         can_pause: controls.IsPauseEnabled()?,
         can_toggle: controls.IsPlayPauseToggleEnabled()?,
         can_next: controls.IsNextEnabled()?,
         can_previous: controls.IsPreviousEnabled()?,
-        can_seek: controls.IsPlaybackPositionEnabled()?,
-        timeline: Timeline::from_ticks(
-            timeline.StartTime()?.Duration,
-            timeline.EndTime()?.Duration,
-            timeline.Position()?.Duration,
-            timeline.LastUpdatedTime()?.UniversalTime,
-            status == "playing",
-        ),
+        can_seek,
+        timeline,
     }))
 }
 
@@ -317,90 +392,88 @@ pub(crate) fn control(
     target: &Target,
     wait: &Wait,
 ) -> Result<Option<bool>> {
-    let (manager, bound) = match source {
-        Source::System(manager, bound) => (manager, bound),
+    let (manager, bound, song_id, local) = match source {
+        Source::System(manager, bound, song_id, local) => (manager, bound, *song_id, local),
+        Source::Local(manager, local) => {
+            // 查找控件时可能已有其他播放器接管系统播控，不能把旧手势发给后台应用。
+            return local
+                .control(command, &|track, status| {
+                    wait.check()?;
+                    target.check(session(manager)?.is_none(), track, status)
+                })
+                .map(Some);
+        }
         #[cfg(test)]
         Source::Fixture(_) => return crate::lua::fixture::send(source, command, target),
     };
     // 读取元数据可能异步等待。等待读取完成后再核对当前会话，不重新读取封面。
-    let (track, _) = metadata(bound, wait)?;
-    let Some(session) = session(manager)? else {
+    let Some(current) = session(manager)? else {
         return Ok(None);
     };
-    let status = required(bound.GetPlaybackInfo())?.PlaybackStatus()?;
-    target.check(&session == bound, &track, status_name(status)?)?;
+    if &current != bound
+        && (song_id.is_none() || &bridge::resolve(manager, &current, wait) != bound)
+    {
+        return Err(changed());
+    }
+    // 查找本地控件时可能切歌；两种路径都在准备好发送时才读取并核对曲目。
+    let validate = || -> Result<_> {
+        let (track, _) = metadata(bound, wait)?;
+        let playback = required(bound.GetPlaybackInfo())?;
+        target.check(
+            track.song_id == song_id && session(manager)?.as_ref() == Some(&current),
+            &track,
+            status_name(playback.PlaybackStatus()?)?,
+        )?;
+        Ok((track, playback))
+    };
+    if matches!(command, Command::Seek(_))
+        && let Some(local) = local
+    {
+        return local
+            .control(command, &|logged, _| {
+                let (track, info) = validate()?;
+                if &current != bound
+                    || !local.matches(&track, logged)
+                    || track.is_video
+                    || video(info.PlaybackType())
+                    || sample(bound)?.duration > 0.
+                {
+                    return Err(changed());
+                }
+                Ok(())
+            })
+            .map(Some);
+    }
+    let (_, playback) = validate()?;
     wait_op!(
         wait,
         match command {
-            Command::Play => session.TryPlayAsync(),
-            Command::Pause => session.TryPauseAsync(),
-            Command::Toggle => session.TryTogglePlayPauseAsync(),
-            Command::Next => session.TrySkipNextAsync(),
-            Command::Previous => session.TrySkipPreviousAsync(),
+            Command::Play => bound.TryPlayAsync(),
+            Command::Pause => bound.TryPauseAsync(),
+            Command::Toggle => bound.TryTogglePlayPauseAsync(),
+            Command::Next => bound.TrySkipNextAsync(),
+            Command::Previous => bound.TrySkipPreviousAsync(),
             Command::Seek(seconds) => {
-                let start = required(session.GetTimelineProperties())?
-                    .StartTime()?
-                    .Duration;
-                session.TryChangePlaybackPositionAsync(seek_ticks(start, seconds))
+                // 拖动期间增强能力可能消失。日志时长不能代替播放器当前授权的时间轴。
+                if !playback.Controls()?.IsPlaybackPositionEnabled()? {
+                    return Ok(Some(false));
+                }
+                let timeline = required(bound.GetTimelineProperties())?;
+                let duration = timeline_sample(&timeline)?.duration;
+                if duration == 0. || seconds > duration {
+                    return Ok(Some(false));
+                }
+                let start = timeline.StartTime()?.Duration;
+                bound.TryChangePlaybackPositionAsync(seek_ticks(start, seconds))
             }
         }
     )
     .map(Some)
 }
 
-const TICKS_PER_SECOND: f64 = 10_000_000.0;
-
 fn seek_ticks(start: i64, seconds: f64) -> i64 {
     // The positive offset may span the full unsigned range when StartTime is negative.
     start.saturating_add_unsigned((seconds * TICKS_PER_SECOND).round() as u64)
-}
-
-fn utc_ticks() -> i64 {
-    // WinRT DateTime counts 100 ns intervals since 1601-01-01 UTC.
-    let epoch = UNIX_EPOCH - Duration::from_secs(11_644_473_600);
-    let nanos = epoch.elapsed().unwrap_or_default().as_nanos();
-    i64::try_from(nanos / 100).unwrap_or(i64::MAX)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Position {
-    Fixed(i128),
-    // UTC tick at which the extrapolated, track-relative position would be zero.
-    PlayingSince(i128),
-}
-
-#[derive(Debug, PartialEq)]
-struct Timeline {
-    position: Position,
-    duration: f64,
-}
-
-impl Timeline {
-    fn from_ticks(start: i64, end: i64, position: i64, last_updated: i64, playing: bool) -> Self {
-        let relative = i128::from(position) - i128::from(start);
-        Self {
-            position: if playing && last_updated > 0 {
-                Position::PlayingSince(i128::from(last_updated) - relative)
-            } else {
-                Position::Fixed(relative)
-            },
-            duration: (i128::from(end) - i128::from(start)).max(0) as f64 / TICKS_PER_SECOND,
-        }
-    }
-
-    fn position_at(&self, now: i64) -> f64 {
-        match self.position {
-            Position::Fixed(ticks) => ticks.max(0) as f64 / TICKS_PER_SECOND,
-            Position::PlayingSince(origin) => {
-                let position = (i128::from(now) - origin).max(0) as f64 / TICKS_PER_SECOND;
-                if self.duration > 0.0 {
-                    position.min(self.duration)
-                } else {
-                    position
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -410,9 +483,11 @@ pub(super) mod tests {
     pub(crate) fn state(status: &'static str, position: i64, updated: i64) -> State {
         State {
             source: Source::Fixture(1),
+            cover_url: None,
             is_video: false,
             track: Arc::new(Track {
                 app_id: "test.player".into(),
+                song_id: None,
                 title: "曲名".into(),
                 artist: "artist".into(),
                 album: "album".into(),
@@ -426,7 +501,16 @@ pub(super) mod tests {
             can_next: false,
             can_previous: false,
             can_seek: true,
-            timeline: Timeline::from_ticks(0, 900_000_000, position, updated, status == "playing"),
+            timeline: Timeline::new(
+                position as f64 / TICKS_PER_SECOND,
+                90.,
+                if status == "playing" { 1. } else { 0. },
+                if updated > 0 {
+                    updated as f64 / TICKS_PER_SECOND
+                } else {
+                    now()
+                },
+            ),
         }
     }
 
@@ -552,38 +636,6 @@ pub(super) mod tests {
             status_name(PlaybackStatus(99)).unwrap_err().code(),
             E_UNEXPECTED
         );
-    }
-
-    #[test]
-    fn timeline_is_relative_to_start_and_advances_only_during_playback() {
-        let second = 10_000_000;
-        let timeline = Timeline::from_ticks(-2 * second, 8 * second, second, 20 * second, true);
-        assert_eq!(timeline.duration, 10.0);
-        assert_eq!(timeline.position_at(22 * second), 5.0);
-        assert_eq!(timeline.position_at(19 * second), 2.0);
-        assert_eq!(timeline.position_at(second), 0.0);
-        assert_eq!(timeline.position_at(40 * second), 10.0);
-        let paused = Timeline::from_ticks(-2 * second, 8 * second, second, 20 * second, false);
-        assert_eq!(paused.position_at(22 * second), 3.0);
-        for updated in [0, -second] {
-            let timeline = Timeline::from_ticks(0, 0, second, updated, true);
-            assert_eq!(timeline.position_at(22 * second), 1.0);
-        }
-    }
-
-    #[test]
-    fn timeline_handles_empty_ranges_and_extreme_ticks() {
-        let unknown_duration = Timeline::from_ticks(5, -1, -3, 1, true);
-        assert_eq!(unknown_duration.duration, 0.0);
-        assert_eq!(unknown_duration.position_at(1), 0.0);
-        assert_eq!(unknown_duration.position_at(10_000_001), 0.9999992);
-        let paused = Timeline::from_ticks(10, 20, 30, 1, false);
-        assert_eq!(paused.position_at(12), 20.0 / TICKS_PER_SECOND);
-        let full_range = Timeline::from_ticks(i64::MIN, i64::MAX, i64::MAX, 1, true);
-        assert_eq!(full_range.duration, u64::MAX as f64 / TICKS_PER_SECOND);
-        assert_eq!(full_range.position_at(i64::MAX), full_range.duration);
-        let last_tick = Timeline::from_ticks(i64::MAX - 1, i64::MAX, i64::MAX, 0, false);
-        assert_eq!(last_tick.position_at(0), 1.0 / TICKS_PER_SECOND);
     }
 
     #[test]

@@ -1,18 +1,49 @@
 # 媒体会话
 
-随包文件：`island/media.dll`。用 `local media = require "island.media"` 加载。
+随包文件：`island/media.dll`、`media.store/NOTICE.txt`。用 `local media = require "island.media"` 加载。
 
 ## 读取与控制
 
-`media.current()` 返回 `IslandMediaState`，无会话返回 `nil`，读取失败返回 `nil, err`。`position` 和 `duration` 以非负秒数表示，时长未知时为 0。有封面时可用 `island.ui.image { bytes = state.cover }`。
+`media.current()` 返回 `IslandMediaState`，没有系统会话和可识别的本地播放时返回 `nil`，读取失败返回 `nil, err`。`position` 和 `duration` 以非负秒数表示，时长未知时为 0。
+
+`cover` 是系统封面字节，可直接传给 `island.ui.image { bytes = state.cover }`。没有 `cover` 时，`cover_url` 可能提供当前曲目的 HTTPS 缩略图地址。模块只返回地址；[正在播放](../examples/plugins.md#正在播放)使用 `island.http.request_async` 异步取图，切歌、系统封面到达或卸载时取消旧请求。
 
 `media.watch(event?)` 订阅状态变化，默认事件名 `island.media`。在回调中重新读取 `current()`。订阅的取消方法见[系统订阅](system.md)。
 
+`playback_rate` 表示每秒推进的媒体秒数，非播放状态为 0。订阅后，模块根据 SMTC 时间戳和倍速校准进度，暂停时冻结，恢复时重新计时。时间轴和曲目信息可能分两次到达；切歌后时长暂为 0 时，先清除旧歌词，再等待有效时长。
+
 播控传入生成按钮时使用的快照：
 
-- `play(state)`、`pause(state)`、`toggle(state)`、`next(state)`、`previous(state)`、`seek(state, seconds)` 各有独立的 `can_*` 能力。`can_toggle` 只表示原生切换。
+- `play(state)`、`pause(state)`、`toggle(state)`、`next(state)`、`previous(state)`、`seek(state, seconds)` 各有独立的 `can_*` 能力。仅有 `can_toggle` 时使用 `toggle`，不能据此调用 `play` 或 `pause`。
 - 成功返回 `true`，会话或状态变化、无会话、命令失败返回 `false, err`。
-- `session_id` 仅在当前模块内有效。同一应用换会话也要换动作 Key。模块会核对实际会话、`app_id`、`title`、`artist`、`album` 和 `status`。
+- `session_id` 仅在当前模块内有效。切换会话、曲目编号或本地播控目标变化时，须更新动作 Key。模块会核对实际会话、曲目编号（如有）、`app_id`、`title`、`artist`、`album` 和 `status`。
+- `seek` 的位置相对曲目起点，范围为 `0` 到 `duration`。成功表示系统接受请求或客户端控件收到操作，实际位置由后续时间轴确认。发送前会重新核对跳转能力和时长。
+
+## 播放器适配
+
+优先使用 Windows 当前 SMTC 会话。只有系统没有当前会话时才尝试本地识别；系统会话恢复后会自动切回。拖动跳转取决于 `can_seek`，能显示进度并不代表能跳转。
+
+| 播放器 | 处理方式 |
+| --- | --- |
+| 网易云音乐 | 从本机日志补充缺失的进度或专辑图地址；没有系统会话时也可识别播放状态并调用客户端控件。 |
+| QQ 音乐 | 在客户端设置中开启系统媒体传输控制。忽略过旧的时间戳，切歌时丢弃上一首残留的进度。 |
+| 汽水音乐 | 在系统歌词模式下从 Artist 还原稳定的曲名和歌手，避免每句都识别成切歌。 |
+| Spotify | 识别桌面版和商店版，按稀疏的有效时间戳推算中途接入时的位置。 |
+| Apple Music | 识别桌面版和商店版，吸收整秒采样的抖动。 |
+
+网易云的本地播控移植自 [ClearDesk v2.4.6](https://github.com/visual-life/ClearDesk/tree/v2.4.6/src)（MIT）的 `MusicAccessibility`、`NetEaseMusic` 和 `WindowPeek.PostClick`。通过 Windows 无障碍接口调用同组的上一首、播放/暂停、下一首按钮，跳转只接受附近的「播放进度调节」。发送前复核进程、曲目编号、时长、当前会话和实际命中控件。命令失败后重新检测能力，不重发命令。
+
+本地跳转精度受进度条宽度和客户端取整影响。试听片段只显示实际片段进度。最小化、控件缺失或被客户端弹层遮挡时不发送点击；按钮能力单独判断。插件不重启客户端、不还原最小化窗口。
+
+网易云播放事件处理参考 [netease-cloudmusic-detector](https://github.com/Coooookies/netease-cloudmusic-detector) 和 [Wisland v1.3.0](https://github.com/AsamiAkito/wisland/blob/v1.3.0/wisland/services/netease.py)。首次读取最多预读末尾 4 MiB，订阅和播控校验从已读位置跟踪追加事件。列表切歌、直接点播和重启续播以实际加载的资源为准，单独检查另一首歌的播放权限不会清空当前曲目。有 SMTC 时按曲名、歌手和可用的曲目编号匹配；无 SMTC 时还要求日志进程与当前网易云主窗口一致，缺失的曲目信息可从窗口标题补齐。`%LOCALAPPDATA%\NetEase\CloudMusic\cloudmusic.elog` 只在本机处理，不写回或上传。缺少日志时仍可使用原生播控。
+
+专辑图取自已加载曲目的 `album.picUrl` 或 `album.cover`，仅接受 `p数字.music.126.net` 的图片路径。丢弃原查询参数，按 192 × 192 请求缩略图，不跟随重定向。单独补图不改变系统时间轴或跳转权限。
+
+已使用 [InfLink-rs](https://github.com/apoint123/inflink-rs) 的客户端仍可走增强 SMTC。若系统当前应用有两条同标识的音乐会话，原生会话无法跳转时，只选择带 `NCM-{歌曲编号}` 流派标记、曲目信息和播放状态匹配且允许跳转的增强会话。切歌不同步、匹配不唯一或增强会话退出时，跟随 Windows 当前会话。
+
+扩展播放器时，在 `libs/island-media/src/players.rs` 的 `PLAYERS` 中登记完整标识，按需配置元数据整理和校时参数。未登记的应用走通用 SMTC。应用标识和校时方式参考 [MusicEdgeX](https://github.com/leavestring/MusicEdgeX) 和 [taskbar-lyrics-displayer](https://github.com/H0308/taskbar-lyrics-displayer)。
+
+专有规则放在 `players/` 下的对应模块。`Bridge` 从播放器的 SMTC 属性中提取编号并判断两条会话是否同曲。`Supplement` 提供本地事件和补读间隔：有系统会话时，`matched()` 一次返回同一曲目的时间轴、跳转目标和封面；没有系统会话时，`standalone()` 提供本地快照。`LocalControl` 按进程和资源编号绑定操作，发送前复核目标。
 
 ## 输出设备
 

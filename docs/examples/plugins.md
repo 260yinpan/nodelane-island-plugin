@@ -8,7 +8,7 @@
 | `bilibili` | `island/bilibili.dll` | 宿主 0.4.4 起。扫码登录、分类提醒、消息详情和主站每日签到 |
 | `devices` | `island/devices.dll` | 对同一设备消抖，只报告真实变化；电量未知时只显示连接结果 |
 | [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 宿主 0.4.2 起。合并多个 IMAP 收件箱，自动识别验证码，打开邮件或复制验证码后同步已读 |
-| `media` | `island/media.dll` | 宿主 0.4.4 起。播控、翻页歌词和系统主音量 |
+| `media` | `island/media.dll`、`media.store/coast.jpg`（预览封面） | 宿主 0.4.4 起。播控、整页同步歌词和系统主音量 |
 | `network` | `island/network.dll` | 宿主 0.4.2 起。上传和下载速度可左右或上下排列，展开查看外网信息和流量趋势 |
 | [`nodeseek`](nodeseek.md) | `island/json.dll`、`island/nodeseek.dll` | 在专属窗口登录后通过 libcurl 每日签到，查看鸡腿、等级、提及、回复、私信和系统通知，按板块和标题关键词监控新帖 |
 | `resources` | `island/resources.dll` | 宿主 0.4.2 起。CPU、GPU、内存和磁盘可独立开关，选中的圆环越少，Compact 越窄 |
@@ -19,7 +19,7 @@
 | [`translate`](translate.md) | `island/clipboard.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll` | 选中文字后点「译」，网页表格中也可只选单词的一部分。支持免密钥的 Google 网页翻译或 DeepL 官方 API，长译文可滚动阅读并复制全文 |
 | [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或手动选城；可选 Open-Meteo 或 StoneLeaves（可填 Key），查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |
 
-哔哩哔哩、NodeSeek、AI 额度、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
+哔哩哔哩、正在播放、NodeSeek、AI 额度、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
 
 商店和安装后的 `@icon` 共用 `plugins/<id>.store/icon.png`，均为 256 × 256 PNG。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，QQ 使用 Windows 客户端图标。邮箱使用白底信封，岛内另绘透明底信封。AI 额度以 ChatGPT Windows 客户端标志为参考，用 `gpt-image-2.6-sunburst` 生成。其余九枚由同一模型成组生成后分切、调色。
 
@@ -53,11 +53,19 @@
 
 ## 正在播放
 
-点波形切换 M / XL。进度条松手提交，音量条调整 Windows 默认输出。七根柱子从低频到高频，无回环数据时改用最近七次峰值。切歌短暂失联时保留展开和页码，1.8 秒后复查。
+点右上角波形切换 M / XL。XL 的进度条左侧显示已播时间，右侧显示剩余时间。灰色进度条只读；可拖动时使用稍暗的媒体强调色，拖动时高亮并显示定位点，松手后跳转。
 
-向下滚动、向上拖动或按 PageDown 查看歌词，反向翻回播控。M 显示两行，XL 五行。可关闭「展开时联网匹配歌词」。
+**网易云音乐**。直接播放一首歌即可，无需安装其他插件。优先跟随 Windows 系统媒体会话（SMTC）。没有系统会话时，插件从网易云的本机播放日志读取曲目和进度，通过客户端可用的按钮播放、暂停和切歌。系统未提供封面时，插件根据当前曲目的专辑图地址向网易云异步请求缩略图。离线或缺少图片时显示音乐图标。
 
-插件通过 `ui.pager` 的 `on_change` 记住用户切到的页根 Key。插件运行期间，收起再展开会回到上次的播控页或歌词页，并保留 M / XL 档位。
+本地跳转需要客户端的「播放进度调节」控件。隐藏到托盘时仍可尝试拖动；试听片段、窗口最小化或控件不可用时，进度只读。还原窗口或切到完整歌曲后会自动重新检测。详见[播放器适配](../modules/media.md#播放器适配)。
+
+点右下角扬声器，进度条原位切换为 Windows 默认输出的音量条，再点一次返回进度。关闭「显示播放进度」或播放器未提供时长时，XL 直接显示音量条。
+
+![调节系统音量和整页同步歌词](plugin-media.png)
+
+向下滚动、向上拖动或按 PageDown 查看整页歌词，反向翻回播控。当前句高亮，M 最多显示四行，XL 最多七行。可关闭「展开时联网匹配歌词」。
+
+插件通过 `ui.pager` 的 `on_change` 记住页根 Key，收起再展开时恢复上次的页面和档位。切歌短暂失联时保留展开和页码，1.8 秒后复查。波形的七根柱子从低频到高频，无回环数据时改用最近七次峰值，切到歌词页后停止回环采集。
 
 联网匹配参考 [LDDC](https://github.com/chenmozhijin/LDDC)。仅展开且有歌名、歌手和时长的非视频曲目会查询 QQ 音乐、酷狗、网易云音乐或 LRCLIB。请求含歌名和歌手，酷狗另传时长。本地核对曲名、歌手、专辑和时长，只在当前曲目内复用结果。
 

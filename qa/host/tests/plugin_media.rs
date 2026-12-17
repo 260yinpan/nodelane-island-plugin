@@ -14,7 +14,7 @@ use island_core::{
     geometry::Viewport,
     layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
     stage::{Gesture, Input, NavigationKey, StageEvent},
-    view::{Color, Rect, SeriesKind, Size, SymbolId},
+    view::{CanvasBrush, CanvasOp, Color, Rect, SeriesKind, Size, SymbolId},
 };
 use island_script::{PluginEvent, PluginHost, SettingsUpdate, UnloadResult, discover};
 use std::{
@@ -25,11 +25,20 @@ use std::{
 use support::{Fixture, Gate};
 use windows::{Win32::System::LibraryLoader::GetModuleHandleW, core::HSTRING};
 
+const DEFAULT_ACCENT: Color = Color::rgb(0xFFAD89);
+
 fn plugin_files() -> Fixture {
     let files = Fixture::new();
     fs::write(
         files.dir.join("plugins/media.lua"),
         include_bytes!("../../../plugins/media.lua"),
+    )
+    .unwrap();
+    let store = files.dir.join("plugins/media.store");
+    fs::create_dir(&store).unwrap();
+    fs::write(
+        store.join("coast.jpg"),
+        include_bytes!("../../../plugins/media.store/coast.jpg"),
     )
     .unwrap();
     files
@@ -52,7 +61,7 @@ fn discover_reads_the_media_header_settings_and_channel() {
     assert_eq!(
         spec.settings,
         toml::Table::from_iter([
-            ("accent".into(), "#30D158".into()),
+            ("accent".into(), "#FFAD89".into()),
             ("show_progress".into(), true.into()),
             ("online_lyrics".into(), true.into()),
         ])
@@ -181,6 +190,22 @@ local png = string.char(
     137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,6,0,0,0,
     31,21,196,137,0,0,0,13,73,68,65,84,120,156,99,248,207,192,240,31,0,5,0,1,
     255,137,153,61,29,0,0,0,0,73,69,78,68,174,66,96,130)
+local pending, late
+package.loaded["island.http"] = { request_async = function(opts, done)
+    assert(not pending and not opts.follow_redirects)
+    record("fetch " .. opts.url)
+    pending = done
+    return function()
+        record("cancel cover")
+        late, pending = done, nil
+    end
+end }
+island.on("fixture.cover", function(kind)
+    if kind == "late" then return late({ status = 200, body = png }) end
+    local done = assert(pending)
+    pending = nil
+    done({ status = 200, body = kind == "png" and png or "bad image" })
+end)
 local scenario, position, watched = "INITIAL_SESSION", 64, nil
 island.on("fixture.session", function(name)
     scenario = name
@@ -228,23 +253,27 @@ end
 function media.current()
     if scenario == "absent" then return nil end
     if scenario == "error" then return nil, "fixture media read failed" end
-    local playing = scenario ~= "paused" and scenario ~= "closed" and scenario ~= "toggle-paused"
+    local playing = scenario ~= "paused" and scenario ~= "closed" and scenario ~= "toggle-paused" and scenario ~= "seek-paused"
     local unnamed = scenario == "untitled" or scenario == "album_only"
     local other = scenario == "before-event" or scenario == "other-player"
+    local art = scenario:match("^art:(%d+)$")
     return {
-        title = unnamed and "" or scenario:match("^track:(.+)$") or "夜航",
+        title = art and "海岸线（巡演现场特别纪念版）" or unnamed and "" or (scenario == "pending" and "新歌")
+            or scenario:match("^track:(.+)$") or "夜航",
         artist = unnamed and "" or "林声", album = scenario == "untitled" and "" or "潮汐",
         app_id = other and "player.b" or "player.a", playing = playing,
+        playback_rate = playing and (scenario == "double" and 2 or 1) or 0,
         session_id = other and "b" or ((scenario == "session-before-event" or scenario == "other-session") and "c" or "a"),
         status = scenario == "changing" and "changing" or (playing and "playing" or (scenario == "closed" and "closed" or "paused")),
         is_video = scenario == "video",
         cover = scenario == "png" and png or (scenario == "corrupt" and "bad PNG" or nil),
+        cover_url = art and ("https://covers.example/" .. art .. ".jpg"),
         position = position, duration = tonumber(scenario:match("^duration:(%d+)$"))
-            or (scenario == "live" and 0 or (scenario == "last" and 125.5 or 125)),
+            or ((scenario == "live" or scenario == "pending") and 0 or (scenario == "last" and 125.5 or 125)),
         can_play = scenario ~= "toggle-paused", can_pause = scenario ~= "no_toggle" and scenario ~= "toggle-only",
         can_toggle = scenario ~= "no_toggle" and scenario ~= "paused",
         can_previous = scenario ~= "no_previous", can_next = scenario ~= "no_next",
-        can_seek = scenario == "seekable" or scenario == "seek-denied" or scenario == "track:新歌",
+        can_seek = scenario == "seekable" or scenario == "seek-denied" or scenario == "seek-paused" or scenario == "track:新歌",
     }
 end
 for _, name in ipairs({"previous", "toggle", "next", "play", "pause", "seek"}) do
@@ -475,6 +504,17 @@ fn primitive<'a>(layout: &'a Layout, key: &str) -> &'a Primitive {
         .unwrap_or_else(|| panic!("missing Key {key}"))
 }
 
+fn button_icon<'a>(layout: &'a Layout, key: &str) -> &'a Primitive {
+    let button = primitive(layout, key);
+    layout
+        .primitives
+        .iter()
+        .find(|p| {
+            p.parent_button.as_ref() == Some(&button.id) && matches!(p.paint, Paint::Canvas(_))
+        })
+        .unwrap_or_else(|| panic!("missing icon for {key}"))
+}
+
 fn near(actual: f32, expected: f32) {
     assert!(
         (actual - expected).abs() < 0.001,
@@ -505,9 +545,12 @@ fn progress(layout: &Layout) -> Option<f32> {
 
 fn assert_timeline(layout: &Layout, elapsed: u32, total: u32) {
     assert_eq!(layout.size, Size::new(480., 260.));
-    for seconds in [elapsed, total] {
+    for (prefix, seconds) in [("", elapsed), ("-", total - elapsed)] {
         assert!(
-            has_text(layout, &format!("{}:{:02}", seconds / 60, seconds % 60)),
+            has_text(
+                layout,
+                &format!("{prefix}{}:{:02}", seconds / 60, seconds % 60)
+            ),
             "missing timestamp for {seconds} seconds"
         );
     }
@@ -528,6 +571,55 @@ fn assert_folded(snapshot: &ActivitySnapshot, can_expand_details: bool) -> Layou
         can_expand_details
     );
     layout
+}
+
+#[test]
+fn album_images_follow_the_current_source_and_ignore_late_replies() {
+    let p = Playback::start();
+    let has_cover = || {
+        let snapshot = p.snapshot();
+        let single = compact(&snapshot, None);
+        let image = |p: &Primitive| matches!(p.paint, Paint::Image(..));
+        let cover = single.primitives.iter().find(|p| image(p));
+        assert_eq!(
+            cover.is_some(),
+            expanded(&snapshot).primitives.iter().any(image)
+        );
+        if let Some(cover) = cover {
+            let rect = cover.rect;
+            assert_eq!((rect.width, rect.height), (20., 20.), "长歌名不能压扁封面");
+        }
+        cover.is_some()
+    };
+    let reply = |kind| {
+        p.send("fixture.cover", Some(kind));
+        p.sync();
+    };
+    p.session("art:1");
+    assert!(!has_cover());
+    p.session("art:2");
+    assert!(!has_cover());
+    reply("late");
+    assert!(p.host.try_recv().is_none());
+    reply("png");
+    assert!(has_cover());
+    p.session("art:2");
+    assert!(has_cover());
+    p.session("art:3");
+    assert!(!has_cover());
+    reply("bad");
+    p.session("art:3");
+    assert!(!has_cover());
+    assert_eq!(p.trace().matches("fetch ").count(), 3);
+    p.advance(5000);
+    p.session("art:3");
+    assert!(!has_cover());
+    p.session("png");
+    assert!(has_cover());
+    reply("late");
+    assert!(p.host.try_recv().is_none());
+    assert_eq!(p.trace().matches("fetch ").count(), 4);
+    assert_eq!(p.trace().matches("cancel cover").count(), 2);
 }
 
 #[test]
@@ -557,7 +649,7 @@ fn decoded_and_fallback_covers_keep_their_size_and_migrate_with_the_title_and_sp
         for (layout, image_side, radius, icon_side) in [
             (&single, 20., 6., 16.),
             (&minimal, 22., 11., 16.),
-            (&large, 64., 20., 64.),
+            (&large, 64., 13., 64.),
         ] {
             if scenario == "png" {
                 let cover = primitive(layout, "cover");
@@ -607,7 +699,7 @@ fn bars(layout: &Layout, expected_color: Color) -> [f32; 7] {
     let size = if spectrum.path.slot == Slot::CompactTrailing {
         (26., 22.)
     } else {
-        (42., 32.)
+        (34., 16.)
     };
     assert_eq!((spectrum.rect.width, spectrum.rect.height), size);
     assert_eq!(series.kind, SeriesKind::Waveform);
@@ -620,7 +712,7 @@ fn bars(layout: &Layout, expected_color: Color) -> [f32; 7] {
 fn equal_peaks_with_different_frequencies_move_different_bars_and_pause_stops_loopback() {
     let p = Playback::start();
     p.session("plain");
-    let playing = |layout: &Layout| bars(layout, Color::SEMANTIC_POSITIVE);
+    let playing = |layout: &Layout| bars(layout, DEFAULT_ACCENT);
     let quiet = [3. / 22.; 7];
     assert_eq!(playing(&compact(&p.snapshot(), None)), quiet);
     p.present(Some(Presentation::Compact));
@@ -659,14 +751,14 @@ fn transport_controls_route_to_media_and_disabled_columns_keep_their_geometry() 
     p.session("plain");
     p.present(Some(Presentation::Expanded));
     let enabled = expanded(&p.snapshot());
-    let column = (432. - 2. * 10.) / 3.;
+    let column = 432. / 5.;
     let keys = ["1:prev", "1:pause", "1:next"];
     for (i, key) in keys.into_iter().enumerate() {
         let button = primitive(&enabled, key);
         assert_eq!(button.path.slot, Slot::Bottom);
         near(button.rect.width, column);
-        near(button.rect.x, 24. + i as f32 * (column + 10.));
-        assert_eq!(button.rect.height, 38.);
+        near(button.rect.center().0, 240. + (i as f32 - 1.) * column);
+        assert_eq!(button.rect.height, 56.);
         p.click(&enabled, key);
     }
     let commands = || {
@@ -676,10 +768,10 @@ fn transport_controls_route_to_media_and_disabled_columns_keep_their_geometry() 
             .collect::<Vec<_>>()
     };
     assert_eq!(commands(), ["previous", "pause", "next"]);
-    for (scenario, key, glyph) in [
-        ("no_previous", "1:prev", "Previous"),
-        ("no_toggle", "1:pause", "Pause"),
-        ("no_next", "1:next", "Next"),
+    for (scenario, key, name) in [
+        ("no_previous", "1:prev", "上一首"),
+        ("no_toggle", "1:pause", "暂停"),
+        ("no_next", "1:next", "下一首"),
     ] {
         p.session(scenario);
         let snapshot = p.snapshot();
@@ -691,18 +783,11 @@ fn transport_controls_route_to_media_and_disabled_columns_keep_their_geometry() 
                 .any(|p| p.rect.contains(center.0, center.1)),
             "{key} still clickable"
         );
-        let symbol = layout
-            .primitives
-            .iter()
-            .find(|p| {
-                matches!(&p.paint, Paint::Symbol(s)
-            if Some(s.id) == SymbolId::parse(glyph) && s.color == Some(Color::ICON_DISABLED))
-            })
-            .expect("disabled glyph");
-        assert_eq!(
-            symbol.parent_button.as_ref(),
-            Some(&primitive(&layout, key).id)
-        );
+        let disabled = primitive(&layout, key);
+        assert!(matches!(&disabled.paint,
+            Paint::Button(b) if b.disabled && b.accessible_name.as_deref() == Some(name)));
+        let symbol = button_icon(&layout, key);
+        near(symbol.opacity, f32::from(Color::ICON_DISABLED.a) / 255.);
         near(symbol.rect.center().0, center.0);
         near(symbol.rect.center().1, center.1);
         for other in keys.into_iter().filter(|k| *k != key) {
@@ -723,7 +808,7 @@ fn transport_controls_route_to_media_and_disabled_columns_keep_their_geometry() 
     // 同曲换播放器：覆盖来源已切换、插件尚未收到事件，以及新快照已发布两个时点。
     p.session("before-event");
     p.click(&current, "3:pause");
-    assert!(p.trace().contains("warn media target changed"));
+    assert!(p.trace().contains("warn media.pause: media target changed"));
     p.session("other-player");
     p.click(&current, "3:pause");
     assert_eq!(commands(), ["previous", "pause", "next"]);
@@ -761,7 +846,7 @@ fn declined_control_reports_failure_until_the_next_player_update() {
     p.click(&expanded(&p.snapshot()), "1:pause");
     let failed = expanded(&p.snapshot());
     assert!(has_text(&failed, "播控失败，请在播放器中重试"));
-    assert!(p.trace().contains("warn command declined"));
+    assert!(p.trace().contains("warn media.pause: command declined"));
     p.session("plain");
     assert!(has_text(&expanded(&p.snapshot()), "林声"));
 }
@@ -771,20 +856,54 @@ fn volume_follows_the_default_output_and_never_commits_to_its_replacement() {
     let p = Playback::start();
     p.session("seekable");
     p.present(Some(Presentation::Expanded));
+    let initial = expanded(&p.snapshot());
+    let seek = primitive(&initial, "1:seek").rect;
+    let position = primitive(&initial, "1:seek:pos").rect;
+    let left = primitive(&initial, "1:seek:left").rect;
+    near(position.center().1, seek.center().1);
+    near(left.center().1, seek.center().1);
+    assert!(position.right() < seek.x && left.x > seek.right());
+    assert!(seek.width > 320. && !has_text(&initial, "60%"));
+    assert!(primitive(&initial, "show_volume").rect.x > primitive(&initial, "1:next").rect.right());
+    let speaker = button_icon(&initial, "show_volume");
+    let next = button_icon(&initial, "1:next");
+    near(speaker.rect.center().1, next.rect.center().1);
+    assert!(speaker.rect.height >= next.rect.height);
+    let check_speaker = |icon: &Primitive, tint| {
+        let Paint::Canvas(canvas) = &icon.paint else {
+            panic!()
+        };
+        assert!(canvas.ops.iter().any(|op| matches!(op,
+            CanvasOp::Path { fill: true, color: CanvasBrush::Solid(c), .. } if *c == tint
+        )));
+    };
+    check_speaker(speaker, Color::TEXT_PRIMARY);
+    p.click(&initial, "show_volume");
     let controls = expanded(&p.snapshot());
+    let active = button_icon(&controls, "show_progress");
+    check_speaker(active, DEFAULT_ACCENT);
+    assert_eq!(speaker.rect, active.rect);
     let volume = primitive(&controls, "volume:speakers");
     assert_eq!(volume.page, Some(0));
-    let seek = primitive(&controls, "1:seek").rect;
-    let position = primitive(&controls, "1:seek:pos").rect;
-    near(position.y, primitive(&controls, "1:seek:dur").rect.y);
-    assert!(position.y >= seek.bottom() + 8.);
-    assert!(volume.rect.width >= 350.);
-    assert!(volume.rect.y >= position.bottom() + 20.);
-    assert!(primitive(&controls, "1:pause").rect.y >= volume.rect.bottom() + 20.);
+    assert_eq!(progress(&controls), None);
+    assert_eq!(volume.rect, seek);
+    assert_eq!(
+        primitive(&controls, "1:pause").rect,
+        primitive(&initial, "1:pause").rect
+    );
+    // 同一位置的两种滑块不能接收彼此尚在途的操作。
+    p.slide(&initial, "1:seek", 0.5);
+    assert!(p.host.try_recv().is_none() && !p.trace().contains("control seek"));
     p.slide(&controls, "volume:speakers", 0.25);
     let result = expanded(&p.snapshot());
-    assert_timeline(&result, 64, 125);
     assert!(has_text(&result, "25%"));
+    p.click(&result, "show_progress");
+    let restored = expanded(&p.snapshot());
+    assert_timeline(&restored, 64, 125);
+    p.slide(&controls, "volume:speakers", 0.5);
+    assert!(p.host.try_recv().is_none());
+    p.click(&restored, "show_volume");
+    let controls = expanded(&p.snapshot());
     p.send("fixture.device", Some("headphones"));
     p.sync();
     p.slide(&controls, "volume:speakers", 0.5);
@@ -798,10 +917,23 @@ fn volume_follows_the_default_output_and_never_commits_to_its_replacement() {
     p.send("fixture.volume", Some("0"));
     p.advance(500);
     let muted = expanded(&p.snapshot());
-    assert!(has_text(&muted, "0%"));
+    assert!(has_text(&muted, "0%") && has_text(&muted, "静音"));
+    assert_ne!(button_icon(&muted, "show_progress").paint, active.paint);
     assert!(
         matches!(primitive(&muted, "volume:headphones").paint, Paint::Slider(v) if v.value == 0.)
     );
+    p.present(Some(Presentation::Compact));
+    p.present(Some(Presentation::Expanded));
+    let reopened = expanded(&p.snapshot());
+    assert_timeline(&reopened, 64, 125);
+    p.click(&reopened, "show_volume");
+    p.send("fixture.device", Some("absent"));
+    p.advance(500);
+    assert_timeline(&expanded(&p.snapshot()), 64, 125);
+    // 输出设备重新接入后不能把用户眼前的播放进度变成音量滑块。
+    p.send("fixture.device", Some("speakers"));
+    p.advance(500);
+    assert_timeline(&expanded(&p.snapshot()), 64, 125);
 }
 
 #[test]
@@ -809,12 +941,17 @@ fn second_page_follows_fractional_lyric_timestamps_and_seeks_both_ways() {
     let p = Playback::start();
     p.session("seekable");
     p.present(Some(Presentation::Expanded));
-    let initial = expanded(&p.snapshot());
+    let initial = p.snapshot();
+    let (mut stage, now) = open_stage(&p, initial.clone());
+    let initial = expanded(&initial);
     assert!(matches!(
         primitive(&initial, "pages").paint,
         Paint::PageIndicator { count: 2, .. }
     ));
     assert!(has_text(&initial, "正在匹配歌词…"));
+    let point = stage.frame().blobs.last().unwrap().contour.center;
+    stage.handle(Input::Wheel { point, delta: -120 }, now);
+    route_page(&p, &mut stage, now);
     p.advance(300);
     assert!(p.trace().contains("lookup island.media.lyrics.1 夜航"));
     p.send(
@@ -825,39 +962,44 @@ fn second_page_follows_fractional_lyric_timestamps_and_seeks_both_ways() {
         )),
     );
     p.sync();
-    let check = |text: &str, count| {
-        let layout = expanded(&p.snapshot());
+    let check = |text: &str| {
+        let snapshot = p.snapshot();
+        let layout = expanded(&snapshot);
+        assert!(compact(&snapshot, Some(&layout)).primitives.is_empty());
         let lines: Vec<_> = layout
             .primitives
             .iter()
-            .filter(|b| b.page == Some(1) && b.opacity > 0.)
+            .filter(|b| b.opacity > 0. && (b.page == Some(1) || b.path.slot == Slot::Center))
             .collect();
-        assert_eq!(lines.len(), count);
+        assert_eq!(lines.len(), 7);
+        assert!(lines[0].rect.y < 40. && lines[6].rect.bottom() >= 230.);
         let mut highlighted = 0;
         for b in lines {
             let Paint::Text(t) = &b.paint else { panic!() };
-            assert!(b.rect.y >= 100. && b.rect.bottom() <= 240.);
-            if t.text.color == Some(Color::SEMANTIC_POSITIVE) {
+            near(b.rect.center().0, layout.size.width / 2.);
+            if t.text.color == Some(DEFAULT_ACCENT) {
                 highlighted += 1;
                 assert_eq!(t.text.content.as_ref(), text);
                 near(t.text.style.metrics().size, 24.);
-                near(b.rect.center().1, 170.);
             } else {
-                assert!(t.text.style.metrics().size < 15.);
+                assert!(t.text.style.metrics().size <= 15.);
             }
         }
         assert_eq!(highlighted, 1);
         layout
     };
-    check("第三句", 5);
+    check("第三句");
     p.advance(200);
-    let current = check("第四句", 5);
-    p.slide(&current, "1:seek", 0.75);
-    assert!(has_text(&check("副歌", 4), "尾声"));
-    p.slide(&current, "1:seek", 0.05);
-    check("第一句", 3);
+    check("第四句");
+    // 歌词页没有进度控件，模拟播放器从外部前后跳转。
+    for (position, text) in [("93.75", "副歌"), ("6.25", "第一句")] {
+        p.send("fixture.position", Some(position));
+        p.send("island.media", None);
+        p.sync();
+        assert!(has_text(&check(text), "尾声"));
+    }
     p.session("paused");
-    check("第三句", 5);
+    check("第三句");
     p.assert_no_updates();
     assert_eq!(p.trace().matches("lookup island").count(), 1);
 }
@@ -906,20 +1048,28 @@ fn lyric_match_tracks_requested_duration_and_recovers_from_a_lost_reply() {
 
 #[test]
 fn seeking_respects_the_current_track_and_recovers_after_a_refusal() {
-    let p = Playback::start();
-    p.session("plain");
-    assert!(matches!(
-        primitive(&expanded(&p.snapshot()), "bar").paint,
-        Paint::Progress(_)
-    ));
+    let p = Playback::with_session("plain", Clock::Virtual, "");
     p.present(Some(Presentation::Expanded));
     p.drain_transition();
     p.session("seek-denied");
     let old = expanded(&p.snapshot());
+    assert!(matches!(primitive(&old, "1:seek").paint,
+        Paint::Slider(bar) if bar.color == Some(DEFAULT_ACCENT.with_alpha(0.75))));
     p.slide(&old, "1:seek", 0.5);
     let failed = expanded(&p.snapshot());
     assert_timeline(&failed, 64, 125);
     assert!(has_text(&failed, "播控失败，请在播放器中重试"));
+    assert!(p.trace().contains("warn media.seek: command declined"));
+    // 试听或最小化后只撤下跳转动作；本地切换按钮和下一首的跳转仍能使用。
+    p.session("toggle-only");
+    let readonly = expanded(&p.snapshot());
+    assert!(matches!(
+        primitive(&readonly, "bar").paint,
+        Paint::Progress(bar) if bar.color == Some(Color::TEXT_TERTIARY)
+    ));
+    p.slide(&old, "1:seek", 0.5);
+    p.click(&readonly, "1:pause");
+    assert!(p.trace().contains("control toggle"));
     p.session("track:新歌");
     let current = expanded(&p.snapshot());
     p.slide(&old, "1:seek", 0.5);
@@ -938,6 +1088,36 @@ fn seeking_respects_the_current_track_and_recovers_after_a_refusal() {
     p.slide(&current, "2:seek", 0.);
     assert_timeline(&expanded(&p.snapshot()), 0, 125);
     p.assert_timers(1);
+}
+
+#[test]
+fn latest_seek_survives_late_samples_until_ack_timeout_or_track_change() {
+    let p = Playback::with_session("seekable", Clock::Virtual, "");
+    p.present(Some(Presentation::Expanded));
+    let controls = expanded(&p.snapshot());
+    let report = |position: &str| {
+        p.send("fixture.position", Some(position));
+        p.send("island.media", None);
+        p.sync();
+        expanded(&p.snapshot())
+    };
+    p.slide(&controls, "1:seek", 0.75);
+    p.advance(500);
+    p.slide(&controls, "1:seek", 0.25);
+    p.advance(800);
+    // 第一条命令的回执及超时都不能覆盖第二次跳转，播放中的本地时钟继续前进。
+    near(progress(&report("94")).unwrap(), 32.05 / 125.);
+    assert_timeline(&report("32"), 32, 125);
+    assert_timeline(&report("10"), 10, 125);
+    p.session("seek-paused");
+    let paused = expanded(&p.snapshot());
+    p.slide(&paused, "1:seek", 0.);
+    assert_timeline(&report("64"), 0, 125);
+    p.advance(1300);
+    assert_timeline(&expanded(&p.snapshot()), 64, 125);
+    p.slide(&paused, "1:seek", 1.);
+    p.session("track:新歌");
+    assert_timeline(&expanded(&p.snapshot()), 64, 125);
 }
 
 #[test]
@@ -1023,6 +1203,38 @@ fn expanded_presentation_survives_an_absent_or_replaced_session() {
 }
 
 #[test]
+fn playback_rate_and_title_before_timeline_keep_progress_and_lyrics_together() {
+    let p = Playback::with_session("double", Clock::Virtual, "");
+    p.present(Some(Presentation::Expanded));
+    p.snapshot();
+    p.advance(300);
+    p.send(
+        "island.media.lyrics.1",
+        Some("[01:04]前一句\n[01:06]倍速到达"),
+    );
+    p.sync();
+    p.snapshot();
+    p.advance(700);
+    let fast = expanded(&p.snapshot());
+    assert_timeline(&fast, 66, 125);
+    assert!(
+        fast.primitives
+            .iter()
+            .any(|p| matches!(&p.paint, Paint::Text(t)
+        if t.text.content.as_ref() == "倍速到达" && t.text.color == Some(DEFAULT_ACCENT)))
+    );
+    p.session("pending");
+    let pending = expanded(&p.snapshot());
+    assert!(has_text(&pending, "新歌") && !has_text(&pending, "倍速到达"));
+    assert_eq!(progress(&pending), None);
+    p.advance(500);
+    assert_eq!(p.trace().matches("lookup island").count(), 1);
+    p.session("track:新歌");
+    p.advance(300);
+    assert!(p.trace().contains("lookup island.media.lyrics.2 新歌"));
+}
+
+#[test]
 fn fresh_timeline_sample_restarts_the_full_tick_interval() {
     let p = Playback::start();
     p.session("plain");
@@ -1096,6 +1308,17 @@ fn open_stage(p: &Playback, initial: ActivitySnapshot) -> (Stage<Monospace>, Dur
     (stage, now)
 }
 
+fn route_page(p: &Playback, stage: &mut Stage<Monospace>, now: Duration) {
+    let event = stage.drain_events().next().unwrap();
+    assert!(matches!(event, StageEvent::PageChanged(_)));
+    assert!(p.host.route(event));
+    p.sync();
+    stage.handle(
+        Input::Command(HostCommand::Upsert(Box::new(p.snapshot()))),
+        now,
+    );
+}
+
 #[test]
 fn next_lyric_scrolls_up_from_its_previous_position_while_growing() {
     let p = Playback::start();
@@ -1104,13 +1327,17 @@ fn next_lyric_scrolls_up_from_its_previous_position_while_growing() {
     p.advance(300);
     p.send(
         "island.media.lyrics.1",
-        Some("[01:04]第一句\n[01:04.50]第二句\n[01:06]第三句"),
+        Some(concat!(
+            "[00:01]春\n[00:02]夏\n[00:03]秋\n[01:04]第一句\n",
+            "[01:04.50]第二句\n[01:06]第三句\n[01:08]第四句\n[01:10]第五句"
+        )),
     );
     p.sync();
     let (mut stage, mut now) = open_stage(&p, p.snapshot());
     stage.handle(Input::ReducedMotion(false), now);
     let point = stage.frame().blobs.last().unwrap().contour.center;
     stage.handle(Input::Wheel { point, delta: -120 }, now);
+    route_page(&p, &mut stage, now);
     settle(&mut stage, &mut now);
     // 取实际绘制位置；只改颜色或原地替换也能通过静态快照检查。
     let line = |stage: &Stage<Monospace>| {
@@ -1129,6 +1356,7 @@ fn next_lyric_scrolls_up_from_its_previous_position_while_growing() {
     };
     let (start, small) = line(&stage);
     p.advance(200);
+    assert!(p.trace().ends_with("spectrum false\n"));
     stage.handle(
         Input::Command(HostCommand::Upsert(Box::new(p.snapshot()))),
         now,
@@ -1139,8 +1367,8 @@ fn next_lyric_scrolls_up_from_its_previous_position_while_growing() {
     settle(&mut stage, &mut now);
     let (end, big) = line(&stage);
     assert!(start > during && during > end, "{start} → {during} → {end}");
-    near(start - end, 28.);
-    near(small, 13.);
+    near(start - end, 30.);
+    near(small, 15.);
     near(big, 24.);
     assert!(small < middle && middle < big, "{small} → {middle} → {big}");
 }
@@ -1188,6 +1416,14 @@ fn wheel_selects_lyrics_and_keeps_the_page_through_a_player_gap() {
     end.x += slider.width * 0.25;
     stage.handle(Input::Down(slider.midpoint(), Gesture::Left), now);
     stage.handle(Input::Move(end), now);
+    settle(&mut stage, &mut now);
+    let mut highlighted = false;
+    stage.draw_commands(|cmd| {
+        if cmd.node == &NodeId::Stable(Identity::Key("1:seek".into())) {
+            highlighted = cmd.button_feedback == 2. && cmd.thumb_radius > 0.;
+        }
+    });
+    assert!(highlighted, "拖动进度时宿主应高亮轨道并显示定位点");
     stage.handle(Input::Up(end), now);
     assert!(p.host.route(stage.drain_events().next().unwrap()));
     p.sync();
@@ -1203,6 +1439,7 @@ fn wheel_selects_lyrics_and_keeps_the_page_through_a_player_gap() {
         },
         now,
     );
+    route_page(&p, &mut stage, now);
     settle(&mut stage, &mut now);
     p.advance(300);
     for (event, text) in [
@@ -1230,7 +1467,14 @@ fn wheel_selects_lyrics_and_keeps_the_page_through_a_player_gap() {
         settle(&mut stage, &mut now);
         let mut visible = false;
         stage.draw_commands(|cmd| {
-            assert!(!matches!(cmd.paint, Paint::Slider(_)));
+            assert!(!matches!(
+                cmd.paint,
+                Paint::Slider(_)
+                    | Paint::Button(_)
+                    | Paint::Series(_)
+                    | Paint::Image(..)
+                    | Paint::Symbol(_)
+            ));
             visible |= matches!(cmd.paint, Paint::Text(run) if run.text.content.as_ref() == text);
         });
         assert!(visible, "换曲后仍应显示{text}的歌词");
@@ -1243,13 +1487,6 @@ fn reopening_remembers_the_last_page_and_details_without_reversing_navigation() 
     p.present(Some(Presentation::Expanded));
     p.click(&expanded(&p.snapshot()), "fold");
     let (mut stage, mut now) = open_stage(&p, p.snapshot());
-    let turn = |stage: &mut Stage<Monospace>| {
-        let event = stage.drain_events().next().unwrap();
-        assert!(matches!(event, StageEvent::PageChanged(_)));
-        assert!(p.host.route(event));
-        p.sync();
-        assert!(p.host.drain().is_empty(), "翻页时不应重排");
-    };
     let showing_lyrics = |stage: &Stage<Monospace>| {
         let mut lyrics = false;
         stage.draw_commands(|cmd| {
@@ -1260,7 +1497,7 @@ fn reopening_remembers_the_last_page_and_details_without_reversing_navigation() 
     };
     let point = stage.frame().blobs.last().unwrap().contour.center;
     stage.handle(Input::Wheel { point, delta: -120 }, now);
-    turn(&mut stage);
+    route_page(&p, &mut stage, now);
     settle(&mut stage, &mut now);
     assert!(showing_lyrics(&stage));
 
@@ -1269,7 +1506,7 @@ fn reopening_remembers_the_last_page_and_details_without_reversing_navigation() 
     stage.handle(Input::Command(p.host.try_recv().unwrap()), now);
     p.session("track:新歌");
     let compact = p.snapshot();
-    assert_folded(&compact, true);
+    assert_folded(&compact, false);
     stage.handle(Input::Command(HostCommand::Upsert(Box::new(compact))), now);
     settle(&mut stage, &mut now);
     // 键盘没有 Compact 命中图元，须在收到 expanded 之前就能打开歌词。
@@ -1281,8 +1518,26 @@ fn reopening_remembers_the_last_page_and_details_without_reversing_navigation() 
     stage.handle(Input::Command(p.host.try_recv().unwrap()), now);
     settle(&mut stage, &mut now);
     assert!(showing_lyrics(&stage));
+    p.advance(300);
+    p.send(
+        "island.media.lyrics.1",
+        Some("[00:01]春\n[01:00]夏\n[01:10]秋\n[01:20]冬"),
+    );
+    p.sync();
+    let lyrics = assert_folded(&p.snapshot(), false);
+    let visible: Vec<_> = lyrics
+        .primitives
+        .iter()
+        .filter(|p| p.opacity > 0. && (p.path.slot == Slot::Center || p.page == Some(1)))
+        .collect();
+    assert_eq!(visible.len(), 4);
+    assert!(visible[0].rect.y < 35. && visible[3].rect.bottom() >= 125.);
+    assert!(
+        matches!(&visible[1].paint, Paint::Text(t) if t.text.content.as_ref() == "夏"
+        && t.text.color == Some(DEFAULT_ACCENT))
+    );
     stage.handle(Input::Key(NavigationKey::PageUp), now);
-    turn(&mut stage);
+    route_page(&p, &mut stage, now);
     settle(&mut stage, &mut now);
     assert!(!showing_lyrics(&stage));
 
@@ -1400,6 +1655,11 @@ fn details_button_and_live_settings_control_the_timeline_and_accent() {
     let restored = p.snapshot();
     assert_timeline(&expanded(&restored), 88, 125);
     assert_eq!(restored.accent, Some(Color::SEMANTIC_POSITIVE));
+    p.session("seekable");
+    assert!(
+        matches!(primitive(&expanded(&p.snapshot()), "1:seek").paint,
+        Paint::Slider(bar) if bar.color == Some(Color::SEMANTIC_POSITIVE.with_alpha(0.75)))
+    );
     p.assert_timers(1);
 }
 
@@ -1412,7 +1672,7 @@ fn invalid_config_uses_header_defaults_and_keeps_the_expanded_timeline_running()
     );
     let assert_defaults = |p: &Playback, elapsed| {
         let snapshot = p.snapshot();
-        assert_eq!(snapshot.accent, Some(Color::SEMANTIC_POSITIVE));
+        assert_eq!(snapshot.accent, Some(DEFAULT_ACCENT));
         assert_timeline(&expanded(&snapshot), elapsed, 125);
     };
     let diagnostics = &p.host.plugins()[0].settings_diagnostics;
@@ -1442,11 +1702,19 @@ fn published_views_keep_the_selected_accent() {
         bars(&compact(&snapshot, None), accent);
         assert!(matches!(&primitive(&large, "cover_icon").paint,
             Paint::Symbol(s) if s.color == Some(accent)));
+        bars(&large, accent);
+        // 深色强调色也不能淹没进度条或让播控多出彩底。
         assert!(matches!(primitive(&large, "bar").paint,
-            Paint::Progress(p) if p.color == Some(accent)));
+            Paint::Progress(p) if p.color == Some(Color::TEXT_TERTIARY)));
         assert!(matches!(&primitive(&large, "1:pause").paint,
-            Paint::Button(b) if b.accent == Some(accent)));
+            Paint::Button(b) if b.accent.unwrap().a == 0));
     }
+    p.settings("#102870", true);
+    p.session("seekable");
+    assert!(
+        matches!(primitive(&expanded(&p.snapshot()), "1:seek").paint,
+        Paint::Slider(bar) if bar.color.is_some_and(|tint| tint.b > tint.g && tint.g > tint.r))
+    );
 }
 
 #[test]
@@ -1510,13 +1778,16 @@ fn final_fractional_second_fills_the_bar_and_stops_progress_updates() {
     let p = Playback::start();
     p.session("last");
     p.present(Some(Presentation::Expanded));
-    assert!(has_text(&expanded(&p.snapshot()), "2:04"));
+    let before = expanded(&p.snapshot());
+    assert!(has_text(&before, "2:04") && has_text(&before, "-0:02"));
     p.assert_timers(1);
     p.second();
     let last = expanded(&p.snapshot());
-    assert!(has_text(&last, "2:05") && !has_text(&last, "2:04"));
+    assert!(has_text(&last, "2:05") && has_text(&last, "-0:01"));
     near(progress(&last).unwrap(), 125.25 / 125.5);
     p.second();
-    assert_eq!(progress(&expanded(&p.snapshot())), Some(1.));
+    let end = expanded(&p.snapshot());
+    assert!(has_text(&end, "-0:00"));
+    assert_eq!(progress(&end), Some(1.));
     p.assert_no_updates();
 }

@@ -5,7 +5,9 @@ mod callbacks;
 mod lua;
 mod lyrics;
 mod media;
+mod players;
 mod runtime;
+mod timeline;
 mod watch;
 
 use callbacks::Callbacks;
@@ -153,7 +155,7 @@ extern "C-unwind" fn current(lua: Lua) -> c_int {
 }
 
 fn push_state(lua: Lua, state: &State, id: u64) {
-    lua.table(17);
+    lua.table(18);
     lua.bytes(id.to_string().as_bytes());
     lua.set(c"session_id");
     for (key, value) in [
@@ -169,11 +171,16 @@ fn push_state(lua: Lua, state: &State, id: u64) {
     if let Some(cover) = &state.track.cover {
         lua.bytes(cover);
         lua.set(c"cover");
+    } else if let Some(url) = &state.cover_url {
+        lua.bytes(url.as_bytes());
+        lua.set(c"cover_url");
     }
     lua.number(state.position());
     lua.set(c"position");
     lua.number(state.duration());
     lua.set(c"duration");
+    lua.number(state.timeline.rate);
+    lua.set(c"playback_rate");
     for (name, value) in [
         (c"playing", state.status == "playing"),
         (c"is_video", state.is_video),
@@ -210,13 +217,19 @@ fn control(lua: Lua, command: Command) -> c_int {
         return lua.error(c"expected media state from current()");
     };
     let result = lua.with_module(|m| {
-        if target.session_id != m.session_id {
-            return Err(media::changed());
+        let result = if target.session_id != m.session_id {
+            Err(media::changed())
+        } else {
+            m.query(|wait, source| match source {
+                Some(source) => media::control(source, command, &target, wait),
+                None => Ok(None),
+            })
+        };
+        // 拒绝或断连也要重新读取能力和会话，不能让下一次点击一直复用失败的快照。
+        if let Some(worker) = &m.worker {
+            worker.retry_listen();
         }
-        m.query(|wait, source| match source {
-            Some(source) => media::control(source, command, &target, wait),
-            None => Ok(None),
-        })
+        result
     });
     let message = match result {
         Some(Ok(Some(true))) => {

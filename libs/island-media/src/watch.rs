@@ -3,6 +3,7 @@ use std::{
     ffi::{CStr, CString},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 use windows::{
     Foundation::TypedEventHandler,
@@ -10,15 +11,18 @@ use windows::{
         CurrentSessionChangedEventArgs, MediaPropertiesChangedEventArgs,
         PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
     },
-    Win32::System::{Com::COINIT_MULTITHREADED, Threading::INFINITE},
+    Win32::{
+        Foundation::ERROR_TIMEOUT,
+        System::{Com::COINIT_MULTITHREADED, Threading::INFINITE},
+    },
     core::{Interface, Result, RuntimeType},
 };
 
 use crate::{
     callbacks::Callbacks,
     lua::Host,
-    media::{self, Manager, Session, State},
-    runtime::{Apartment, Event, Wait, wait_for},
+    media::{self, Cache, Manager, Session, State, bridge},
+    runtime::{Apartment, Event, Wait, wait_for, wait_handles},
 };
 
 pub(crate) type Snapshot = Arc<std::result::Result<Option<State>, String>>;
@@ -113,8 +117,11 @@ impl Worker {
                         break;
                     }
                     output.publish(Err(error), |name| host.post(name));
-                    if !matches!(wait_for([&worker_stop, &subscribed], INFINITE), Ok(1)) {
-                        break;
+                    // 管理器断连时没有后续会话事件。即使同步回读也失败，仍须能自行恢复。
+                    match wait_for([&worker_stop, &subscribed], 3000) {
+                        Ok(1) => {}
+                        Err(e) if e.code() == ERROR_TIMEOUT.to_hresult() => {}
+                        _ => break,
                     }
                 }
             })?;
@@ -230,7 +237,20 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
         Manager::RemoveCurrentSessionChanged,
     )?;
     let mut bound: Option<Events<Session>> = None;
-    let mut track = None;
+    let mut pair: Vec<Events<Session>> = Vec::new();
+    let mut companion = None;
+    let mut selected = None;
+    let mut cache = Cache::default();
+    let mut reload = true;
+    let mut recheck = None;
+    let mut handles = vec![
+        stop.handle(),
+        changed.handle(),
+        playback.handle(),
+        added.handle(),
+    ];
+    let fixed = handles.len();
+    const SETTLE: Duration = Duration::from_millis(300);
     loop {
         let wait = Wait::new(&callbacks, Some(stop));
         wait.check()?;
@@ -238,7 +258,9 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
         let session = media::session(&manager.source)?;
         let binding = if bound.as_ref().map(|b| &b.source) != session.as_ref() {
             bound.take();
-            track = None;
+            pair.clear();
+            companion = None;
+            reload = true;
             session
                 .map(|s| bind_session(s, &callbacks, &changed, &playback))
                 .transpose()
@@ -246,28 +268,112 @@ fn listen(stop: &Event, added: &Event, shared: &Shared, host: Host) -> Result<()
         } else {
             Ok(())
         };
-        let value = binding.and_then(|()| match &bound {
-            Some(bound) => media::snapshot(&manager.source, &bound.source, &wait, &mut track),
-            None => Ok(None),
+        if reload && let Some(b) = &bound {
+            // 只在会话或属性变化时发现同应用的第二条会话。两侧都订阅，等候迟到的时间轴或权限。
+            let candidates = bridge::pair(&manager.source, &b.source);
+            if !pair
+                .iter()
+                .map(|p| &p.source)
+                .eq(candidates.iter().flatten())
+            {
+                pair = candidates
+                    .iter()
+                    .flatten()
+                    .map(|s| bind_session(s.clone(), &callbacks, &changed, &playback))
+                    .collect::<Result<_>>()
+                    .unwrap_or_default();
+            }
+            companion = candidates
+                .filter(|_| !pair.is_empty())
+                .and_then(|p| bridge::find(&b.source, &p, &wait));
+        }
+        let active = bound
+            .as_ref()
+            .map(|b| bridge::preferred(&b.source, companion.as_ref()));
+        if selected.as_ref() != active {
+            selected = active.cloned();
+            cache = Cache::default();
+            recheck = None;
+            reload = true;
+        }
+        let update = active.filter(|_| !reload).map(media::sample);
+        if let Some(Ok(sample)) = &update
+            && cache.adapter.possible_switch(*sample)
+        {
+            // 时间轴先换时合并紧随其后的标题事件。先保留旧锚点，待重读时一起切换。
+            match wait_for([stop, &changed], 120) {
+                Ok(0) => return Ok(()),
+                Err(e) if e.code() != ERROR_TIMEOUT.to_hresult() => return Err(e),
+                _ => {}
+            }
+            reload = true;
+            continue;
+        }
+        let value = binding.and_then(|()| match active {
+            Some(active) => media::snapshot(
+                &manager.source,
+                active,
+                &wait,
+                &mut cache,
+                update.transpose()?,
+            ),
+            None => Ok(cache.adapter.standalone(&manager.source, reload)),
         });
         if stop.signaled() {
             return Ok(());
         }
-        if !matches!(value, Ok(Some(_))) {
-            track = None;
+        if std::mem::take(&mut cache.recheck) {
+            recheck = Some(Instant::now() + SETTLE);
         }
+        // 异步读封面时又切了歌，直接重取，避免发布旧封面和新时间轴的混合快照。
+        if changed.signaled() {
+            reload = true;
+            continue;
+        }
+        reload = !matches!(&value, Ok(Some(state)) if !state.track.title.is_empty());
         let retry = value.is_err();
         shared.publish(value, |name| host.post(name));
+        handles.truncate(fixed);
+        handles.extend(cache.adapter.signals());
+        let mut readback = false;
         loop {
-            match wait_for([stop, &changed, &playback, added], INFINITE)? {
+            // 完整补读保留原定时间，频繁的位置和目录通知不能撤销或顺延它。
+            let timeout = recheck.map_or(INFINITE, |at| {
+                at.saturating_duration_since(Instant::now()).as_millis() as u32
+            });
+            // 本地源决定补读间隔；没有补读需求的正常会话只等系统事件。
+            let interval =
+                cache
+                    .adapter
+                    .poll_ms(readback)
+                    .unwrap_or(if retry { 3000 } else { INFINITE });
+            let event = wait_handles(&handles, timeout.min(interval));
+            if let Err(e) = &event
+                && e.code() == ERROR_TIMEOUT.to_hresult()
+            {
+                if timeout <= interval {
+                    recheck = None;
+                    reload = true;
+                }
+                break;
+            }
+            match event? {
                 0 => return Ok(()),
                 1 => {
-                    track = None;
+                    reload = true;
                     break;
                 }
                 2 => break,
-                _ if retry => break,
-                _ => shared.notify(false, |name| host.post(name)),
+                3 if retry => break,
+                3 => {
+                    shared.notify(false, |name| host.post(name));
+                    recheck = Some(Instant::now() + SETTLE);
+                    readback = true;
+                }
+                index => {
+                    cache.adapter.rearm(handles[index]);
+                    break;
+                }
             }
         }
     }

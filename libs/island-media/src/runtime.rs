@@ -82,7 +82,7 @@ impl Event {
     }
 
     pub fn signaled(&self) -> bool {
-        // SAFETY: Callers inspect only manual-reset stop events with valid handles.
+        // SAFETY: 句柄由本对象持有；自动重置事件检查成功时会同时消费通知。
         unsafe { WaitForSingleObject(self.handle(), 0) == WAIT_OBJECT_0 }
     }
 }
@@ -93,10 +93,13 @@ fn timeout() -> Error {
 
 // When present, put the stop event first so it wins ties.
 pub(crate) fn wait_for<const N: usize>(events: [&Event; N], milliseconds: u32) -> Result<usize> {
-    let handles = events.map(Event::handle);
+    wait_handles(&events.map(Event::handle), milliseconds)
+}
+
+pub(crate) fn wait_handles(handles: &[HANDLE], milliseconds: u32) -> Result<usize> {
     // SAFETY: All handles remain owned for the entire wait.
-    match unsafe { WaitForMultipleObjects(&handles, false, milliseconds) } {
-        index if index.0 < N as u32 => Ok(index.0 as usize),
+    match unsafe { WaitForMultipleObjects(handles, false, milliseconds) } {
+        index if index.0 < handles.len() as u32 => Ok(index.0 as usize),
         WAIT_TIMEOUT => Err(timeout()),
         _ => Err(Error::from_thread()),
     }

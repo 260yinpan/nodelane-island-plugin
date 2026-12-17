@@ -48,7 +48,7 @@ try {
     [void][IO.Directory]::CreateDirectory($output)
     foreach ($id in $Only) {
         $dir = Join-Path $stage $id
-        # 源码和安装目录共用 @icon 相对路径，运行包只带图标，不带展示截图。
+        # 源码和安装目录共用 @icon 相对路径，运行包只带所需素材，不带展示截图。
         [void][IO.Directory]::CreateDirectory("$dir\$id.store")
         Copy-Item -LiteralPath "plugins\$id.lua" -Destination "$dir\init.lua"
         Copy-Item -LiteralPath "plugins\$id.store\icon.png" -Destination "$dir\$id.store"
@@ -59,6 +59,9 @@ try {
             foreach ($logo in 'qq', 'netease', 'exmail', 'gmail', 'icloud') {
                 Copy-Item -LiteralPath "plugins\mail.store\$logo.png" -Destination "$dir\mail.store"
             }
+        }
+        if ($id -eq 'media') {
+            Copy-Item -LiteralPath "plugins\media.store\coast.jpg", "plugins\media.store\NOTICE.txt" -Destination "$dir\media.store"
         }
         if ($id -eq 'quota') {
             Copy-Item -LiteralPath "plugins\quota.store\logos" -Destination "$dir\quota.store" -Recurse

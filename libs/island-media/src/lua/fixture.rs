@@ -86,6 +86,7 @@ fn fixture_state(expected: Command) -> crate::State {
         Arc::get_mut(&mut s.track)
             .expect("fixture owns its track")
             .cover = None;
+        s.cover_url = Some("https://covers.example/1.jpg".into());
     }
     s.can_play = expected == Command::Play;
     s.can_pause = expected == Command::Pause;
