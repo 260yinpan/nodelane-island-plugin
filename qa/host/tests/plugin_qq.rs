@@ -7,34 +7,23 @@ mod support;
 use inbox::{AVATAR, click, compact, expanded, step};
 use island_core::{
     activity::{
-        ActivityId, AlertEndReason::*, AlertSnapshot, ChannelPolicy, HostCommand, Residency,
+        ActivityId, AlertEndReason::*, AlertSnapshot, ChannelPolicy, DEFAULT_ALERT_TTL,
+        HostCommand, Residency,
     },
     layout::{Layout, Paint},
     stage::StageEvent,
     view::{Color, ImageFit},
 };
-use std::{fs, time::Duration};
+use std::fs;
 use support::{Fixture, next};
 
 const ICON: &[u8] = include_bytes!("../../../plugins/qq.store/icon.png");
 const MAIL: &[u8] = include_bytes!("../../../plugins/qq.store/mail.png");
 
-// 在入口代码前隔离系统通知与 Shell；头像解码、布局和点击路由仍经过宿主。
+// 在入口代码前替换系统通知；头像解码、布局和点击路由仍经过宿主。
 const FIXTURE: &str = r#"
-local ffi = require "ffi"
-local shell_ok = true
 local time = "10:41"
 os.date = function(fmt) assert(fmt == "%H:%M"); return time end
-ffi.load = function(name)
-  assert(name == "shell32")
-  return { ShellExecuteA = function(hwnd, verb, file, args, dir, show)
-    assert(hwnd == nil and verb == "open" and file == [[shell:AppsFolder\QQ]])
-    assert(args == nil and dir == nil and show == 1)
-    if not shell_ok then return 2 end
-    island.activity { id = "opened" }
-    return 33
-  end }
-end
 
 local function action(id, success)
   return function(...)
@@ -66,7 +55,7 @@ island.notifications.watch = function(filter, callback)
   -- 同批撤回和替换列表里的消息与在途提醒。
   island.on("step", function(name)
     assert(name == "revise")
-    shell_ok, time = false, "10:42"
+    time = "10:42"
     callback { added={}, removed={"a","f"}, updated={
       {id="c", texts={"摄影交流", "看图"}, activation={chattype="4"}, activate=action("new", true)},
       {id="d", texts={"新邮件来自 阿远", "集合地点"}, activate=action("mail", true)},
@@ -115,7 +104,8 @@ fn qq_notifications_follow_their_id_from_banner_to_inbox() {
         };
         assert_eq!((&*a.id.id, &*a.channel), (id, channel));
         assert_eq!(channels[channel], ChannelPolicy::DEFAULT_ALERT);
-        assert!(a.clickable);
+        assert_eq!((a.duration, a.ttl), (None, DEFAULT_ALERT_TTL));
+        assert_eq!(a.clickable, matches!(id, "b" | "c" | "d"));
         let compact = compact(&a.views, None);
         let full = expanded(&a.views);
         assert_eq!(labels(&compact), [title]);
@@ -163,14 +153,12 @@ fn qq_notifications_follow_their_id_from_banner_to_inbox() {
     let empty = check("m", "message", "QQ", "收到一条新消息");
     let multi = check("n", "message", "QQ", "甲 乙 丙");
 
-    // 手动关闭、被抑制的提醒和活动海报不入列；没有原动作时只尝试启动 QQ。
+    // 手动关闭、被抑制的提醒和活动海报不入列。
     finish(&chat, User);
     finish(&invite, Suppressed);
     finish(&campaign, Expired);
-    finish(&voice, Activated);
-    activity("opened");
+    finish(&voice, User);
     // 首条横幅最后结束，不能盖过后到的消息。
-    assert_eq!(group.ttl, Duration::from_secs(1));
     for (a, reason) in [(&group, Expired), (&guild, Preempted)] {
         finish(a, reason);
         assert!(activity("inbox").active);
@@ -216,9 +204,11 @@ fn qq_notifications_follow_their_id_from_banner_to_inbox() {
     assert_eq!(&text[6..], ["阿远 · 车友群", "@我", "[图片]", "10:41"]);
     finish(updated, Activated);
     activity("mail");
-    click(&host, &list, "open:b");
-    activity("failed");
-    assert!(matches!(next(&host), HostCommand::Alert(a) if !a.clickable));
+    // 原动作失败后仍可重试，不能弹出额外提醒或移除该行。
+    for _ in 0..2 {
+        click(&host, &list, "open:b");
+        activity("failed");
+    }
     click(&host, &list, "ignore:b");
     let single = expanded(&activity("inbox").views);
     assert_eq!(labels(&single)[1], "1 条待处理");
@@ -227,9 +217,11 @@ fn qq_notifications_follow_their_id_from_banner_to_inbox() {
     activity("new");
     assert_eq!(next(&host), HostCommand::End(inbox.clone()));
 
-    // 后续到期的横幅重新唤出积压；全部忽略直接结束，不能执行打开动作。
+    // 没有原动作的消息只保留忽略按钮。
     finish(&empty, Timeout);
-    activity("inbox");
+    let readonly = expanded(&activity("inbox").views);
+    assert_eq!(readonly.buttons().count(), 1);
+    inbox::button(&readonly, "ignore:m");
     finish(&multi, Timeout);
     click(&host, &expanded(&activity("inbox").views), "clear");
     assert_eq!(next(&host), HostCommand::End(inbox));
